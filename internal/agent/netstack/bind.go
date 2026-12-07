@@ -2,6 +2,7 @@ package netstack
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -18,7 +19,7 @@ import (
 
 const logicalEndpointPrefix = "peer:"
 
-// FormatPeerEndpoint formats a logical WireGuard endpoint string parsed by RelayBind.
+// FormatPeerEndpoint formats a logical WireGuard endpoint string parsed by MagicBind.
 func FormatPeerEndpoint(peerID uint64) string {
 	return fmt.Sprintf("%s%d", logicalEndpointPrefix, peerID)
 }
@@ -58,49 +59,320 @@ func (e *LogicalEndpoint) SrcIP() netip.Addr {
 	return netip.Addr{}
 }
 
+// PathChangeEvent reports a live transport upgrade or fallback for UI/log badges.
+type PathChangeEvent struct {
+	PeerID  uint64
+	OldKind PathKind
+	NewKind PathKind
+	Addr    string
+	RTT     time.Duration
+}
+
 type incomingWG struct {
 	ep   conn.Endpoint
 	data []byte
 }
 
-// RelayBind implements wireguard-go's conn.Bind over DualStackMux.
-// In Phase 1 it tunnels all WireGuard datagrams through the authenticated UDP relay;
-// in Phase 2 it will consult PeerPathState to send directly via LAN / IPv6 / IPv4 when available.
-type RelayBind struct {
+type echoResult struct {
+	fromV6   bool
+	observed string
+}
+
+type peerEntry struct {
+	peerID       uint64
+	state        *PeerPathState
+	candidates   []*net.UDPAddr
+	lastNotified PathKind
+}
+
+// MagicBind implements wireguard-go's conn.Bind over DualStackMux with:
+//   - Single-socket Echo endpoint reflection (IPv4 NAT + IPv6 RFC 4941 privacy address)
+//   - Simultaneous UDP hole punching (PunchPing / PunchPong)
+//   - Happy Eyeballs path preference (LAN > IPv6 4-over-6 > IPv4 NAT > VPS Relay)
+//   - Seamless fallback to authenticated VPS Relay when direct paths fail or expire
+type MagicBind struct {
 	mux *DualStackMux
 
 	dispatchOnce sync.Once
 
 	mu           sync.RWMutex
+	localPeerID  uint64
 	relayAddr    *net.UDPAddr
 	sessionToken uint64
+	disablePunch bool
+	staleTimeout time.Duration
+	onPathChange func(PathChangeEvent)
+
+	peers      map[uint64]*peerEntry
+	addrToPeer map[string]uint64
+
 	opened       bool
 	keepaliveCtx context.CancelFunc
 	recvCh       chan incomingWG
 	closedCh     chan struct{}
+
+	echoMu sync.Mutex
+	echoCh chan echoResult
 }
 
-// NewRelayBind creates a wireguard-go conn.Bind backed by DualStackMux.
-func NewRelayBind(mux *DualStackMux) *RelayBind {
-	return &RelayBind{
-		mux: mux,
+// NewMagicBind creates a wireguard-go conn.Bind backed by DualStackMux.
+func NewMagicBind(mux *DualStackMux) *MagicBind {
+	return &MagicBind{
+		mux:          mux,
+		staleTimeout: DefaultPathStaleTimeout,
+		peers:        make(map[uint64]*peerEntry),
+		addrToPeer:   make(map[string]uint64),
+	}
+}
+
+// NewRelayBind is an alias for NewMagicBind kept for backwards compatibility.
+func NewRelayBind(mux *DualStackMux) *MagicBind {
+	return NewMagicBind(mux)
+}
+
+// SetLocalPeerID sets the local agent's server-assigned PeerID used in PunchPing/Pong frames.
+func (b *MagicBind) SetLocalPeerID(peerID uint64) {
+	b.mu.Lock()
+	b.localPeerID = peerID
+	b.mu.Unlock()
+}
+
+// SetDisableDirectPunch forces all traffic through VPS Relay (useful for fallback testing).
+func (b *MagicBind) SetDisableDirectPunch(disable bool) {
+	b.mu.Lock()
+	b.disablePunch = disable
+	b.mu.Unlock()
+}
+
+// SetStaleTimeout overrides the direct path expiration timeout.
+func (b *MagicBind) SetStaleTimeout(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.staleTimeout = d
+	for _, pe := range b.peers {
+		pe.state.SetStaleTimeout(d)
+	}
+	b.mu.Unlock()
+}
+
+// SetOnPathChange registers a callback invoked whenever a peer's active path changes.
+func (b *MagicBind) SetOnPathChange(fn func(PathChangeEvent)) {
+	b.mu.Lock()
+	b.onPathChange = fn
+	b.mu.Unlock()
+}
+
+// EnsureDispatch starts the single underlying DualStackMux read loop once.
+// Calling this before ProbeEndpoints lets Echo reflection share the exact same UDP sockets
+// later used by hole punching and WireGuard traffic.
+func (b *MagicBind) EnsureDispatch() {
+	b.dispatchOnce.Do(func() {
+		b.mux.RunDispatch(context.Background(), b.handlePacket)
+	})
+}
+
+// ProbeEndpoints discovers the agent's local LAN endpoint and public IPv4/IPv6 reflexive
+// endpoints by sending EchoReq packets through the same DualStackMux sockets.
+func (b *MagicBind) ProbeEndpoints(ctx context.Context, probeTarget string) protocol.Endpoints {
+	b.EnsureDispatch()
+
+	var eps protocol.Endpoints
+	if v4 := b.mux.V4LocalAddr(); v4 != nil {
+		eps.LAN = DiscoverLANAddr(v4.Port)
+	}
+	if probeTarget == "" {
+		return eps
+	}
+
+	echoCh := make(chan echoResult, 8)
+	b.echoMu.Lock()
+	b.echoCh = echoCh
+	b.echoMu.Unlock()
+	defer func() {
+		b.echoMu.Lock()
+		if b.echoCh == echoCh {
+			b.echoCh = nil
+		}
+		b.echoMu.Unlock()
+	}()
+
+	var v4Target, v6Target *net.UDPAddr
+	if a, err := net.ResolveUDPAddr("udp4", probeTarget); err == nil {
+		v4Target = a
+	}
+	if a, err := net.ResolveUDPAddr("udp6", probeTarget); err == nil && b.mux.V6LocalAddr() != nil {
+		v6Target = a
+	}
+
+	wantV4 := v4Target != nil
+	wantV6 := v6Target != nil
+	if !wantV4 && !wantV6 {
+		return eps
+	}
+
+	echoPkt := []byte{protocol.CustomMagic, protocol.FrameEchoReq}
+	sendProbes := func() {
+		if wantV4 && eps.V4 == "" {
+			_ = b.mux.SendTo(v4Target, echoPkt)
+		}
+		if wantV6 && eps.V6 == "" {
+			_ = b.mux.SendTo(v6Target, echoPkt)
+		}
+	}
+
+	sendProbes()
+	retryTicker := time.NewTicker(200 * time.Millisecond)
+	defer retryTicker.Stop()
+
+	timer := time.NewTimer(750 * time.Millisecond)
+	defer timer.Stop()
+
+	for {
+		if (!wantV4 || eps.V4 != "") && (!wantV6 || eps.V6 != "") {
+			return eps
+		}
+		select {
+		case <-ctx.Done():
+			return eps
+		case <-timer.C:
+			return eps
+		case <-retryTicker.C:
+			sendProbes()
+		case res := <-echoCh:
+			if res.fromV6 {
+				if eps.V6 == "" {
+					eps.V6 = res.observed
+				}
+			} else {
+				if eps.V4 == "" {
+					eps.V4 = res.observed
+				}
+			}
+		}
 	}
 }
 
 // SetRelay configures the relay server UDP address and session token, immediately sending
 // an empty relay bind frame so the server learns this agent's public UDP address.
-func (b *RelayBind) SetRelay(relayAddr *net.UDPAddr, sessionToken uint64) error {
+func (b *MagicBind) SetRelay(relayAddr *net.UDPAddr, sessionToken uint64) error {
+	now := time.Now()
 	b.mu.Lock()
 	b.relayAddr = relayAddr
 	b.sessionToken = sessionToken
+	for _, pe := range b.peers {
+		pe.state.SetRelayFallback(relayAddr, now)
+	}
 	b.mu.Unlock()
 
 	return b.SendRelayKeepalive()
 }
 
+// RegisterPeer registers or updates a logical remote peer and its direct candidate addresses.
+func (b *MagicBind) RegisterPeer(peerID uint64, wgPubKey string, candidates []string) {
+	now := time.Now()
+	parsed := parseCandidates(candidates)
+
+	b.mu.Lock()
+	pe, ok := b.peers[peerID]
+	if !ok {
+		st := NewPeerPathState(peerID, wgPubKey)
+		st.SetStaleTimeout(b.staleTimeout)
+		pe = &peerEntry{
+			peerID: peerID,
+			state:  st,
+		}
+		b.peers[peerID] = pe
+	}
+	if b.relayAddr != nil {
+		pe.state.SetRelayFallback(b.relayAddr, now)
+	}
+	if len(parsed) > 0 {
+		pe.candidates = mergeUDPAddrs(pe.candidates, parsed)
+		for _, addr := range parsed {
+			b.addrToPeer[addr.String()] = peerID
+		}
+	}
+	b.mu.Unlock()
+}
+
+// RemovePeer cleans up path tracking and address mappings for a disconnected peer.
+func (b *MagicBind) RemovePeer(peerID uint64) {
+	b.mu.Lock()
+	delete(b.peers, peerID)
+	for k, v := range b.addrToPeer {
+		if v == peerID {
+			delete(b.addrToPeer, k)
+		}
+	}
+	b.mu.Unlock()
+}
+
+// PeerPath returns the active transport candidate for the specified peer.
+func (b *MagicBind) PeerPath(peerID uint64) *Candidate {
+	b.mu.RLock()
+	pe := b.peers[peerID]
+	b.mu.RUnlock()
+	if pe == nil {
+		return nil
+	}
+	return pe.state.CurrentPath()
+}
+
+// InvalidatePeerDirect forces a peer to drop its cached direct paths and fall back to Relay.
+func (b *MagicBind) InvalidatePeerDirect(peerID uint64) {
+	b.mu.RLock()
+	pe := b.peers[peerID]
+	b.mu.RUnlock()
+	if pe == nil {
+		return
+	}
+	active := pe.state.InvalidateDirect(time.Now())
+	b.maybeNotifyPathChange(pe, active)
+}
+
+// StartPunch initiates simultaneous UDP hole punching toward a peer's candidate addresses.
+func (b *MagicBind) StartPunch(ctx context.Context, peerID uint64, candidates []string, startAtMs int64) {
+	b.mu.RLock()
+	disabled := b.disablePunch
+	b.mu.RUnlock()
+	if disabled {
+		return
+	}
+
+	b.RegisterPeer(peerID, "", candidates)
+
+	go func() {
+		if startAtMs > 0 {
+			if wait := time.Until(time.UnixMilli(startAtMs)); wait > 0 && wait < 5*time.Second {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(wait):
+				}
+			}
+		}
+
+		// Burst 5 rounds of simultaneous PunchPing packets across all candidates (200ms apart)
+		// to pierce both stateful IPv6 firewalls and IPv4 cone NATs.
+		for round := 0; round < 5; round++ {
+			b.sendPunchBurst(peerID)
+			if round == 4 {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+	}()
+}
+
 // SendRelayKeepalive sends an authenticated empty RelayFrame to register or refresh
 // this agent's reflexive UDP address on the relay server.
-func (b *RelayBind) SendRelayKeepalive() error {
+func (b *MagicBind) SendRelayKeepalive() error {
 	b.mu.RLock()
 	addr := b.relayAddr
 	token := b.sessionToken
@@ -121,7 +393,7 @@ func (b *RelayBind) SendRelayKeepalive() error {
 // Note: wireguard-go may call Close()+Open() multiple times during IpcSet / EventUp,
 // so the underlying UDP socket read loop is started once and always delivers to the
 // currently active receive channel.
-func (b *RelayBind) Open(_ uint16) ([]conn.ReceiveFunc, uint16, error) {
+func (b *MagicBind) Open(_ uint16) ([]conn.ReceiveFunc, uint16, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -138,22 +410,25 @@ func (b *RelayBind) Open(_ uint16) ([]conn.ReceiveFunc, uint16, error) {
 	recvCh := b.recvCh
 	closedCh := b.closedCh
 
-	b.dispatchOnce.Do(func() {
-		// Dispatch loop lifetime is bound to mux.Close(), avoiding duplicate socket readers
-		// when wireguard-go reopens the Bind.
-		b.mux.RunDispatch(context.Background(), b.handlePacket)
-	})
+	b.EnsureDispatch()
 
-	// Background keepalive keeps NAT/firewall mapping fresh on the relay server.
+	// Background loop:
+	// 1. Refreshes VPS relay mapping every 10s so fallback stays instant.
+	// 2. Probes direct peer paths every 4s to keep NAT/firewall pinholes open,
+	//    update RTT, upgrade from Relay -> Direct, and detect stale direct paths.
 	go func() {
-		ticker := time.NewTicker(10 * time.Second)
-		defer ticker.Stop()
+		relayTicker := time.NewTicker(10 * time.Second)
+		probeTicker := time.NewTicker(4 * time.Second)
+		defer relayTicker.Stop()
+		defer probeTicker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-relayTicker.C:
 				_ = b.SendRelayKeepalive()
+			case <-probeTicker.C:
+				b.probeAllPeers()
 			}
 		}
 	}()
@@ -179,43 +454,261 @@ func (b *RelayBind) Open(_ uint16) ([]conn.ReceiveFunc, uint16, error) {
 	return []conn.ReceiveFunc{fn}, port, nil
 }
 
-func (b *RelayBind) handlePacket(kind protocol.PacketKind, _ *net.UDPAddr, payload []byte) {
+func (b *MagicBind) handlePacket(kind protocol.PacketKind, src *net.UDPAddr, payload []byte) {
 	switch kind {
+	case protocol.PacketEchoResp:
+		if len(payload) <= 2 {
+			return
+		}
+		observed := string(payload[2:])
+		b.echoMu.Lock()
+		ch := b.echoCh
+		b.echoMu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- echoResult{
+				fromV6:   src != nil && src.IP.To4() == nil,
+				observed: observed,
+			}:
+			default:
+			}
+		}
+
+	case protocol.PacketPunchPing:
+		b.handlePunchPing(src, payload)
+
+	case protocol.PacketPunchPong:
+		b.handlePunchPong(src, payload)
+
+	case protocol.PacketWireGuard:
+		b.handleDirectWireGuard(src, payload)
+
 	case protocol.PacketRelayData:
-		frame, err := protocol.DecodeRelayFrame(payload)
-		if err != nil || len(frame.Payload) == 0 {
-			return
+		b.handleRelayedWireGuard(payload)
+	}
+}
+
+func (b *MagicBind) handlePunchPing(src *net.UDPAddr, payload []byte) {
+	b.mu.RLock()
+	disabled := b.disablePunch
+	localID := b.localPeerID
+	b.mu.RUnlock()
+	if disabled || src == nil || localID == 0 {
+		return
+	}
+
+	frame, err := protocol.DecodePunchFrame(payload)
+	if err != nil || frame.SenderID == 0 || frame.SenderID == localID {
+		return
+	}
+
+	b.mu.Lock()
+	pe, ok := b.peers[frame.SenderID]
+	if ok {
+		b.addrToPeer[src.String()] = frame.SenderID
+		pe.candidates = mergeUDPAddrs(pe.candidates, []*net.UDPAddr{src})
+	}
+	b.mu.Unlock()
+
+	if !ok {
+		// Ignore punch packets from unknown peers outside our room.
+		return
+	}
+
+	pong := protocol.EncodePunchFrame(protocol.PunchFrame{
+		IsPong:    true,
+		Nonce:     frame.Nonce,
+		SenderID:  localID,
+		Timestamp: frame.Timestamp,
+	})
+	_ = b.mux.SendTo(src, pong)
+}
+
+func (b *MagicBind) handlePunchPong(src *net.UDPAddr, payload []byte) {
+	b.mu.RLock()
+	disabled := b.disablePunch
+	localID := b.localPeerID
+	b.mu.RUnlock()
+	if disabled || src == nil {
+		return
+	}
+
+	frame, err := protocol.DecodePunchFrame(payload)
+	if err != nil || frame.SenderID == 0 || frame.SenderID == localID {
+		return
+	}
+
+	now := time.Now()
+	var rtt time.Duration
+	if frame.Timestamp > 0 {
+		if d := now.Sub(time.Unix(0, frame.Timestamp)); d >= 0 && d < 10*time.Second {
+			rtt = d
 		}
-		// Only hand valid inner WireGuard packets to wireguard-go.
-		if protocol.ClassifyPacket(frame.Payload) != protocol.PacketWireGuard {
-			return
+	}
+
+	kind := ClassifyDirectAddr(src)
+	if !kind.IsDirect() {
+		return
+	}
+
+	b.mu.Lock()
+	pe, ok := b.peers[frame.SenderID]
+	if ok {
+		b.addrToPeer[src.String()] = frame.SenderID
+		pe.candidates = mergeUDPAddrs(pe.candidates, []*net.UDPAddr{src})
+	}
+	b.mu.Unlock()
+
+	if !ok {
+		return
+	}
+
+	active := pe.state.UpdateCandidate(kind, src, rtt, now)
+	b.maybeNotifyPathChange(pe, active)
+}
+
+func (b *MagicBind) handleDirectWireGuard(src *net.UDPAddr, payload []byte) {
+	if src == nil {
+		return
+	}
+	b.mu.RLock()
+	disabled := b.disablePunch
+	peerID, ok := b.addrToPeer[src.String()]
+	pe := b.peers[peerID]
+	b.mu.RUnlock()
+
+	if disabled || !ok || pe == nil {
+		return
+	}
+
+	// Refresh direct path liveness whenever real WireGuard data arrives directly.
+	if kind := ClassifyDirectAddr(src); kind.IsDirect() {
+		var prevRTT time.Duration
+		if cur := pe.state.CurrentPath(); cur != nil && cur.Kind == kind {
+			prevRTT = cur.RTT
 		}
-		cp := make([]byte, len(frame.Payload))
-		copy(cp, frame.Payload)
+		active := pe.state.UpdateCandidate(kind, src, prevRTT, time.Now())
+		b.maybeNotifyPathChange(pe, active)
+	}
+
+	b.deliverWG(peerID, payload)
+}
+
+func (b *MagicBind) handleRelayedWireGuard(payload []byte) {
+	frame, err := protocol.DecodeRelayFrame(payload)
+	if err != nil || len(frame.Payload) == 0 {
+		return
+	}
+	if protocol.ClassifyPacket(frame.Payload) != protocol.PacketWireGuard {
+		return
+	}
+	b.deliverWG(frame.TargetPeerID, frame.Payload)
+}
+
+func (b *MagicBind) deliverWG(peerID uint64, wgBytes []byte) {
+	cp := make([]byte, len(wgBytes))
+	copy(cp, wgBytes)
+
+	b.mu.RLock()
+	opened := b.opened
+	recvCh := b.recvCh
+	b.mu.RUnlock()
+
+	if !opened || recvCh == nil {
+		return
+	}
+	select {
+	case recvCh <- incomingWG{
+		ep:   &LogicalEndpoint{PeerID: peerID},
+		data: cp,
+	}:
+	default:
+		// Drop if receive queue is saturated; WireGuard/game protocols handle UDP loss.
+	}
+}
+
+func (b *MagicBind) sendPunchBurst(peerID uint64) {
+	b.mu.RLock()
+	disabled := b.disablePunch
+	localID := b.localPeerID
+	pe := b.peers[peerID]
+	var targets []*net.UDPAddr
+	if pe != nil {
+		targets = append(targets, pe.candidates...)
+	}
+	b.mu.RUnlock()
+
+	if disabled || localID == 0 || len(targets) == 0 {
+		return
+	}
+
+	ping := protocol.EncodePunchFrame(protocol.PunchFrame{
+		IsPong:    false,
+		Nonce:     randomNonce(),
+		SenderID:  localID,
+		Timestamp: time.Now().UnixNano(),
+	})
+	for _, dst := range targets {
+		_ = b.mux.SendTo(dst, ping)
+	}
+}
+
+func (b *MagicBind) probeAllPeers() {
+	b.mu.RLock()
+	disabled := b.disablePunch
+	peerIDs := make([]uint64, 0, len(b.peers))
+	for pid := range b.peers {
+		peerIDs = append(peerIDs, pid)
+	}
+	b.mu.RUnlock()
+
+	if disabled {
+		return
+	}
+	for _, pid := range peerIDs {
+		b.sendPunchBurst(pid)
 
 		b.mu.RLock()
-		opened := b.opened
-		recvCh := b.recvCh
+		pe := b.peers[pid]
 		b.mu.RUnlock()
+		if pe != nil {
+			active := pe.state.CurrentPath()
+			b.maybeNotifyPathChange(pe, active)
+		}
+	}
+}
 
-		if !opened || recvCh == nil {
-			return
+func (b *MagicBind) maybeNotifyPathChange(pe *peerEntry, active *Candidate) {
+	if pe == nil || active == nil {
+		return
+	}
+	b.mu.Lock()
+	oldKind := pe.lastNotified
+	if oldKind == active.Kind {
+		b.mu.Unlock()
+		return
+	}
+	pe.lastNotified = active.Kind
+	cb := b.onPathChange
+	b.mu.Unlock()
+
+	if cb != nil {
+		addrStr := ""
+		if active.Addr != nil {
+			addrStr = active.Addr.String()
 		}
-		select {
-		case recvCh <- incomingWG{
-			ep:   &LogicalEndpoint{PeerID: frame.TargetPeerID},
-			data: cp,
-		}:
-		default:
-			// Drop if receive queue is saturated; WireGuard/game protocols handle UDP loss.
-		}
-	default:
-		// Phase 2 will handle direct PacketWireGuard, PacketPunchPing/Pong, and PacketEchoResp here.
+		cb(PathChangeEvent{
+			PeerID:  pe.peerID,
+			OldKind: oldKind,
+			NewKind: active.Kind,
+			Addr:    addrStr,
+			RTT:     active.RTT,
+		})
 	}
 }
 
 // Close stops receiving packets and unblocks wireguard-go receive goroutines.
-func (b *RelayBind) Close() error {
+func (b *MagicBind) Close() error {
 	b.mu.Lock()
 	if !b.opened {
 		b.mu.Unlock()
@@ -238,12 +731,12 @@ func (b *RelayBind) Close() error {
 	return nil
 }
 
-func (b *RelayBind) SetMark(_ uint32) error { return nil }
+func (b *MagicBind) SetMark(_ uint32) error { return nil }
 
-func (b *RelayBind) BatchSize() int { return 1 }
+func (b *MagicBind) BatchSize() int { return 1 }
 
 // ParseEndpoint parses logical "peer:<uint64>" endpoint strings used in UAPI config.
-func (b *RelayBind) ParseEndpoint(s string) (conn.Endpoint, error) {
+func (b *MagicBind) ParseEndpoint(s string) (conn.Endpoint, error) {
 	if !strings.HasPrefix(s, logicalEndpointPrefix) {
 		return nil, fmt.Errorf("invalid logical endpoint %q: expected prefix %q", s, logicalEndpointPrefix)
 	}
@@ -254,19 +747,37 @@ func (b *RelayBind) ParseEndpoint(s string) (conn.Endpoint, error) {
 	return &LogicalEndpoint{PeerID: id}, nil
 }
 
-// Send wraps outbound WireGuard ciphertext in an authenticated RelayFrame and sends it via UDP.
-func (b *RelayBind) Send(bufs [][]byte, ep conn.Endpoint) error {
+// Send transmits WireGuard ciphertext over the highest-priority active path:
+// raw UDP directly to the peer when LAN / IPv6 / IPv4 direct is alive,
+// or encapsulated inside an authenticated RelayFrame to the VPS otherwise.
+func (b *MagicBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	lep, ok := ep.(*LogicalEndpoint)
 	if !ok {
 		return errors.New("unexpected endpoint type")
 	}
 
 	b.mu.RLock()
-	addr := b.relayAddr
+	disabled := b.disablePunch
+	pe := b.peers[lep.PeerID]
+	relayAddr := b.relayAddr
 	token := b.sessionToken
 	b.mu.RUnlock()
 
-	if addr == nil || token == 0 {
+	if !disabled && pe != nil {
+		if active := pe.state.CurrentPath(); active != nil {
+			b.maybeNotifyPathChange(pe, active)
+			if active.Kind.IsDirect() && active.Addr != nil {
+				for _, buf := range bufs {
+					if err := b.mux.SendTo(active.Addr, buf); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+		}
+	}
+
+	if relayAddr == nil || token == 0 {
 		return errors.New("relay not configured")
 	}
 
@@ -276,9 +787,51 @@ func (b *RelayBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 			TargetPeerID: lep.PeerID,
 			Payload:      buf,
 		})
-		if err := b.mux.SendTo(addr, frame); err != nil {
+		if err := b.mux.SendTo(relayAddr, frame); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func parseCandidates(raw []string) []*net.UDPAddr {
+	out := make([]*net.UDPAddr, 0, len(raw))
+	for _, s := range raw {
+		if addr, err := ParseUDPAddr(s); err == nil {
+			out = append(out, addr)
+		}
+	}
+	return out
+}
+
+func mergeUDPAddrs(existing, added []*net.UDPAddr) []*net.UDPAddr {
+	seen := make(map[string]struct{}, len(existing)+len(added))
+	out := make([]*net.UDPAddr, 0, len(existing)+len(added))
+	for _, a := range existing {
+		if a == nil {
+			continue
+		}
+		k := a.String()
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			out = append(out, a)
+		}
+	}
+	for _, a := range added {
+		if a == nil {
+			continue
+		}
+		k := a.String()
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func randomNonce() uint64 {
+	var buf [8]byte
+	_, _ = rand.Read(buf[:])
+	return binary.BigEndian.Uint64(buf[:])
 }

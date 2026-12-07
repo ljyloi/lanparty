@@ -6,15 +6,19 @@ import (
 	"time"
 )
 
+// DefaultPathStaleTimeout is how long a direct path remains valid without a fresh
+// probe/pong before automatically falling back to a lower-priority path or VPS Relay.
+const DefaultPathStaleTimeout = 12 * time.Second
+
 // PathKind represents the active transport path to a remote WireGuard peer.
 type PathKind uint8
 
 const (
-	PathUnknown PathKind = iota
-	PathLAN              // Priority 1: Same LAN / Campus Wi-Fi (< 2ms)
-	PathIPv6Direct       // Priority 2: 4-over-6 direct (firewall simultaneous punch)
-	PathIPv4Direct       // Priority 3: 4-over-4 direct (NAT UDP hole punch)
-	PathRelay            // Priority 4: VPS encrypted UDP relay fallback
+	PathUnknown    PathKind = iota
+	PathLAN                 // Priority 1: Same LAN / Campus Wi-Fi (< 2ms)
+	PathIPv6Direct          // Priority 2: 4-over-6 direct (firewall simultaneous punch)
+	PathIPv4Direct          // Priority 3: 4-over-4 direct (NAT UDP hole punch)
+	PathRelay               // Priority 4: VPS encrypted UDP relay fallback
 )
 
 func (p PathKind) String() string {
@@ -32,6 +36,28 @@ func (p PathKind) String() string {
 	}
 }
 
+// IsDirect reports whether this path transmits directly to the peer without VPS relay.
+func (p PathKind) IsDirect() bool {
+	return p == PathLAN || p == PathIPv6Direct || p == PathIPv4Direct
+}
+
+// ClassifyDirectAddr classifies a direct peer UDP address into LAN, IPv6 Direct, or IPv4 Direct.
+func ClassifyDirectAddr(addr *net.UDPAddr) PathKind {
+	if addr == nil || addr.IP == nil {
+		return PathUnknown
+	}
+	if ip4 := addr.IP.To4(); ip4 != nil {
+		if ip4.IsPrivate() || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+			return PathLAN
+		}
+		return PathIPv4Direct
+	}
+	if addr.IP.IsLinkLocalUnicast() {
+		return PathLAN
+	}
+	return PathIPv6Direct
+}
+
 // Candidate represents one reachable network path to a peer.
 type Candidate struct {
 	Kind     PathKind
@@ -44,20 +70,32 @@ type Candidate struct {
 // By mapping WireGuard to a logical peer instead of raw UDP addresses, we prevent
 // WireGuard's built-in endpoint roaming from reverting a direct path back to a slower relay.
 type PeerPathState struct {
-	mu         sync.RWMutex
-	PeerID     uint64
-	WGPubKey   string
-	Active     *Candidate
-	Candidates map[PathKind]*Candidate
+	mu           sync.RWMutex
+	PeerID       uint64
+	WGPubKey     string
+	staleTimeout time.Duration
+	Active       *Candidate
+	Candidates   map[PathKind]*Candidate
 }
 
 // NewPeerPathState initializes path tracking for a remote peer.
 func NewPeerPathState(peerID uint64, wgPubKey string) *PeerPathState {
 	return &PeerPathState{
-		PeerID:     peerID,
-		WGPubKey:   wgPubKey,
-		Candidates: make(map[PathKind]*Candidate),
+		PeerID:       peerID,
+		WGPubKey:     wgPubKey,
+		staleTimeout: DefaultPathStaleTimeout,
+		Candidates:   make(map[PathKind]*Candidate),
 	}
+}
+
+// SetStaleTimeout overrides how quickly an unresponsive direct path expires.
+func (p *PeerPathState) SetStaleTimeout(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	p.mu.Lock()
+	p.staleTimeout = d
+	p.mu.Unlock()
 }
 
 // UpdateCandidate records a fresh probe/pong response and re-evaluates the preferred path.
@@ -73,13 +111,6 @@ func (p *PeerPathState) UpdateCandidate(kind PathKind, addr *net.UDPAddr, rtt ti
 	}
 	p.Candidates[kind] = c
 	p.Active = p.selectBestLocked(now)
-	return p.Active
-}
-
-// CurrentPath returns the currently selected active transport path.
-func (p *PeerPathState) CurrentPath() *Candidate {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
 	if p.Active == nil {
 		return nil
 	}
@@ -87,14 +118,58 @@ func (p *PeerPathState) CurrentPath() *Candidate {
 	return &cp
 }
 
+// SetRelayFallback registers a persistent VPS relay address that never expires on its own.
+func (p *PeerPathState) SetRelayFallback(addr *net.UDPAddr, now time.Time) *Candidate {
+	return p.UpdateCandidate(PathRelay, addr, 0, now)
+}
+
+// InvalidateDirect removes all cached direct paths, forcing immediate fallback to VPS Relay.
+func (p *PeerPathState) InvalidateDirect(now time.Time) *Candidate {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.Candidates, PathLAN)
+	delete(p.Candidates, PathIPv6Direct)
+	delete(p.Candidates, PathIPv4Direct)
+	p.Active = p.selectBestLocked(now)
+	if p.Active == nil {
+		return nil
+	}
+	cp := *p.Active
+	return &cp
+}
+
+// CurrentPath returns the currently selected active transport path, automatically
+// expiring stale direct candidates and falling back to VPS Relay when needed.
+func (p *PeerPathState) CurrentPath() *Candidate {
+	return p.CurrentPathAt(time.Now())
+}
+
+// CurrentPathAt evaluates the best active path at the given timestamp.
+func (p *PeerPathState) CurrentPathAt(now time.Time) *Candidate {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	best := p.selectBestLocked(now)
+	p.Active = best
+	if best == nil {
+		return nil
+	}
+	cp := *best
+	return &cp
+}
+
 func (p *PeerPathState) selectBestLocked(now time.Time) *Candidate {
-	const staleThreshold = 15 * time.Second
-	order := []PathKind{PathLAN, PathIPv6Direct, PathIPv4Direct, PathRelay}
-	for _, kind := range order {
+	timeout := p.staleTimeout
+	if timeout <= 0 {
+		timeout = DefaultPathStaleTimeout
+	}
+	for _, kind := range []PathKind{PathLAN, PathIPv6Direct, PathIPv4Direct} {
 		c, ok := p.Candidates[kind]
-		if ok && c.Addr != nil && now.Sub(c.LastSeen) <= staleThreshold {
+		if ok && c.Addr != nil && now.Sub(c.LastSeen) <= timeout {
 			return c
 		}
+	}
+	if relay, ok := p.Candidates[PathRelay]; ok && relay.Addr != nil {
+		return relay
 	}
 	return nil
 }

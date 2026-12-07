@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ljyloi/lanparty/pkg/protocol"
 )
@@ -22,6 +23,8 @@ type RelaySession struct {
 // authenticated end-to-end encrypted WireGuard packet forwarding when P2P fails.
 type RelayServer struct {
 	addr string
+
+	forwardedPackets atomic.Uint64
 
 	mu       sync.RWMutex
 	bound    string
@@ -46,6 +49,11 @@ func (r *RelayServer) BoundAddr() string {
 		return r.bound
 	}
 	return r.addr
+}
+
+// ForwardedPackets returns the total number of relayed WireGuard packets forwarded.
+func (r *RelayServer) ForwardedPackets() uint64 {
+	return r.forwardedPackets.Load()
 }
 
 // RegisterSession authorizes a room member to use the UDP relay.
@@ -187,5 +195,7 @@ func (r *RelayServer) forwardRelay(conn *net.UDPConn, src *net.UDPAddr, frame pr
 		TargetPeerID: sender.PeerID,
 		Payload:      frame.Payload,
 	})
-	_, _ = conn.WriteToUDP(out, targetAddr)
+	if _, err := conn.WriteToUDP(out, targetAddr); err == nil {
+		r.forwardedPackets.Add(1)
+	}
 }

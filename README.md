@@ -60,6 +60,6 @@ go build -o bin/lanparty-agent.exe ./cmd/agent
 
 - [x] **Phase 0（骨架）**：初始化仓库、共享协议与分流器、服务端内存大厅/UDP 中继骨架、客户端网络栈与 TUN 拦截规则。
 - [x] **Phase 1（通网）**：接入 WebSocket 信令与 `wireguard-go` + `wintun`，实现自定义 `RelayBind`（逻辑 Peer Endpoint），跑通 `10.10.0.1 ↔ 10.10.0.2` 端到端加密中继互通。
-- [ ] **Phase 2（直连）**：实现公网地址反射（Echo/STUN）、IPv6 4-over-6 防火墙同时打洞、IPv4 NAT 打洞、Happy Eyeballs 自动切换与连接状态徽章。
+- [x] **Phase 2（直连）**：实现同 Socket 公网双栈 Echo 探测（IPv4 NAT + IPv6 RFC 4941 隐私地址）、`punch_start` 同时打洞、`MagicBind` Happy Eyeballs 无缝升级 P2P 裸直连与断线自动回落中继。
 - [ ] **Phase 3（游戏适配）**：落地 `InterceptTUN` 广播/组播透传、房主用户态 L3 转发、Windows Private 网络与广播路由自动配置，《文明 6》+《Minecraft》实测。
 - [ ] **Phase 4（体验打磨）**：Wails 便携单文件 GUI、游戏大厅列表、「谁最适合当房主」网络体检。

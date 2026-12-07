@@ -30,6 +30,7 @@ func main() {
 	flag.StringVar(&cfg.Title, "title", "", "Room title (host only)")
 	flag.UintVar(&gamePort, "game-port", 0, "Game LAN port (host only)")
 	flag.StringVar(&cfg.AdapterName, "adapter", cfg.AdapterName, "Virtual TUN adapter name")
+	flag.BoolVar(&cfg.DisableDirect, "relay-only", false, "Disable P2P direct hole punching and force VPS relay")
 	flag.BoolVar(&memPing, "mem-ping", false, "Run with in-memory TUN that auto-replies to ICMP pings (for single-host testing)")
 	flag.Parse()
 

@@ -226,11 +226,13 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 
 	// In star topology, notify the Host before returning room_joined to the Guest
 	// so the Host has the Guest's WireGuard public key configured before the first handshake arrives.
+	var hostClient *wsClient
 	if member.Role == protocol.RoleGuest {
-		if host := s.hub.hostOf(req.RoomCode); host != nil {
-			_ = host.send(protocol.MsgPeerSync, protocol.PeerSyncEvent{
+		hostClient = s.hub.hostOf(req.RoomCode)
+		if hostClient != nil {
+			_ = hostClient.send(protocol.MsgPeerSync, protocol.PeerSyncEvent{
 				RoomCode:   req.RoomCode,
-				AssignedIP: host.virtIP,
+				AssignedIP: hostClient.virtIP,
 				Peer:       memberToPeerInfo(member, relayAddr),
 			})
 		}
@@ -251,6 +253,30 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 		log.Printf("[signaling] failed to send room_joined: %v", err)
 		s.cleanupClient(client)
 		return
+	}
+
+	// Coordinate simultaneous UDP hole punching (LAN / IPv6 4-over-6 / IPv4 NAT)
+	// between the newly joined Guest and the Host Hub.
+	if member.Role == protocol.RoleGuest && hostClient != nil && len(peers) > 0 {
+		hostMember := peers[0]
+		startAtMs := time.Now().Add(100 * time.Millisecond).UnixMilli()
+
+		if guestCandidates := member.Endpoints.CandidateList(); len(guestCandidates) > 0 {
+			_ = hostClient.send(protocol.MsgPunchStart, protocol.PunchStartEvent{
+				RoomCode:   req.RoomCode,
+				TargetID:   member.PeerID,
+				Candidates: guestCandidates,
+				StartAtMs:  startAtMs,
+			})
+		}
+		if hostCandidates := hostMember.Endpoints.CandidateList(); len(hostCandidates) > 0 {
+			_ = client.send(protocol.MsgPunchStart, protocol.PunchStartEvent{
+				RoomCode:   req.RoomCode,
+				TargetID:   hostMember.PeerID,
+				Candidates: hostCandidates,
+				StartAtMs:  startAtMs,
+			})
+		}
 	}
 
 	log.Printf("[signaling] peer joined room=%s role=%s peer_id=%d ip=%s",

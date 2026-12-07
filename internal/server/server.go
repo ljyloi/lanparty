@@ -32,6 +32,7 @@ func New(cfg Config) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealth)
+	mux.HandleFunc("/api/info", s.handleInfo)
 	mux.HandleFunc("/api/rooms", s.handleListRooms)
 	mux.HandleFunc("/ws", s.handleSignalingWS)
 	return mux
@@ -40,6 +41,11 @@ func (s *Server) Handler() http.Handler {
 // RelayAddr returns the active bound UDP relay address (useful when UDPAddr is ":0").
 func (s *Server) RelayAddr() string {
 	return s.advertisedRelayAddr()
+}
+
+// RelayForwardedPackets returns total WireGuard packets forwarded through the UDP relay.
+func (s *Server) RelayForwardedPackets() uint64 {
+	return s.relay.ForwardedPackets()
 }
 
 // Start binds both the HTTP/WS listener and the UDP relay listener immediately,
@@ -104,6 +110,15 @@ func (s *Server) Run(ctx context.Context) error {
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"relay_addr":  s.advertisedRelayAddr(),
+		"subnet_cidr": s.cfg.SubnetCIDR,
+		"mtu":         s.cfg.MTU,
+	})
 }
 
 func (s *Server) handleListRooms(w http.ResponseWriter, _ *http.Request) {

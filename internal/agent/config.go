@@ -10,18 +10,19 @@ const (
 
 // Config defines startup parameters for a Host or Guest client agent.
 type Config struct {
-	ServerURL   string
-	RelayAddr   string
-	GroupSecret string
-	RoomCode    string
-	RoomPass    string
-	Role        protocol.Role
-	PlayerName  string
-	Game        string
-	Title       string
-	GamePort    uint16
-	AdapterName string
-	MTU         int
+	ServerURL     string
+	RelayAddr     string
+	GroupSecret   string
+	RoomCode      string
+	RoomPass      string
+	Role          protocol.Role
+	PlayerName    string
+	Game          string
+	Title         string
+	GamePort      uint16
+	AdapterName   string
+	MTU           int
+	DisableDirect bool
 }
 
 // DefaultConfig returns sensible client defaults.
