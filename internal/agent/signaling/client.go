@@ -1,0 +1,186 @@
+package signaling
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/ljyloi/lanparty/pkg/protocol"
+)
+
+// EventHandlers receives asynchronous room signaling events pushed by the server.
+type EventHandlers struct {
+	OnPeerSync   func(evt protocol.PeerSyncEvent)
+	OnPeerLeft   func(evt protocol.PeerLeftEvent)
+	OnPunchStart func(evt protocol.PunchStartEvent)
+	OnError      func(evt protocol.ErrorPayload)
+}
+
+// Client manages the WebSocket signaling session between an Agent and the public server.
+type Client struct {
+	conn    *websocket.Conn
+	writeMu sync.Mutex
+	closed  chan struct{}
+	once    sync.Once
+}
+
+// Dial connects to the server WebSocket endpoint (e.g. ws://host:8080/ws).
+func Dial(ctx context.Context, serverURL string) (*Client, error) {
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, serverURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("dial signaling %s: %w", serverURL, err)
+	}
+	return &Client{
+		conn:   conn,
+		closed: make(chan struct{}),
+	}, nil
+}
+
+// JoinRoom sends a join_room request and waits for the server's room_joined confirmation.
+func (c *Client) JoinRoom(ctx context.Context, req protocol.JoinRoomRequest) (protocol.RoomJoinedResponse, error) {
+	if err := c.send(protocol.MsgJoinRoom, req); err != nil {
+		return protocol.RoomJoinedResponse{}, err
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = c.conn.SetReadDeadline(deadline)
+	defer func() { _ = c.conn.SetReadDeadline(time.Time{}) }()
+
+	for {
+		_, raw, err := c.conn.ReadMessage()
+		if err != nil {
+			return protocol.RoomJoinedResponse{}, fmt.Errorf("read join_room response: %w", err)
+		}
+		var env protocol.Envelope
+		if err := json.Unmarshal(raw, &env); err != nil {
+			return protocol.RoomJoinedResponse{}, fmt.Errorf("decode signaling envelope: %w", err)
+		}
+
+		switch env.Type {
+		case protocol.MsgRoomJoined:
+			return protocol.UnmarshalPayload[protocol.RoomJoinedResponse](env)
+		case protocol.MsgError:
+			ep, _ := protocol.UnmarshalPayload[protocol.ErrorPayload](env)
+			return protocol.RoomJoinedResponse{}, fmt.Errorf("server rejected join (%s): %s", ep.Code, ep.Message)
+		case protocol.MsgPong:
+			continue
+		}
+	}
+}
+
+// RunLoop continuously reads server-pushed signaling events until ctx is canceled
+// or the WebSocket disconnects.
+func (c *Client) RunLoop(ctx context.Context, h EventHandlers) error {
+	done := make(chan struct{})
+	defer close(done)
+
+	// Close the underlying connection when ctx is canceled so ReadMessage unblocks promptly.
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = c.LeaveRoom()
+			_ = c.Close()
+		case <-done:
+		}
+	}()
+
+	// Periodic application-level ping keeps NAT/LB WebSocket connections alive.
+	go func() {
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if err := c.send(protocol.MsgPing, nil); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	for {
+		_, raw, err := c.conn.ReadMessage()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+				return nil
+			}
+			return err
+		}
+
+		var env protocol.Envelope
+		if err := json.Unmarshal(raw, &env); err != nil {
+			continue
+		}
+
+		switch env.Type {
+		case protocol.MsgPeerSync:
+			if h.OnPeerSync != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.PeerSyncEvent](env); err == nil {
+					h.OnPeerSync(evt)
+				}
+			}
+		case protocol.MsgPeerLeft:
+			if h.OnPeerLeft != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.PeerLeftEvent](env); err == nil {
+					h.OnPeerLeft(evt)
+				}
+			}
+		case protocol.MsgPunchStart:
+			if h.OnPunchStart != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.PunchStartEvent](env); err == nil {
+					h.OnPunchStart(evt)
+				}
+			}
+		case protocol.MsgError:
+			if h.OnError != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.ErrorPayload](env); err == nil {
+					h.OnError(evt)
+				}
+			}
+		}
+	}
+}
+
+// LeaveRoom notifies the server of an intentional room departure.
+func (c *Client) LeaveRoom() error {
+	return c.send(protocol.MsgLeaveRoom, nil)
+}
+
+// Close closes the WebSocket connection.
+func (c *Client) Close() error {
+	var err error
+	c.once.Do(func() {
+		close(c.closed)
+		err = c.conn.Close()
+	})
+	return err
+}
+
+func (c *Client) send(msgType protocol.MessageType, payload any) error {
+	select {
+	case <-c.closed:
+		return errors.New("signaling client closed")
+	default:
+	}
+
+	raw, err := protocol.MarshalEnvelope(msgType, payload)
+	if err != nil {
+		return err
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	return c.conn.WriteMessage(websocket.TextMessage, raw)
+}

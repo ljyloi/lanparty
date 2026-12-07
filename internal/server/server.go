@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"time"
 )
@@ -14,6 +15,7 @@ type Server struct {
 	cfg   Config
 	lobby *Lobby
 	relay *RelayServer
+	hub   *signalingHub
 }
 
 // New creates a configured Server instance.
@@ -22,46 +24,81 @@ func New(cfg Config) *Server {
 		cfg:   cfg,
 		lobby: NewLobby(cfg.GroupSecret, cfg.MaxPlayers),
 		relay: NewRelayServer(cfg.UDPAddr),
+		hub:   newSignalingHub(),
 	}
 }
 
-// Run starts both the HTTP signaling server and the UDP relay server until ctx is canceled.
-func (s *Server) Run(ctx context.Context) error {
+// Handler constructs the HTTP mux for health checks, lobby listing, and WebSocket signaling.
+func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealth)
 	mux.HandleFunc("/api/rooms", s.handleListRooms)
 	mux.HandleFunc("/ws", s.handleSignalingWS)
+	return mux
+}
+
+// RelayAddr returns the active bound UDP relay address (useful when UDPAddr is ":0").
+func (s *Server) RelayAddr() string {
+	return s.advertisedRelayAddr()
+}
+
+// Start binds both the HTTP/WS listener and the UDP relay listener immediately,
+// runs both serve loops in background goroutines, and returns their bound addresses.
+func (s *Server) Start(ctx context.Context) (httpAddr, udpAddr string, done <-chan error, err error) {
+	udpConn, err := s.relay.Listen()
+	if err != nil {
+		return "", "", nil, err
+	}
+
+	httpLn, err := net.Listen("tcp", s.cfg.HTTPAddr)
+	if err != nil {
+		_ = udpConn.Close()
+		return "", "", nil, err
+	}
 
 	httpSrv := &http.Server{
-		Addr:              s.cfg.HTTPAddr,
-		Handler:           mux,
+		Handler:           s.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	errCh := make(chan error, 2)
+	doneCh := make(chan error, 1)
 
 	go func() {
-		errCh <- s.relay.Run(ctx)
+		errCh <- s.relay.Serve(ctx, udpConn)
 	}()
 
 	go func() {
-		log.Printf("[signaling] listening on HTTP %s", s.cfg.HTTPAddr)
-		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Printf("[signaling] listening on HTTP %s", httpLn.Addr())
+		if err := httpSrv.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 			return
 		}
 		errCh <- nil
 	}()
 
-	select {
-	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutdownCtx)
-		return nil
-	case err := <-errCh:
+	go func() {
+		select {
+		case <-ctx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = httpSrv.Shutdown(shutdownCtx)
+			doneCh <- nil
+		case err := <-errCh:
+			doneCh <- err
+		}
+	}()
+
+	return httpLn.Addr().String(), udpConn.LocalAddr().String(), doneCh, nil
+}
+
+// Run starts both the HTTP signaling server and the UDP relay server until ctx is canceled.
+func (s *Server) Run(ctx context.Context) error {
+	_, _, done, err := s.Start(ctx)
+	if err != nil {
 		return err
 	}
+	return <-done
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -72,11 +109,4 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleListRooms(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(s.lobby.ListRooms())
-}
-
-func (s *Server) handleSignalingWS(w http.ResponseWriter, _ *http.Request) {
-	// TODO(Phase 1): Upgrade to WebSocket (e.g. coder/websocket or gorilla/websocket),
-	// bind connection lifecycle to Lobby.Join/Leave and RelayServer.RegisterSession/UnregisterSession,
-	// and broadcast peer_sync / peer_left / punch_start events.
-	http.Error(w, "WebSocket signaling endpoint scaffolded (Phase 1 TODO)", http.StatusNotImplemented)
 }

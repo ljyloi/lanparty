@@ -24,6 +24,7 @@ type RelayServer struct {
 	addr string
 
 	mu       sync.RWMutex
+	bound    string
 	byToken  map[uint64]*RelaySession
 	byPeerID map[uint64]*RelaySession
 }
@@ -35,6 +36,16 @@ func NewRelayServer(addr string) *RelayServer {
 		byToken:  make(map[uint64]*RelaySession),
 		byPeerID: make(map[uint64]*RelaySession),
 	}
+}
+
+// BoundAddr returns the actual UDP address after Listen/Run starts.
+func (r *RelayServer) BoundAddr() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.bound != "" {
+		return r.bound
+	}
+	return r.addr
 }
 
 // RegisterSession authorizes a room member to use the UDP relay.
@@ -60,16 +71,37 @@ func (r *RelayServer) UnregisterSession(peerID uint64) {
 	}
 }
 
-// Run starts the UDP listener until ctx is canceled.
-func (r *RelayServer) Run(ctx context.Context) error {
+// UnregisterRoom revokes relay access for every peer in the specified room.
+func (r *RelayServer) UnregisterRoom(roomCode string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for peerID, sess := range r.byPeerID {
+		if sess.RoomCode == roomCode {
+			delete(r.byToken, sess.SessionToken)
+			delete(r.byPeerID, peerID)
+		}
+	}
+}
+
+// Listen binds the UDP socket without blocking so callers can inspect BoundAddr
+// before starting Serve.
+func (r *RelayServer) Listen() (*net.UDPConn, error) {
 	udpAddr, err := net.ResolveUDPAddr("udp", r.addr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	conn, err := net.ListenUDP("udp", udpAddr)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	r.mu.Lock()
+	r.bound = conn.LocalAddr().String()
+	r.mu.Unlock()
+	return conn, nil
+}
+
+// Serve runs the packet dispatch loop on an already-bound UDPConn until ctx is canceled.
+func (r *RelayServer) Serve(ctx context.Context, conn *net.UDPConn) error {
 	defer conn.Close()
 
 	go func() {
@@ -91,6 +123,15 @@ func (r *RelayServer) Run(ctx context.Context) error {
 		}
 		r.handlePacket(conn, src, buf[:n])
 	}
+}
+
+// Run binds and serves UDP relay traffic until ctx is canceled.
+func (r *RelayServer) Run(ctx context.Context) error {
+	conn, err := r.Listen()
+	if err != nil {
+		return err
+	}
+	return r.Serve(ctx, conn)
 }
 
 func (r *RelayServer) handlePacket(conn *net.UDPConn, src *net.UDPAddr, pkt []byte) {
@@ -119,8 +160,14 @@ func (r *RelayServer) forwardRelay(conn *net.UDPConn, src *net.UDPAddr, frame pr
 		r.mu.Unlock()
 		return
 	}
-	// Refresh sender's reflexive UDP address (handles NAT rebinding).
+	// Always refresh sender's reflexive UDP address (handles initial bind & NAT rebinding).
 	sender.Addr = src
+
+	// Empty payload with TargetPeerID == 0 acts as a relay address-registration / keepalive packet.
+	if frame.TargetPeerID == 0 || len(frame.Payload) == 0 {
+		r.mu.Unlock()
+		return
+	}
 
 	target, targetOK := r.byPeerID[frame.TargetPeerID]
 	var targetAddr *net.UDPAddr

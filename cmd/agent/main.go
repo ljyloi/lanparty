@@ -18,6 +18,7 @@ func main() {
 	var gamePort uint
 
 	flag.StringVar(&cfg.ServerURL, "server", cfg.ServerURL, "Signaling WebSocket URL")
+	flag.StringVar(&cfg.RelayAddr, "relay", "", "Override UDP relay address (optional)")
 	flag.StringVar(&cfg.GroupSecret, "secret", os.Getenv("LANPARTY_SECRET"), "Shared group secret")
 	flag.StringVar(&cfg.RoomCode, "room", "", "Room code to create or join")
 	flag.StringVar(&cfg.RoomPass, "password", "", "Optional room password")
@@ -26,6 +27,7 @@ func main() {
 	flag.StringVar(&cfg.Game, "game", "", "Game title (host only, e.g. Civilization VI)")
 	flag.StringVar(&cfg.Title, "title", "", "Room title (host only)")
 	flag.UintVar(&gamePort, "game-port", 0, "Game LAN port (host only)")
+	flag.StringVar(&cfg.AdapterName, "adapter", cfg.AdapterName, "Virtual TUN adapter name")
 	flag.Parse()
 
 	cfg.Role = protocol.Role(role)

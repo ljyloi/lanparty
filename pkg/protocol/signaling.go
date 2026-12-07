@@ -1,6 +1,9 @@
 package protocol
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 // Role defines a participant's role in a star-topology room.
 type Role string
@@ -33,11 +36,54 @@ type Envelope struct {
 	Payload json.RawMessage `json:"payload,omitempty"`
 }
 
+// MarshalEnvelope encodes a typed payload into a JSON signaling Envelope.
+func MarshalEnvelope(msgType MessageType, payload any) ([]byte, error) {
+	var raw json.RawMessage
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("marshal payload for %s: %w", msgType, err)
+		}
+		raw = b
+	}
+	return json.Marshal(Envelope{
+		Type:    msgType,
+		Payload: raw,
+	})
+}
+
+// UnmarshalPayload decodes an Envelope's payload into the target Go type.
+func UnmarshalPayload[T any](env Envelope) (T, error) {
+	var out T
+	if len(env.Payload) == 0 {
+		return out, nil
+	}
+	if err := json.Unmarshal(env.Payload, &out); err != nil {
+		return out, fmt.Errorf("unmarshal payload for %s: %w", env.Type, err)
+	}
+	return out, nil
+}
+
 // Endpoints holds candidate UDP endpoints reported by an agent.
 type Endpoints struct {
 	V6  string `json:"v6,omitempty"`
 	V4  string `json:"v4,omitempty"`
 	LAN string `json:"lan,omitempty"`
+}
+
+// CandidateList returns all non-empty candidate addresses ordered by priority.
+func (e Endpoints) CandidateList() []string {
+	var out []string
+	if e.LAN != "" {
+		out = append(out, e.LAN)
+	}
+	if e.V6 != "" {
+		out = append(out, e.V6)
+	}
+	if e.V4 != "" {
+		out = append(out, e.V4)
+	}
+	return out
 }
 
 // JoinRoomRequest is sent by a host creating a room or a guest joining one.
@@ -54,21 +100,22 @@ type JoinRoomRequest struct {
 	Endpoints   Endpoints `json:"endpoints"`
 }
 
-// RoomJoinedResponse confirms room entry and delivers virtual IP and relay token.
+// RoomJoinedResponse confirms room entry and delivers virtual IP and relay credentials.
 type RoomJoinedResponse struct {
 	RoomCode   string     `json:"room_code"`
+	PeerID     uint64     `json:"peer_id"`
 	Role       Role       `json:"role"`
 	AssignedIP string     `json:"assigned_ip"`
 	SubnetCIDR string     `json:"subnet_cidr"`
 	MTU        int        `json:"mtu"`
 	RelayAddr  string     `json:"relay_addr"`
-	RelayToken string     `json:"relay_token"`
+	RelayToken uint64     `json:"relay_token"`
 	Peers      []PeerInfo `json:"peers,omitempty"`
 }
 
 // PeerInfo describes a remote WireGuard peer in the room.
 type PeerInfo struct {
-	PeerID     string   `json:"peer_id"`
+	PeerID     uint64   `json:"peer_id"`
 	PlayerName string   `json:"player_name,omitempty"`
 	Role       Role     `json:"role"`
 	VirtualIP  string   `json:"virtual_ip"`
@@ -84,18 +131,19 @@ type PeerSyncEvent struct {
 	Peer       PeerInfo `json:"peer"`
 }
 
-// PeerLeftEvent notifies an agent that a peer disconnected.
+// PeerLeftEvent notifies an agent that a peer disconnected (or the host closed the room).
 type PeerLeftEvent struct {
-	RoomCode  string `json:"room_code"`
-	PeerID    string `json:"peer_id"`
-	VirtualIP string `json:"virtual_ip"`
-	WGPubKey  string `json:"wg_pubkey"`
+	RoomCode   string `json:"room_code"`
+	PeerID     uint64 `json:"peer_id"`
+	VirtualIP  string `json:"virtual_ip"`
+	WGPubKey   string `json:"wg_pubkey"`
+	RoomClosed bool   `json:"room_closed,omitempty"`
 }
 
 // PunchStartEvent coordinates simultaneous UDP hole punching between two peers.
 type PunchStartEvent struct {
 	RoomCode   string   `json:"room_code"`
-	TargetID   string   `json:"target_id"`
+	TargetID   uint64   `json:"target_id"`
 	Candidates []string `json:"candidates"`
 	StartAtMs  int64    `json:"start_at_ms"`
 }

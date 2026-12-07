@@ -1,29 +1,202 @@
 package tunnel
 
-import "context"
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+
+	"golang.zx2c4.com/wireguard/conn"
+	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/tun"
+)
 
 // PeerConfig holds WireGuard peer parameters applied to the user-space engine.
 type PeerConfig struct {
-	PublicKey           string
+	PeerID              uint64
+	PublicKeyBase64     string
+	Endpoint            string
 	AllowedIPs          []string
 	PersistentKeepalive int
 }
 
 // EngineConfig configures the local user-space WireGuard instance.
 type EngineConfig struct {
-	AdapterName string
-	PrivateKey  string
-	VirtualIP   string
-	SubnetCIDR  string
-	MTU         int
-	IsHost      bool
+	AdapterName   string
+	PrivateKeyHex string
+	VirtualIP     string
+	SubnetCIDR    string
+	MTU           int
+	IsHost        bool
+	LogLevel      int
 }
 
 // Engine abstracts the user-space WireGuard device (wireguard-go + wintun).
-// Phase 1 will provide the concrete wireguard-go implementation behind this interface.
 type Engine interface {
 	Start(ctx context.Context, cfg EngineConfig) error
 	AddOrUpdatePeer(peer PeerConfig) error
-	RemovePeer(publicKey string) error
+	RemovePeer(publicKeyBase64 string) error
 	Close() error
+}
+
+// WireGuardEngine wraps a user-space wireguard-go Device backed by a custom conn.Bind
+// and either a real OS TUN (Wintun on Windows) or an injected MemoryTUN (for tests).
+type WireGuardEngine struct {
+	bind      conn.Bind
+	customTUN tun.Device
+
+	mu         sync.Mutex
+	dev        *device.Device
+	tunDev     tun.Device
+	managedTUN bool
+	adapter    string
+}
+
+// NewWireGuardEngine creates a WireGuardEngine. If customTUN is nil, Start will create
+// an OS TUN adapter (Wintun on Windows) and configure its IP/MTU automatically.
+func NewWireGuardEngine(bind conn.Bind, customTUN tun.Device) *WireGuardEngine {
+	return &WireGuardEngine{
+		bind:      bind,
+		customTUN: customTUN,
+	}
+}
+
+// Start brings up the WireGuard device and applies local private key configuration.
+func (e *WireGuardEngine) Start(_ context.Context, cfg EngineConfig) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.dev != nil {
+		return fmt.Errorf("wireguard engine already started")
+	}
+
+	var tunDev tun.Device
+	var err error
+	managed := false
+
+	if e.customTUN != nil {
+		tunDev = e.customTUN
+	} else {
+		tunDev, err = tun.CreateTUN(cfg.AdapterName, cfg.MTU)
+		if err != nil {
+			return fmt.Errorf("create TUN adapter %q (ensure Administrator rights and wintun.dll): %w", cfg.AdapterName, err)
+		}
+		managed = true
+	}
+
+	logLevel := cfg.LogLevel
+	if logLevel == 0 {
+		logLevel = device.LogLevelError
+	}
+	logger := device.NewLogger(logLevel, fmt.Sprintf("[wg/%s] ", cfg.AdapterName))
+	dev := device.NewDevice(tunDev, e.bind, logger)
+
+	uapi := fmt.Sprintf("private_key=%s\nlisten_port=0\n", cfg.PrivateKeyHex)
+	if err := dev.IpcSet(uapi); err != nil {
+		dev.Close()
+		if managed {
+			_ = tunDev.Close()
+		}
+		return fmt.Errorf("configure wireguard private key: %w", err)
+	}
+
+	if err := dev.Up(); err != nil {
+		dev.Close()
+		if managed {
+			_ = tunDev.Close()
+		}
+		return fmt.Errorf("bring wireguard device up: %w", err)
+	}
+
+	if managed {
+		if err := ConfigureAdapter(AdapterConfig{
+			Name:       cfg.AdapterName,
+			VirtualIP:  cfg.VirtualIP,
+			SubnetCIDR: cfg.SubnetCIDR,
+			MTU:        cfg.MTU,
+			Metric:     1,
+		}); err != nil {
+			dev.Close()
+			return fmt.Errorf("configure OS adapter %q: %w", cfg.AdapterName, err)
+		}
+	}
+
+	e.dev = dev
+	e.tunDev = tunDev
+	e.managedTUN = managed
+	e.adapter = cfg.AdapterName
+	return nil
+}
+
+// AddOrUpdatePeer registers or updates a remote WireGuard peer via UAPI.
+func (e *WireGuardEngine) AddOrUpdatePeer(peer PeerConfig) error {
+	e.mu.Lock()
+	dev := e.dev
+	e.mu.Unlock()
+
+	if dev == nil {
+		return fmt.Errorf("wireguard engine not started")
+	}
+
+	pubHex, err := Base64KeyToHex(peer.PublicKeyBase64)
+	if err != nil {
+		return err
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "public_key=%s\n", pubHex)
+	if peer.Endpoint != "" {
+		fmt.Fprintf(&b, "endpoint=%s\n", peer.Endpoint)
+	}
+	if len(peer.AllowedIPs) > 0 {
+		b.WriteString("replace_allowed_ips=true\n")
+		for _, cidr := range peer.AllowedIPs {
+			fmt.Fprintf(&b, "allowed_ip=%s\n", cidr)
+		}
+	}
+	if peer.PersistentKeepalive > 0 {
+		fmt.Fprintf(&b, "persistent_keepalive_interval=%d\n", peer.PersistentKeepalive)
+	}
+
+	if err := dev.IpcSet(b.String()); err != nil {
+		return fmt.Errorf("apply peer %d config: %w", peer.PeerID, err)
+	}
+	return nil
+}
+
+// RemovePeer removes a disconnected peer from the WireGuard device.
+func (e *WireGuardEngine) RemovePeer(publicKeyBase64 string) error {
+	e.mu.Lock()
+	dev := e.dev
+	e.mu.Unlock()
+
+	if dev == nil {
+		return nil
+	}
+	pubHex, err := Base64KeyToHex(publicKeyBase64)
+	if err != nil {
+		return err
+	}
+	uapi := fmt.Sprintf("public_key=%s\nremove=true\n", pubHex)
+	return dev.IpcSet(uapi)
+}
+
+// Close shuts down the WireGuard device and cleans up the virtual adapter.
+func (e *WireGuardEngine) Close() error {
+	e.mu.Lock()
+	dev := e.dev
+	managed := e.managedTUN
+	adapter := e.adapter
+	e.dev = nil
+	e.tunDev = nil
+	e.managedTUN = false
+	e.mu.Unlock()
+
+	if dev != nil {
+		dev.Close()
+	}
+	if managed {
+		_ = CleanupAdapter(adapter)
+	}
+	return nil
 }

@@ -33,18 +33,33 @@ lanparty/
 ## 快速开始
 
 ```bash
-# 运行全部单元测试
-go test ./...
+# 运行全部单元测试与 Phase 1 端到端 WireGuard 中继互通测试
+go test -v ./...
 
 # 构建服务端与客户端 CLI
-go build ./cmd/server
-go build ./cmd/agent
+go build -o bin/lanparty-server.exe ./cmd/server
+go build -o bin/lanparty-agent.exe ./cmd/agent
+```
+
+### Phase 1 实机运行（Windows）
+
+在 Windows 上启用真实虚拟网卡需要将官方签名的 `wintun.dll`（amd64，可从 [wintun.net](https://www.wintun.net/) 下载）放到 `lanparty-agent.exe` 同级目录，并以**管理员权限**运行：
+
+```powershell
+# 1. 启动公网（或本地）信令与加密中继服务端
+.\bin\lanparty-server.exe -http :8080 -udp :3478 -public-relay <你的VPS公网IP>:3478 -secret myparty
+
+# 2. 房主建房（获得虚拟 IP 10.10.0.1）
+.\bin\lanparty-agent.exe -server ws://<你的VPS公网IP>:8080/ws -secret myparty -room 8848 -role host -name Alice -game "Civilization VI"
+
+# 3. 玩家入房（获得虚拟 IP 10.10.0.2，随后可直接 ping 10.10.0.1）
+.\bin\lanparty-agent.exe -server ws://<你的VPS公网IP>:8080/ws -secret myparty -room 8848 -role guest -name Bob
 ```
 
 ## 迭代路线图
 
 - [x] **Phase 0（骨架）**：初始化仓库、共享协议与分流器、服务端内存大厅/UDP 中继骨架、客户端网络栈与 TUN 拦截规则。
-- [ ] **Phase 1（通网）**：接入 WebSocket 信令与 `wireguard-go` + `wintun`，通过 VPS 中继跑通 `10.10.0.1 ↔ 10.10.0.2` 互通。
-- [ ] **Phase 2（直连）**：实现自定义 `conn.Bind`（MagicSock）、IPv6 4-over-6 防火墙同时打洞、IPv4 NAT 打洞与路径切换徽章。
-- [ ] **Phase 3（游戏适配）**：落地 `InterceptTUN` 广播/组播透传、房主用户态 L3 转发、Windows Metric=1 / Private 网络自动配置，《文明 6》+《Minecraft》实测。
+- [x] **Phase 1（通网）**：接入 WebSocket 信令与 `wireguard-go` + `wintun`，实现自定义 `RelayBind`（逻辑 Peer Endpoint），跑通 `10.10.0.1 ↔ 10.10.0.2` 端到端加密中继互通。
+- [ ] **Phase 2（直连）**：实现公网地址反射（Echo/STUN）、IPv6 4-over-6 防火墙同时打洞、IPv4 NAT 打洞、Happy Eyeballs 自动切换与连接状态徽章。
+- [ ] **Phase 3（游戏适配）**：落地 `InterceptTUN` 广播/组播透传、房主用户态 L3 转发、Windows Private 网络与广播路由自动配置，《文明 6》+《Minecraft》实测。
 - [ ] **Phase 4（体验打磨）**：Wails 便携单文件 GUI、游戏大厅列表、「谁最适合当房主」网络体检。

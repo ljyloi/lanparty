@@ -2,6 +2,7 @@ package netstack
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 
@@ -66,6 +67,25 @@ func (m *DualStackMux) V6LocalAddr() *net.UDPAddr {
 	return m.v6Conn.LocalAddr().(*net.UDPAddr)
 }
 
+// SendTo writes a UDP datagram via the matching address-family socket.
+func (m *DualStackMux) SendTo(dst *net.UDPAddr, data []byte) error {
+	if dst == nil {
+		return errors.New("nil destination address")
+	}
+	if dst.IP.To4() != nil {
+		if m.v4Conn == nil {
+			return errors.New("ipv4 socket unavailable")
+		}
+		_, err := m.v4Conn.WriteToUDP(data, dst)
+		return err
+	}
+	if m.v6Conn == nil {
+		return errors.New("ipv6 socket unavailable")
+	}
+	_, err := m.v6Conn.WriteToUDP(data, dst)
+	return err
+}
+
 // Close shuts down both sockets.
 func (m *DualStackMux) Close() error {
 	var firstErr error
@@ -83,8 +103,6 @@ func (m *DualStackMux) Close() error {
 }
 
 // RunDispatch starts read loops on available sockets and routes packets via protocol.ClassifyPacket.
-// TODO(Phase 1/2): Implement wireguard-go conn.Bind on top of DualStackMux so WireGuard
-// traffic, Echo/STUN probes, Punch Ping/Pong, and Relay frames share these exact sockets.
 func (m *DualStackMux) RunDispatch(ctx context.Context, handler PacketHandler) {
 	if m.v4Conn != nil {
 		go dispatchLoop(ctx, m.v4Conn, handler)
@@ -99,7 +117,7 @@ func dispatchLoop(ctx context.Context, conn *net.UDPConn, handler PacketHandler)
 	for {
 		n, src, err := conn.ReadFromUDP(buf)
 		if err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
 			continue
