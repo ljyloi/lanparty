@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"github.com/ljyloi/lanparty/internal/agent"
+	"github.com/ljyloi/lanparty/internal/agent/tunnel"
 	"github.com/ljyloi/lanparty/pkg/protocol"
 )
 
@@ -16,6 +17,7 @@ func main() {
 	cfg := agent.DefaultConfig()
 	var role string
 	var gamePort uint
+	var memPing bool
 
 	flag.StringVar(&cfg.ServerURL, "server", cfg.ServerURL, "Signaling WebSocket URL")
 	flag.StringVar(&cfg.RelayAddr, "relay", "", "Override UDP relay address (optional)")
@@ -28,6 +30,7 @@ func main() {
 	flag.StringVar(&cfg.Title, "title", "", "Room title (host only)")
 	flag.UintVar(&gamePort, "game-port", 0, "Game LAN port (host only)")
 	flag.StringVar(&cfg.AdapterName, "adapter", cfg.AdapterName, "Virtual TUN adapter name")
+	flag.BoolVar(&memPing, "mem-ping", false, "Run with in-memory TUN that auto-replies to ICMP pings (for single-host testing)")
 	flag.Parse()
 
 	cfg.Role = protocol.Role(role)
@@ -41,7 +44,27 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	a := agent.New(cfg)
+	var opts []agent.Option
+	if memPing {
+		memTUN := tunnel.NewMemoryTUN("mem-ping", cfg.MTU)
+		defer memTUN.Close()
+		opts = append(opts, agent.WithCustomTUN(memTUN))
+
+		go func() {
+			for {
+				pkt, err := memTUN.ReadInbound(ctx)
+				if err != nil {
+					return
+				}
+				if reply, ok := tunnel.BuildICMPEchoReply(pkt); ok {
+					_ = memTUN.InjectOutbound(reply)
+				}
+			}
+		}()
+		log.Println("[agent] running in -mem-ping debug mode (in-memory TUN + ICMP Echo responder)")
+	}
+
+	a := agent.New(cfg, opts...)
 	if err := a.Run(ctx); err != nil {
 		log.Fatalf("agent exited with error: %v", err)
 	}
