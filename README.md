@@ -1,0 +1,50 @@
+# LANParty
+
+面向游戏玩家的轻量级、可自托管虚拟局域网 P2P 联机工具（基于用户态 WireGuard），专为《文明 6》《Minecraft》《幻兽帕鲁》《星露谷物语》等局域网派对游戏打造。
+
+## 核心特点
+
+- **房主中心星型拓扑（Hub-and-Spoke）**：替代复杂全互联 Mesh，建连复杂度从 O(N²) 降为 O(N)，玩家端仅需配置 1 个 Peer（房主）。
+- **4-over-6 优先 + Happy Eyeballs 择优**：虚拟内网统一 `10.10.0.0/24`（兼容只认 IPv4 的老游戏），外层自动择优：`LAN 直连 > IPv6 公网直连 (4-over-6) > IPv4 NAT 打洞 > VPS 加密中继兜底`。
+- **深度局域网游戏适配**：
+  - 广播/组播捕获与单播透传（支持《文明 6》`255.255.255.255` 与《Minecraft》`224.0.2.60`）。
+  - 房主用户态三层转发（`10.10.0.x -> 10.10.0.y`），兼容玩家间状态互访，不污染系统路由表。
+  - Windows 虚拟网卡自动调优（MTU `1280`、Interface Metric `1`、专用网络 `Private`、退出零残留）。
+- **极轻自托管 VPS**：服务端单二进制，内存维护游戏大厅、WebSocket 信令、公网地址探测与端到端加密 UDP 中继（服务器无法解密游戏流量）。
+
+## 项目结构
+
+```text
+lanparty/
+├── cmd/
+│   ├── server/                 # 公网轻量 VPS 服务端（大厅 + 信令 + 地址探测 + UDP 加密中继）
+│   └── agent/                  # 客户端 Agent CLI（后续可直接被 Wails GUI 复用）
+├── pkg/
+│   └── protocol/               # 共享信令 JSON 协议、UDP 包分类器、Relay/Punch 帧编解码
+├── internal/
+│   ├── server/                 # 服务端核心：内存大厅、房间/IP 管理、UDP 中继
+│   └── agent/
+│       ├── netstack/           # 双栈独立 Socket 复用、Happy Eyeballs 路径择优
+│       └── tunnel/             # WireGuard 引擎抽象、InterceptTUN 拦截规则、Windows 网卡配置
+└── docs/
+    └── design.md               # 详细架构与协议设计文档
+```
+
+## 快速开始
+
+```bash
+# 运行全部单元测试
+go test ./...
+
+# 构建服务端与客户端 CLI
+go build ./cmd/server
+go build ./cmd/agent
+```
+
+## 迭代路线图
+
+- [x] **Phase 0（骨架）**：初始化仓库、共享协议与分流器、服务端内存大厅/UDP 中继骨架、客户端网络栈与 TUN 拦截规则。
+- [ ] **Phase 1（通网）**：接入 WebSocket 信令与 `wireguard-go` + `wintun`，通过 VPS 中继跑通 `10.10.0.1 ↔ 10.10.0.2` 互通。
+- [ ] **Phase 2（直连）**：实现自定义 `conn.Bind`（MagicSock）、IPv6 4-over-6 防火墙同时打洞、IPv4 NAT 打洞与路径切换徽章。
+- [ ] **Phase 3（游戏适配）**：落地 `InterceptTUN` 广播/组播透传、房主用户态 L3 转发、Windows Metric=1 / Private 网络自动配置，《文明 6》+《Minecraft》实测。
+- [ ] **Phase 4（体验打磨）**：Wails 便携单文件 GUI、游戏大厅列表、「谁最适合当房主」网络体检。

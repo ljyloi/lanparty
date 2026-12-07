@@ -1,0 +1,245 @@
+package server
+
+import (
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/ljyloi/lanparty/pkg/protocol"
+)
+
+var (
+	ErrUnauthorized     = errors.New("invalid group secret")
+	ErrInvalidPassword  = errors.New("invalid room password")
+	ErrRoomExists       = errors.New("room already exists")
+	ErrRoomNotFound     = errors.New("room not found")
+	ErrRoomFull         = errors.New("room is full")
+	ErrInvalidRoomCode  = errors.New("room code is required")
+	ErrInvalidRole      = errors.New("invalid role")
+	ErrDuplicatePubKey  = errors.New("wireguard public key already in room")
+)
+
+// Member represents a connected participant inside a room.
+type Member struct {
+	PeerID     uint64
+	PlayerName string
+	Role       protocol.Role
+	VirtualIP  string
+	WGPubKey   string
+	RelayToken uint64
+	Endpoints  protocol.Endpoints
+	JoinedAt   time.Time
+}
+
+// Room holds the live star-topology state for a game session.
+type Room struct {
+	Code       string
+	Game       string
+	Title      string
+	GamePort   uint16
+	Password   string
+	MaxPlayers int
+	CreatedAt  time.Time
+
+	Host    *Member
+	Members map[uint64]*Member // keyed by PeerID
+	UsedIPs map[byte]bool      // last octet in 10.10.0.x (1 = host, 2..254 = guests)
+}
+
+// Lobby manages active rooms in memory. Rooms are automatically torn down
+// when the host disconnects or the last member leaves.
+type Lobby struct {
+	mu          sync.RWMutex
+	groupSecret string
+	maxPlayers  int
+	rooms       map[string]*Room
+}
+
+// NewLobby creates a new in-memory game lobby.
+func NewLobby(groupSecret string, maxPlayers int) *Lobby {
+	if maxPlayers <= 1 || maxPlayers > 254 {
+		maxPlayers = DefaultMaxPlayers
+	}
+	return &Lobby{
+		groupSecret: groupSecret,
+		maxPlayers:  maxPlayers,
+		rooms:       make(map[string]*Room),
+	}
+}
+
+// Join creates a room (if RoleHost) or adds a guest (if RoleGuest), assigning a
+// deterministic virtual IP (10.10.0.1 for host, 10.10.0.2+ for guests) and relay token.
+func (l *Lobby) Join(req protocol.JoinRoomRequest) (*Member, []*Member, error) {
+	if l.groupSecret != "" && req.GroupSecret != l.groupSecret {
+		return nil, nil, ErrUnauthorized
+	}
+	if req.RoomCode == "" {
+		return nil, nil, ErrInvalidRoomCode
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	switch req.Role {
+	case protocol.RoleHost:
+		if _, exists := l.rooms[req.RoomCode]; exists {
+			return nil, nil, ErrRoomExists
+		}
+		member := &Member{
+			PeerID:     randomUint64(),
+			PlayerName: req.PlayerName,
+			Role:       protocol.RoleHost,
+			VirtualIP:  DefaultHostIP,
+			WGPubKey:   req.WGPubKey,
+			RelayToken: randomUint64(),
+			Endpoints:  req.Endpoints,
+			JoinedAt:   time.Now(),
+		}
+		room := &Room{
+			Code:       req.RoomCode,
+			Game:       req.Game,
+			Title:      req.Title,
+			GamePort:   req.GamePort,
+			Password:   req.RoomPass,
+			MaxPlayers: l.maxPlayers,
+			CreatedAt:  time.Now(),
+			Host:       member,
+			Members:    map[uint64]*Member{member.PeerID: member},
+			UsedIPs:    map[byte]bool{1: true},
+		}
+		l.rooms[req.RoomCode] = room
+		return member, nil, nil
+
+	case protocol.RoleGuest:
+		room, exists := l.rooms[req.RoomCode]
+		if !exists {
+			return nil, nil, ErrRoomNotFound
+		}
+		if room.Password != "" && room.Password != req.RoomPass {
+			return nil, nil, ErrInvalidPassword
+		}
+		if len(room.Members) >= room.MaxPlayers {
+			return nil, nil, ErrRoomFull
+		}
+		for _, m := range room.Members {
+			if req.WGPubKey != "" && m.WGPubKey == req.WGPubKey {
+				return nil, nil, ErrDuplicatePubKey
+			}
+		}
+
+		octet, ok := allocGuestOctet(room.UsedIPs)
+		if !ok {
+			return nil, nil, ErrRoomFull
+		}
+		room.UsedIPs[octet] = true
+
+		member := &Member{
+			PeerID:     randomUint64(),
+			PlayerName: req.PlayerName,
+			Role:       protocol.RoleGuest,
+			VirtualIP:  fmt.Sprintf("10.10.0.%d", octet),
+			WGPubKey:   req.WGPubKey,
+			RelayToken: randomUint64(),
+			Endpoints:  req.Endpoints,
+			JoinedAt:   time.Now(),
+		}
+		room.Members[member.PeerID] = member
+
+		// In star topology, a guest only peers directly with the host.
+		var peers []*Member
+		if room.Host != nil {
+			peers = append(peers, room.Host)
+		}
+		return member, peers, nil
+
+	default:
+		return nil, nil, ErrInvalidRole
+	}
+}
+
+// Leave removes a member from a room. If the leaving member is the host,
+// the entire room is destroyed and roomClosed is returned as true.
+func (l *Lobby) Leave(roomCode string, peerID uint64) (left *Member, roomClosed bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	room, exists := l.rooms[roomCode]
+	if !exists {
+		return nil, false
+	}
+	member, ok := room.Members[peerID]
+	if !ok {
+		return nil, false
+	}
+
+	if member.Role == protocol.RoleHost {
+		delete(l.rooms, roomCode)
+		return member, true
+	}
+
+	delete(room.Members, peerID)
+	if octet, parsed := parseLastOctet(member.VirtualIP); parsed {
+		delete(room.UsedIPs, octet)
+	}
+	if len(room.Members) == 0 {
+		delete(l.rooms, roomCode)
+		return member, true
+	}
+	return member, false
+}
+
+// ListRooms returns public summaries of all active rooms in the lobby.
+func (l *Lobby) ListRooms() []protocol.RoomSummary {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+
+	summaries := make([]protocol.RoomSummary, 0, len(l.rooms))
+	for _, r := range l.rooms {
+		hostName := ""
+		if r.Host != nil {
+			hostName = r.Host.PlayerName
+		}
+		summaries = append(summaries, protocol.RoomSummary{
+			RoomCode:    r.Code,
+			Game:        r.Game,
+			Title:       r.Title,
+			HostName:    hostName,
+			GamePort:    r.GamePort,
+			PlayerCount: len(r.Members),
+			MaxPlayers:  r.MaxPlayers,
+			HasPassword: r.Password != "",
+		})
+	}
+	return summaries
+}
+
+func allocGuestOctet(used map[byte]bool) (byte, bool) {
+	for i := 2; i <= 254; i++ {
+		b := byte(i)
+		if !used[b] {
+			return b, true
+		}
+	}
+	return 0, false
+}
+
+func parseLastOctet(ip string) (byte, bool) {
+	var a, b, c, d int
+	if n, err := fmt.Sscanf(ip, "%d.%d.%d.%d", &a, &b, &c, &d); err != nil || n != 4 || d < 0 || d > 255 {
+		return 0, false
+	}
+	return byte(d), true
+}
+
+func randomUint64() uint64 {
+	var buf [8]byte
+	_, _ = rand.Read(buf[:])
+	v := binary.BigEndian.Uint64(buf[:])
+	if v == 0 {
+		return 1
+	}
+	return v
+}
