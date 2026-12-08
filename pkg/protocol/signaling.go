@@ -148,6 +148,15 @@ type PunchStartEvent struct {
 	StartAtMs  int64    `json:"start_at_ms"`
 }
 
+// ListRoomsRequest asks the server for the lobby room list. The group secret
+// is required when the server is configured with one.
+type ListRoomsRequest struct {
+	GroupSecret string `json:"group_secret,omitempty"`
+}
+
+// GroupSecretHeader carries the group secret on HTTP API requests such as GET /api/rooms.
+const GroupSecretHeader = "X-LANParty-Secret"
+
 // RoomSummary represents a public room entry shown in the lobby.
 type RoomSummary struct {
 	RoomCode    string `json:"room_code"`

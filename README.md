@@ -45,15 +45,35 @@ go build -o bin/lanparty-agent.exe ./cmd/agent
 
 在 Windows 上启用真实虚拟网卡需要将官方签名的 `wintun.dll`（amd64，可从 [wintun.net](https://www.wintun.net/) 下载）放到 `lanparty-agent.exe` 同级目录，并以**管理员权限**运行：
 
+公网信令和大厅接口要求 TLS。下例假设 `party.example.com` 指向 VPS，证书与域名匹配且受客户端信任。
+
 ```powershell
-# 1. 启动公网（或本地）信令与加密中继服务端
-.\bin\lanparty-server.exe -http :8080 -udp :3478 -public-relay <你的VPS公网IP>:3478 -secret myparty
+# 1. 启动公网信令（HTTPS 和 WSS）与 UDP 加密中继
+.\bin\lanparty-server.exe -http :8443 -tls-cert fullchain.pem -tls-key privkey.pem -udp :3478 -public-relay party.example.com:3478 -secret myparty
 
 # 2. 房主建房（获得虚拟 IP 10.10.0.1）
-.\bin\lanparty-agent.exe -server ws://<你的VPS公网IP>:8080/ws -secret myparty -room 8848 -role host -name Alice -game "Civilization VI"
+.\bin\lanparty-agent.exe -server wss://party.example.com:8443/ws -secret myparty -room 8848 -role host -name Alice -game "Civilization VI" -title "Friday Night" -game-port 62900 -password civ6
 
 # 3. 玩家入房（获得虚拟 IP 10.10.0.2，随后可直接 ping 10.10.0.1）
-.\bin\lanparty-agent.exe -server ws://<你的VPS公网IP>:8080/ws -secret myparty -room 8848 -role guest -name Bob
+.\bin\lanparty-agent.exe -server wss://party.example.com:8443/ws -secret myparty -room 8848 -role guest -name Bob -password civ6
+```
+
+也可以由同机反向代理提供 HTTPS 和 WSS，把 HTTP 请求和 WebSocket 升级转发到默认的 `127.0.0.1:8080`。UDP 中继需要单独开放 `3478/udp`。单机调试可以用 `ws://127.0.0.1:8080/ws`。
+
+### 游戏大厅列表
+
+玩家入房前可以先查看服务端大厅中的在线房间（服务端配置了 `-secret` 时需提供相同的群密钥）：
+
+```powershell
+.\bin\lanparty-agent.exe -server wss://party.example.com:8443/ws -secret myparty -list
+# ROOM  GAME             TITLE         HOST   PLAYERS  PORT   PASSWORD
+# 8848  Civilization VI  Friday Night  Alice  1/16     62900  yes
+```
+
+同一份列表也可以通过 HTTPS 获取，群密钥放在 `X-LANParty-Secret` 请求头中，密钥错误时返回 `401`：
+
+```bash
+curl -H "X-LANParty-Secret: myparty" https://party.example.com:8443/api/rooms
 ```
 
 ## 迭代路线图

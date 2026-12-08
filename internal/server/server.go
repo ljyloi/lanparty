@@ -2,12 +2,16 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/ljyloi/lanparty/pkg/protocol"
 )
 
 // Server composes the HTTP/WebSocket control plane, in-memory Lobby, and UDP RelayServer.
@@ -51,20 +55,38 @@ func (s *Server) RelayForwardedPackets() uint64 {
 // Start binds both the HTTP/WS listener and the UDP relay listener immediately,
 // runs both serve loops in background goroutines, and returns their bound addresses.
 func (s *Server) Start(ctx context.Context) (httpAddr, udpAddr string, done <-chan error, err error) {
-	udpConn, err := s.relay.Listen()
-	if err != nil {
-		return "", "", nil, err
+	httpSrv := &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	useTLS := s.cfg.TLSCertFile != "" || s.cfg.TLSKeyFile != ""
+	if useTLS {
+		if s.cfg.TLSCertFile == "" || s.cfg.TLSKeyFile == "" {
+			return "", "", nil, errors.New("both -tls-cert and -tls-key are required")
+		}
+		cert, err := tls.LoadX509KeyPair(s.cfg.TLSCertFile, s.cfg.TLSKeyFile)
+		if err != nil {
+			return "", "", nil, fmt.Errorf("load signaling TLS certificate: %w", err)
+		}
+		httpSrv.TLSConfig = &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{cert},
+		}
 	}
 
 	httpLn, err := net.Listen("tcp", s.cfg.HTTPAddr)
 	if err != nil {
-		_ = udpConn.Close()
 		return "", "", nil, err
 	}
+	if !useTLS && !httpLn.Addr().(*net.TCPAddr).IP.IsLoopback() {
+		_ = httpLn.Close()
+		return "", "", nil, errors.New("listening outside loopback requires TLS (-tls-cert and -tls-key)")
+	}
 
-	httpSrv := &http.Server{
-		Handler:           s.Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
+	udpConn, err := s.relay.Listen()
+	if err != nil {
+		_ = httpLn.Close()
+		return "", "", nil, err
 	}
 
 	errCh := make(chan error, 2)
@@ -75,12 +97,18 @@ func (s *Server) Start(ctx context.Context) (httpAddr, udpAddr string, done <-ch
 	}()
 
 	go func() {
-		log.Printf("[signaling] listening on HTTP %s", httpLn.Addr())
-		if err := httpSrv.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-			return
+		var err error
+		if useTLS {
+			log.Printf("[signaling] listening on HTTPS %s", httpLn.Addr())
+			err = httpSrv.ServeTLS(httpLn, "", "")
+		} else {
+			log.Printf("[signaling] listening on HTTP %s", httpLn.Addr())
+			err = httpSrv.Serve(httpLn)
 		}
-		errCh <- nil
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		errCh <- err
 	}()
 
 	go func() {
@@ -121,7 +149,16 @@ func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) handleListRooms(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleListRooms(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(s.lobby.ListRooms())
+	rooms, err := s.lobby.ListRooms(r.Header.Get(protocol.GroupSecretHeader))
+	if err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(protocol.ErrorPayload{
+			Code:    errorCodeFor(err),
+			Message: err.Error(),
+		})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(rooms)
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -73,8 +74,8 @@ func NewLobby(groupSecret string, maxPlayers int) *Lobby {
 // Join creates a room (if RoleHost) or adds a guest (if RoleGuest), assigning a
 // deterministic virtual IP (10.10.0.1 for host, 10.10.0.2+ for guests) and relay token.
 func (l *Lobby) Join(req protocol.JoinRoomRequest) (*Member, []*Member, error) {
-	if l.groupSecret != "" && req.GroupSecret != l.groupSecret {
-		return nil, nil, ErrUnauthorized
+	if err := l.Authorize(req.GroupSecret); err != nil {
+		return nil, nil, err
 	}
 	if req.RoomCode == "" {
 		return nil, nil, ErrInvalidRoomCode
@@ -191,13 +192,38 @@ func (l *Lobby) Leave(roomCode string, peerID uint64) (left *Member, roomClosed 
 	return member, false
 }
 
-// ListRooms returns public summaries of all active rooms in the lobby.
-func (l *Lobby) ListRooms() []protocol.RoomSummary {
+// Authorize checks a client-supplied group secret against the lobby's secret.
+// Any secret is accepted when the lobby has none configured.
+func (l *Lobby) Authorize(groupSecret string) error {
+	if l.groupSecret != "" && groupSecret != l.groupSecret {
+		return ErrUnauthorized
+	}
+	return nil
+}
+
+// ListRooms returns summaries of all active rooms, oldest first, to clients
+// holding the group secret.
+func (l *Lobby) ListRooms(groupSecret string) ([]protocol.RoomSummary, error) {
+	if err := l.Authorize(groupSecret); err != nil {
+		return nil, err
+	}
+
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
-	summaries := make([]protocol.RoomSummary, 0, len(l.rooms))
+	rooms := make([]*Room, 0, len(l.rooms))
 	for _, r := range l.rooms {
+		rooms = append(rooms, r)
+	}
+	sort.Slice(rooms, func(i, j int) bool {
+		if !rooms[i].CreatedAt.Equal(rooms[j].CreatedAt) {
+			return rooms[i].CreatedAt.Before(rooms[j].CreatedAt)
+		}
+		return rooms[i].Code < rooms[j].Code
+	})
+
+	summaries := make([]protocol.RoomSummary, 0, len(rooms))
+	for _, r := range rooms {
 		hostName := ""
 		if r.Host != nil {
 			hostName = r.Host.PlayerName
@@ -213,7 +239,7 @@ func (l *Lobby) ListRooms() []protocol.RoomSummary {
 			HasPassword: r.Password != "",
 		})
 	}
-	return summaries
+	return summaries, nil
 }
 
 func allocGuestOctet(used map[byte]bool) (byte, bool) {

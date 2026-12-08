@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,8 +31,18 @@ type Client struct {
 	once    sync.Once
 }
 
-// Dial connects to the server WebSocket endpoint (e.g. ws://host:8080/ws).
+// Dial connects to the signaling endpoint. Plaintext WebSockets are for local development only.
 func Dial(ctx context.Context, serverURL string) (*Client, error) {
+	endpoint, err := url.Parse(serverURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse signaling URL: %w", err)
+	}
+	if endpoint.Scheme == "ws" {
+		host := endpoint.Hostname()
+		if !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
+			return nil, errors.New("signaling outside loopback requires wss://")
+		}
+	}
 	conn, _, err := websocket.DefaultDialer.DialContext(ctx, serverURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("dial signaling %s: %w", serverURL, err)
@@ -45,7 +58,21 @@ func (c *Client) JoinRoom(ctx context.Context, req protocol.JoinRoomRequest) (pr
 	if err := c.send(protocol.MsgJoinRoom, req); err != nil {
 		return protocol.RoomJoinedResponse{}, err
 	}
+	return awaitReply[protocol.RoomJoinedResponse](ctx, c, protocol.MsgRoomJoined, "join_room")
+}
 
+// ListRooms sends a list_rooms request and returns the lobby's room list.
+func (c *Client) ListRooms(ctx context.Context, groupSecret string) ([]protocol.RoomSummary, error) {
+	if err := c.send(protocol.MsgListRooms, protocol.ListRoomsRequest{GroupSecret: groupSecret}); err != nil {
+		return nil, err
+	}
+	return awaitReply[[]protocol.RoomSummary](ctx, c, protocol.MsgRoomList, "list_rooms")
+}
+
+// awaitReply reads signaling frames until the expected reply type or an error frame arrives.
+// It must be called before RunLoop starts reading from the connection.
+func awaitReply[T any](ctx context.Context, c *Client, want protocol.MessageType, request string) (T, error) {
+	var zero T
 	deadline := time.Now().Add(10 * time.Second)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
@@ -56,21 +83,19 @@ func (c *Client) JoinRoom(ctx context.Context, req protocol.JoinRoomRequest) (pr
 	for {
 		_, raw, err := c.conn.ReadMessage()
 		if err != nil {
-			return protocol.RoomJoinedResponse{}, fmt.Errorf("read join_room response: %w", err)
+			return zero, fmt.Errorf("read %s response: %w", request, err)
 		}
 		var env protocol.Envelope
 		if err := json.Unmarshal(raw, &env); err != nil {
-			return protocol.RoomJoinedResponse{}, fmt.Errorf("decode signaling envelope: %w", err)
+			return zero, fmt.Errorf("decode signaling envelope: %w", err)
 		}
 
 		switch env.Type {
-		case protocol.MsgRoomJoined:
-			return protocol.UnmarshalPayload[protocol.RoomJoinedResponse](env)
+		case want:
+			return protocol.UnmarshalPayload[T](env)
 		case protocol.MsgError:
 			ep, _ := protocol.UnmarshalPayload[protocol.ErrorPayload](env)
-			return protocol.RoomJoinedResponse{}, fmt.Errorf("server rejected join (%s): %s", ep.Code, ep.Message)
-		case protocol.MsgPong:
-			continue
+			return zero, fmt.Errorf("server rejected %s (%s): %s", request, ep.Code, ep.Message)
 		}
 	}
 }
