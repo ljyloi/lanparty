@@ -59,11 +59,9 @@ func MeasureRelayUDP(ctx context.Context, network, target string) UDPMeasurement
 		if err != nil || observed.Port() == 0 {
 			continue
 		}
+		// A relay reached through translation can report either IP family.
 		// Interface zones have meaning only on the machine that named them.
 		observedIP := observed.Addr().Unmap().WithZone("")
-		if local.Addr().Is4() && observedIP.Is6() {
-			continue
-		}
 		return UDPMeasurement{Local: local, Observed: netip.AddrPortFrom(observedIP, observed.Port()), RTT: rtt}
 	}
 }

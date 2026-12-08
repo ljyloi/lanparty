@@ -12,18 +12,21 @@ import (
 
 func TestMeasureRelayUDPObservedEndpoint(t *testing.T) {
 	t.Run("translated IPv4", func(t *testing.T) {
-		testObservedEndpoint(t, "192.0.2.4:4000", "192.0.2.4:4000")
+		testObservedEndpoint(t, "udp6", net.IPv6loopback, "192.0.2.4:4000", "192.0.2.4:4000")
 	})
-	t.Run("relay-local IPv6 zone", func(t *testing.T) {
-		testObservedEndpoint(t, "[fe80::1%relay-interface]:4000", "[fe80::1]:4000")
+	t.Run("translated IPv6 with relay-local zone", func(t *testing.T) {
+		testObservedEndpoint(t, "udp4", net.IPv4(127, 0, 0, 1), "[fe80::1%relay-interface]:4000", "[fe80::1]:4000")
 	})
 }
 
-func testObservedEndpoint(t *testing.T, observed, want string) {
+func testObservedEndpoint(t *testing.T, network string, ip net.IP, observed, want string) {
 	t.Helper()
-	relay, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
-	if err != nil {
+	relay, err := net.ListenUDP(network, &net.UDPAddr{IP: ip})
+	if err != nil && network == "udp6" {
 		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 	defer relay.Close()
 
@@ -39,8 +42,8 @@ func testObservedEndpoint(t *testing.T, observed, want string) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	m := MeasureRelayUDP(ctx, "udp6", relay.LocalAddr().String())
-	if m.Err != nil || !m.Local.Addr().Is6() || m.Observed != netip.MustParseAddrPort(want) || m.RTT <= 0 {
+	m := MeasureRelayUDP(ctx, network, relay.LocalAddr().String())
+	if m.Err != nil || !m.Local.Addr().IsLoopback() || m.Observed != netip.MustParseAddrPort(want) || m.RTT <= 0 {
 		t.Fatalf("unexpected measurement: %+v, want observed endpoint %s", m, want)
 	}
 }
