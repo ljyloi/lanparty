@@ -3,6 +3,7 @@
 package server
 
 import (
+	"encoding/binary"
 	"fmt"
 	"net"
 	"unsafe"
@@ -38,31 +39,42 @@ func readUDPPacket(conn *net.UDPConn, b, oob []byte) (int, *net.UDPAddr, udpPack
 }
 
 func writeUDPPacket(conn *net.UDPConn, b []byte, dst *net.UDPAddr, path udpPacketPath) (int, error) {
-	if !path.valid || len(path.dst) == 0 {
+	oob := udpPathControlMessage(dst, path)
+	if len(oob) == 0 {
 		return conn.WriteToUDP(b, dst)
-	}
-	var oob []byte
-	if dst.IP.To4() != nil {
-		ip := path.dst.To4()
-		if ip == nil {
-			return conn.WriteToUDP(b, dst)
-		}
-		// Constrain only the source address. Leaving the interface index zero
-		// lets routing choose the egress interface on asymmetric routes.
-		data := make([]byte, 12)
-		copy(data[4:8], ip)
-		oob = socketControlMessage(unix.IPPROTO_IP, unix.IP_PKTINFO, data)
-	} else {
-		ip := path.dst.To16()
-		if ip == nil || ip.To4() != nil {
-			return conn.WriteToUDP(b, dst)
-		}
-		data := make([]byte, 20)
-		copy(data[:16], ip)
-		oob = socketControlMessage(unix.IPPROTO_IPV6, unix.IPV6_PKTINFO, data)
 	}
 	n, _, err := conn.WriteMsgUDP(b, oob, dst)
 	return n, err
+}
+
+func udpPathControlMessage(dst *net.UDPAddr, path udpPacketPath) []byte {
+	if !path.valid || len(path.dst) == 0 {
+		return nil
+	}
+	if dst.IP.To4() != nil {
+		ip := path.dst.To4()
+		if ip == nil {
+			return nil
+		}
+		// Constrain the interface only for link-local sources. Otherwise let
+		// routing choose the egress interface on asymmetric routes.
+		data := make([]byte, 12)
+		if ip.IsLinkLocalUnicast() {
+			binary.NativeEndian.PutUint32(data[0:4], path.ifindex)
+		}
+		copy(data[4:8], ip)
+		return socketControlMessage(unix.IPPROTO_IP, unix.IP_PKTINFO, data)
+	}
+	ip := path.dst.To16()
+	if ip == nil || ip.To4() != nil {
+		return nil
+	}
+	data := make([]byte, 20)
+	copy(data[:16], ip)
+	if ip.IsLinkLocalUnicast() {
+		binary.NativeEndian.PutUint32(data[16:20], path.ifindex)
+	}
+	return socketControlMessage(unix.IPPROTO_IPV6, unix.IPV6_PKTINFO, data)
 }
 
 func parseUDPPathInfo(oob []byte, src *net.UDPAddr) udpPacketPath {
@@ -75,12 +87,12 @@ func parseUDPPathInfo(oob []byte, src *net.UDPAddr) udpPacketPath {
 		if wantIPv4 && msg.Header.Level == unix.IPPROTO_IP && msg.Header.Type == unix.IP_PKTINFO && len(msg.Data) >= 12 {
 			dst := make(net.IP, net.IPv4len)
 			copy(dst, msg.Data[8:12])
-			return udpPacketPath{valid: true, dst: dst}
+			return udpPacketPath{valid: true, ifindex: binary.NativeEndian.Uint32(msg.Data[0:4]), dst: dst}
 		}
 		if !wantIPv4 && msg.Header.Level == unix.IPPROTO_IPV6 && msg.Header.Type == unix.IPV6_PKTINFO && len(msg.Data) >= 20 {
 			dst := make(net.IP, net.IPv6len)
 			copy(dst, msg.Data[:16])
-			return udpPacketPath{valid: true, dst: dst}
+			return udpPacketPath{valid: true, ifindex: binary.NativeEndian.Uint32(msg.Data[16:20]), dst: dst}
 		}
 	}
 	return udpPacketPath{}
