@@ -164,10 +164,12 @@ func writeNetworkReport(out io.Writer, report agent.NetworkReport) error {
 	writeMeasurement(w, "IPv6", report.IPv6)
 	fmt.Fprintln(w)
 	switch {
-	case report.IPv6.Observed.IsValid():
+	case report.IPv6.Observed.Addr().Is6():
 		fmt.Fprintln(w, "Host preference: IPv6 UDP available.")
 	case report.IPv4.Observed.IsValid():
 		fmt.Fprintln(w, "Host preference: IPv4 UDP available.")
+	case report.IPv6.Observed.IsValid():
+		fmt.Fprintln(w, "Host preference: IPv6 UDP available via translation to IPv4.")
 	default:
 		fmt.Fprintln(w, "Host preference: no UDP echo received from this relay.")
 	}
@@ -185,7 +187,9 @@ func writeMeasurement(w io.Writer, family string, m netstack.UDPMeasurement) {
 	}
 
 	result := "reachable"
-	if m.Local != m.Observed {
+	if m.Local.Addr().Is6() && m.Observed.Addr().Is4() {
+		result = "reachable, translated to IPv4"
+	} else if m.Local != m.Observed {
 		result = "reachable, endpoint differs"
 	}
 	fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", family, m.RTT.Round(time.Microsecond), local, m.Observed, result)

@@ -84,7 +84,7 @@ curl -H "X-LANParty-Secret: myparty" https://party.example.com:8443/api/rooms
 .\bin\lanparty-agent.exe -server wss://party.example.com:8443/ws -net-check
 ```
 
-已知中继地址时，可以用 `-relay party.example.com:3478 -net-check` 直接测量。输出显示本地端点和中继观察到的端点，两者不同表示途中发生了地址或端口转换。选房主时可优先考虑 IPv6 UDP 可达的玩家，其次是 IPv4 UDP 可达的玩家。同种情况下，比较对应列的 RTT，优先选延迟较低的玩家。结果只反映到该中继的 UDP 路径，NAT 类型和玩家之间的直连能力需要另外验证。
+已知中继地址时，可以用 `-relay party.example.com:3478 -net-check` 直接测量。输出显示本地端点和中继观察到的端点，两者不同表示途中发生了地址或端口转换。选房主时可优先考虑原生 IPv6 UDP 可达的玩家，其次是 IPv4 UDP 可达的玩家，再其次是经 IPv6 转换到 IPv4 可达的玩家。同种情况下，比较对应行的 RTT，优先选延迟较低的玩家。结果只反映到该中继的 UDP 路径，NAT 类型和玩家之间的直连能力需要另外验证。
 
 ## 迭代路线图
 

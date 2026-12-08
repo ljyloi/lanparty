@@ -56,7 +56,7 @@ func MeasureRelayUDP(ctx context.Context, network, target string) UDPMeasurement
 			continue
 		}
 		observed, err := netip.ParseAddrPort(string(reply[2:n]))
-		if err == nil && observed.Port() != 0 && observed.Addr().Unmap().BitLen() == local.Addr().BitLen() {
+		if err == nil && observed.Port() != 0 {
 			observed = netip.AddrPortFrom(observed.Addr().Unmap(), observed.Port())
 			return UDPMeasurement{Local: local, Observed: observed, RTT: rtt}
 		}
