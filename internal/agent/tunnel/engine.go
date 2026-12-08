@@ -14,6 +14,7 @@ import (
 // PeerConfig holds WireGuard peer parameters applied to the user-space engine.
 type PeerConfig struct {
 	PeerID              uint64
+	VirtualIP           string
 	PublicKeyBase64     string
 	Endpoint            string
 	AllowedIPs          []string
@@ -48,6 +49,7 @@ type WireGuardEngine struct {
 	mu         sync.Mutex
 	dev        *device.Device
 	tunDev     tun.Device
+	intercept  *InterceptTUN
 	managedTUN bool
 	adapter    string
 }
@@ -88,8 +90,9 @@ func (e *WireGuardEngine) Start(_ context.Context, cfg EngineConfig) error {
 	if logLevel == 0 {
 		logLevel = device.LogLevelError
 	}
+	intercept := NewInterceptTUN(tunDev, cfg.VirtualIP, cfg.SubnetCIDR, cfg.IsHost)
 	logger := device.NewLogger(logLevel, fmt.Sprintf("[wg/%s] ", cfg.AdapterName))
-	dev := device.NewDevice(tunDev, e.bind, logger)
+	dev := device.NewDevice(intercept, e.bind, logger)
 
 	uapi := fmt.Sprintf("private_key=%s\nlisten_port=0\n", cfg.PrivateKeyHex)
 	if err := dev.IpcSet(uapi); err != nil {
@@ -123,15 +126,28 @@ func (e *WireGuardEngine) Start(_ context.Context, cfg EngineConfig) error {
 
 	e.dev = dev
 	e.tunDev = tunDev
+	e.intercept = intercept
 	e.managedTUN = managed
 	e.adapter = cfg.AdapterName
 	return nil
+}
+
+// InterceptStats returns broadcast fan-out and Host L3 forwarding counters.
+func (e *WireGuardEngine) InterceptStats() (broadcastSent, broadcastInjected, hostL3Forwarded uint64) {
+	e.mu.Lock()
+	it := e.intercept
+	e.mu.Unlock()
+	if it == nil {
+		return 0, 0, 0
+	}
+	return it.Stats()
 }
 
 // AddOrUpdatePeer registers or updates a remote WireGuard peer via UAPI.
 func (e *WireGuardEngine) AddOrUpdatePeer(peer PeerConfig) error {
 	e.mu.Lock()
 	dev := e.dev
+	it := e.intercept
 	e.mu.Unlock()
 
 	if dev == nil {
@@ -161,6 +177,9 @@ func (e *WireGuardEngine) AddOrUpdatePeer(peer PeerConfig) error {
 	if err := dev.IpcSet(b.String()); err != nil {
 		return fmt.Errorf("apply peer %d config: %w", peer.PeerID, err)
 	}
+	if it != nil && peer.VirtualIP != "" {
+		it.AddPeerIP(peer.PublicKeyBase64, peer.VirtualIP)
+	}
 	return nil
 }
 
@@ -168,8 +187,12 @@ func (e *WireGuardEngine) AddOrUpdatePeer(peer PeerConfig) error {
 func (e *WireGuardEngine) RemovePeer(publicKeyBase64 string) error {
 	e.mu.Lock()
 	dev := e.dev
+	it := e.intercept
 	e.mu.Unlock()
 
+	if it != nil {
+		it.RemovePeerIP(publicKeyBase64)
+	}
 	if dev == nil {
 		return nil
 	}
@@ -189,6 +212,7 @@ func (e *WireGuardEngine) Close() error {
 	adapter := e.adapter
 	e.dev = nil
 	e.tunDev = nil
+	e.intercept = nil
 	e.managedTUN = false
 	e.mu.Unlock()
 

@@ -284,6 +284,7 @@ func applyPeer(engine tunnel.Engine, localRole protocol.Role, subnetCIDR string,
 	}
 	return engine.AddOrUpdatePeer(tunnel.PeerConfig{
 		PeerID:              p.PeerID,
+		VirtualIP:           p.VirtualIP,
 		PublicKeyBase64:     p.WGPubKey,
 		Endpoint:            netstack.FormatPeerEndpoint(p.PeerID),
 		AllowedIPs:          allowed,

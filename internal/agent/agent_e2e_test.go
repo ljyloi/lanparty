@@ -341,3 +341,169 @@ func TestPhase2DirectPunchZeroRelayAndFallback(t *testing.T) {
 
 	cancel()
 }
+
+func TestPhase3BroadcastAndHostL3Forwarding(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Start signaling + UDP relay server.
+	srvCfg := server.DefaultConfig()
+	srvCfg.HTTPAddr = "127.0.0.1:0"
+	srvCfg.UDPAddr = "127.0.0.1:0"
+	srvCfg.GroupSecret = "phase3-secret"
+
+	srv := server.New(srvCfg)
+	httpAddr, _, _, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	wsURL := (&url.URL{Scheme: "ws", Host: httpAddr, Path: "/ws"}).String()
+
+	// Helper to launch an Agent backed by MemoryTUN and wait until ready.
+	startNode := func(role protocol.Role, name string) (*tunnel.MemoryTUN, protocol.RoomJoinedResponse) {
+		memTUN := tunnel.NewMemoryTUN("tun-"+name, 1280)
+		t.Cleanup(func() { _ = memTUN.Close() })
+
+		readyCh := make(chan protocol.RoomJoinedResponse, 1)
+		errCh := make(chan error, 1)
+
+		cfg := agent.DefaultConfig()
+		cfg.ServerURL = wsURL
+		cfg.GroupSecret = "phase3-secret"
+		cfg.RoomCode = "civ6-party"
+		cfg.Role = role
+		cfg.PlayerName = name
+		cfg.Game = "Civilization VI"
+		cfg.AdapterName = "tun-" + name
+
+		go func() {
+			a := agent.New(cfg,
+				agent.WithCustomTUN(memTUN),
+				agent.WithOnReady(func(resp protocol.RoomJoinedResponse) { readyCh <- resp }),
+			)
+			errCh <- a.Run(ctx)
+		}()
+
+		select {
+		case resp := <-readyCh:
+			return memTUN, resp
+		case err := <-errCh:
+			t.Fatalf("%s exited early: %v", name, err)
+		case <-ctx.Done():
+			t.Fatalf("timeout waiting for %s ready", name)
+		}
+		return nil, protocol.RoomJoinedResponse{}
+	}
+
+	// 2. Spin up 1 Host (10.10.0.1) + 2 Guests: Bob (10.10.0.2) and Charlie (10.10.0.3).
+	hostTUN, hostJoined := startNode(protocol.RoleHost, "Alice")
+	bobTUN, bobJoined := startNode(protocol.RoleGuest, "Bob")
+	charlieTUN, charlieJoined := startNode(protocol.RoleGuest, "Charlie")
+
+	if hostJoined.AssignedIP != "10.10.0.1" || bobJoined.AssignedIP != "10.10.0.2" || charlieJoined.AssignedIP != "10.10.0.3" {
+		t.Fatalf("unexpected IPs: host=%s bob=%s charlie=%s",
+			hostJoined.AssignedIP, bobJoined.AssignedIP, charlieJoined.AssignedIP)
+	}
+
+	// Allow peer_sync & simultaneous punch to settle between Host and both Guests.
+	time.Sleep(200 * time.Millisecond)
+
+	// 3. Civilization VI limited broadcast (255.255.255.255:62900) from Host -> both Guests.
+	civPayload := []byte("CIV6_ROOM:FridayNight:62900")
+	civBroadcast := buildIPv4UDPPacket("10.10.0.1", "255.255.255.255", 62900, 62900, civPayload)
+	if err := hostTUN.InjectOutbound(civBroadcast); err != nil {
+		t.Fatalf("inject Civ VI broadcast: %v", err)
+	}
+
+	for _, guest := range []struct {
+		name string
+		tun  *tunnel.MemoryTUN
+	}{{"Bob", bobTUN}, {"Charlie", charlieTUN}} {
+		got, err := guest.tun.ReadInbound(ctx)
+		if err != nil {
+			t.Fatalf("%s failed to receive Civ VI broadcast: %v", guest.name, err)
+		}
+		if !net.IP(got[12:16]).Equal(net.ParseIP("10.10.0.1").To4()) ||
+			!net.IP(got[16:20]).Equal(net.IPv4bcast) {
+			t.Fatalf("%s got wrong Civ VI broadcast endpoints: %v -> %v",
+				guest.name, net.IP(got[12:16]), net.IP(got[16:20]))
+		}
+		if !bytes.Equal(got[28:], civPayload) {
+			t.Fatalf("%s got wrong Civ VI payload: %q", guest.name, got[28:])
+		}
+	}
+
+	// 4. Minecraft LAN discovery multicast (224.0.2.60:4445) from Host -> both Guests.
+	mcPayload := []byte("[MOTD]LANParty Survival[/MOTD][AD]25565[/AD]")
+	mcMulticast := buildIPv4UDPPacket("10.10.0.1", "224.0.2.60", 4445, 4445, mcPayload)
+	if err := hostTUN.InjectOutbound(mcMulticast); err != nil {
+		t.Fatalf("inject Minecraft multicast: %v", err)
+	}
+
+	for _, guest := range []struct {
+		name string
+		tun  *tunnel.MemoryTUN
+	}{{"Bob", bobTUN}, {"Charlie", charlieTUN}} {
+		got, err := guest.tun.ReadInbound(ctx)
+		if err != nil {
+			t.Fatalf("%s failed to receive Minecraft multicast: %v", guest.name, err)
+		}
+		if !net.IP(got[12:16]).Equal(net.ParseIP("10.10.0.1").To4()) ||
+			!net.IP(got[16:20]).Equal(net.ParseIP("224.0.2.60").To4()) {
+			t.Fatalf("%s got wrong Minecraft multicast endpoints: %v -> %v",
+				guest.name, net.IP(got[12:16]), net.IP(got[16:20]))
+		}
+		if !bytes.Equal(got[28:], mcPayload) {
+			t.Fatalf("%s got wrong Minecraft payload: %q", guest.name, got[28:])
+		}
+	}
+
+	// 5. Guest-to-Guest player sync via Host Hub user-space L3 forwarding:
+	//    Bob (10.10.0.2) -> Host Hub -> Charlie (10.10.0.3), and reverse Charlie -> Bob.
+	bobToCharliePayload := []byte("civ6-turn-sync-bob-to-charlie")
+	bobToCharlie := buildIPv4UDPPacket("10.10.0.2", "10.10.0.3", 52000, 52001, bobToCharliePayload)
+	if err := bobTUN.InjectOutbound(bobToCharlie); err != nil {
+		t.Fatalf("inject Bob->Charlie packet: %v", err)
+	}
+
+	gotOnCharlie, err := charlieTUN.ReadInbound(ctx)
+	if err != nil {
+		t.Fatalf("Charlie failed to receive L3-forwarded packet from Bob: %v", err)
+	}
+	if !net.IP(gotOnCharlie[12:16]).Equal(net.ParseIP("10.10.0.2").To4()) ||
+		!net.IP(gotOnCharlie[16:20]).Equal(net.ParseIP("10.10.0.3").To4()) {
+		t.Fatalf("Charlie got wrong endpoints: %v -> %v", net.IP(gotOnCharlie[12:16]), net.IP(gotOnCharlie[16:20]))
+	}
+	if gotOnCharlie[8] != 63 {
+		t.Fatalf("expected TTL decremented to 63 by Host L3 forwarder, got %d", gotOnCharlie[8])
+	}
+	if !bytes.Equal(gotOnCharlie[28:], bobToCharliePayload) {
+		t.Fatalf("Charlie payload mismatch: %q", gotOnCharlie[28:])
+	}
+
+	charlieToBobPayload := []byte("civ6-turn-sync-charlie-to-bob")
+	charlieToBob := buildIPv4UDPPacket("10.10.0.3", "10.10.0.2", 52001, 52000, charlieToBobPayload)
+	if err := charlieTUN.InjectOutbound(charlieToBob); err != nil {
+		t.Fatalf("inject Charlie->Bob packet: %v", err)
+	}
+
+	gotOnBob, err := bobTUN.ReadInbound(ctx)
+	if err != nil {
+		t.Fatalf("Bob failed to receive L3-forwarded packet from Charlie: %v", err)
+	}
+	if !net.IP(gotOnBob[12:16]).Equal(net.ParseIP("10.10.0.3").To4()) ||
+		!net.IP(gotOnBob[16:20]).Equal(net.ParseIP("10.10.0.2").To4()) ||
+		gotOnBob[8] != 63 ||
+		!bytes.Equal(gotOnBob[28:], charlieToBobPayload) {
+		t.Fatalf("Bob got unexpected L3-forwarded packet")
+	}
+
+	// Host OS TUN should NOT receive Guest-to-Guest transit traffic.
+	hostLeakCtx, hostLeakCancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer hostLeakCancel()
+	if leaked, err := hostTUN.ReadInbound(hostLeakCtx); err == nil {
+		t.Fatalf("unexpected packet leaked to Host OS TUN: %v -> %v", net.IP(leaked[12:16]), net.IP(leaked[16:20]))
+	}
+
+	cancel()
+}
