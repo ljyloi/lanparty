@@ -40,7 +40,7 @@ func MeasureRelayUDP(ctx context.Context, network, target string) UDPMeasurement
 	defer stop()
 
 	local := conn.LocalAddr().(*net.UDPAddr).AddrPort()
-	local = netip.AddrPortFrom(local.Addr().Unmap(), local.Port())
+	local = netip.AddrPortFrom(local.Addr().Unmap().WithZone(""), local.Port())
 	sentAt := time.Now()
 	if _, err := conn.Write([]byte{protocol.CustomMagic, protocol.FrameEchoReq}); err != nil {
 		return UDPMeasurement{Local: local, Err: err}
@@ -56,9 +56,14 @@ func MeasureRelayUDP(ctx context.Context, network, target string) UDPMeasurement
 			continue
 		}
 		observed, err := netip.ParseAddrPort(string(reply[2:n]))
-		if err == nil && observed.Port() != 0 {
-			observed = netip.AddrPortFrom(observed.Addr().Unmap(), observed.Port())
-			return UDPMeasurement{Local: local, Observed: observed, RTT: rtt}
+		if err != nil || observed.Port() == 0 {
+			continue
 		}
+		// Interface zones have meaning only on the machine that named them.
+		observedIP := observed.Addr().Unmap().WithZone("")
+		if local.Addr().Is4() && observedIP.Is6() {
+			continue
+		}
+		return UDPMeasurement{Local: local, Observed: netip.AddrPortFrom(observedIP, observed.Port()), RTT: rtt}
 	}
 }
