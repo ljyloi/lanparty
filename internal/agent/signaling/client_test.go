@@ -1,0 +1,75 @@
+package signaling
+
+import (
+	"context"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ljyloi/lanparty/internal/server"
+	"github.com/ljyloi/lanparty/pkg/protocol"
+)
+
+func TestClientListRooms(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cfg := server.DefaultConfig()
+	cfg.HTTPAddr = "127.0.0.1:0"
+	cfg.UDPAddr = "127.0.0.1:0"
+	cfg.GroupSecret = "party-secret"
+
+	httpAddr, _, _, err := server.New(cfg).Start(ctx)
+	if err != nil {
+		t.Fatalf("server start failed: %v", err)
+	}
+	wsURL := (&url.URL{Scheme: "ws", Host: httpAddr, Path: "/ws"}).String()
+
+	host, err := Dial(ctx, wsURL)
+	if err != nil {
+		t.Fatalf("host dial: %v", err)
+	}
+	defer host.Close()
+	if _, err := host.JoinRoom(ctx, protocol.JoinRoomRequest{
+		RoomCode:    "mc2024",
+		GroupSecret: "party-secret",
+		RoomPass:    "creeper",
+		Role:        protocol.RoleHost,
+		PlayerName:  "Alice",
+		Game:        "Minecraft",
+		Title:       "Survival",
+		GamePort:    25565,
+		WGPubKey:    "host-pubkey",
+	}); err != nil {
+		t.Fatalf("host join: %v", err)
+	}
+
+	browser, err := Dial(ctx, wsURL)
+	if err != nil {
+		t.Fatalf("browser dial: %v", err)
+	}
+	defer browser.Close()
+
+	if _, err := browser.ListRooms(ctx, "wrong-secret"); err == nil || !strings.Contains(err.Error(), "unauthorized") {
+		t.Fatalf("ListRooms with wrong secret err = %v, want unauthorized", err)
+	}
+
+	rooms, err := browser.ListRooms(ctx, "party-secret")
+	if err != nil {
+		t.Fatalf("ListRooms: %v", err)
+	}
+	want := protocol.RoomSummary{
+		RoomCode:    "mc2024",
+		Game:        "Minecraft",
+		Title:       "Survival",
+		HostName:    "Alice",
+		GamePort:    25565,
+		PlayerCount: 1,
+		MaxPlayers:  server.DefaultMaxPlayers,
+		HasPassword: true,
+	}
+	if len(rooms) != 1 || rooms[0] != want {
+		t.Fatalf("rooms = %+v, want [%+v]", rooms, want)
+	}
+}

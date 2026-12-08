@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/ljyloi/lanparty/pkg/protocol"
 )
 
 // Server composes the HTTP/WebSocket control plane, in-memory Lobby, and UDP RelayServer.
@@ -121,7 +123,16 @@ func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) handleListRooms(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleListRooms(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(s.lobby.ListRooms())
+	rooms, err := s.lobby.ListRooms(r.Header.Get(protocol.GroupSecretHeader))
+	if err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(protocol.ErrorPayload{
+			Code:    errorCodeFor(err),
+			Message: err.Error(),
+		})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(rooms)
 }

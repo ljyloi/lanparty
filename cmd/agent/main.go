@@ -3,12 +3,17 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
+	"text/tabwriter"
+	"time"
 
 	"github.com/ljyloi/lanparty/internal/agent"
+	"github.com/ljyloi/lanparty/internal/agent/signaling"
 	"github.com/ljyloi/lanparty/internal/agent/tunnel"
 	"github.com/ljyloi/lanparty/pkg/protocol"
 )
@@ -18,6 +23,7 @@ func main() {
 	var role string
 	var gamePort uint
 	var memPing bool
+	var listRooms bool
 
 	flag.StringVar(&cfg.ServerURL, "server", cfg.ServerURL, "Signaling WebSocket URL")
 	flag.StringVar(&cfg.RelayAddr, "relay", "", "Override UDP relay address (optional)")
@@ -32,7 +38,15 @@ func main() {
 	flag.StringVar(&cfg.AdapterName, "adapter", cfg.AdapterName, "Virtual TUN adapter name")
 	flag.BoolVar(&cfg.DisableDirect, "relay-only", false, "Disable P2P direct hole punching and force VPS relay")
 	flag.BoolVar(&memPing, "mem-ping", false, "Run with in-memory TUN that auto-replies to ICMP pings (for single-host testing)")
+	flag.BoolVar(&listRooms, "list", false, "List rooms in the server lobby and exit")
 	flag.Parse()
+
+	if listRooms {
+		if err := printRoomList(cfg.ServerURL, cfg.GroupSecret); err != nil {
+			log.Fatalf("list rooms failed: %v", err)
+		}
+		return
+	}
 
 	cfg.Role = protocol.Role(role)
 	cfg.GamePort = uint16(gamePort)
@@ -70,4 +84,41 @@ func main() {
 		log.Fatalf("agent exited with error: %v", err)
 	}
 	log.Println("agent stopped cleanly")
+}
+
+func printRoomList(serverURL, groupSecret string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	client, err := signaling.Dial(ctx, serverURL)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+
+	rooms, err := client.ListRooms(ctx, groupSecret)
+	if err != nil {
+		return err
+	}
+	if len(rooms) == 0 {
+		fmt.Println("No rooms in the lobby.")
+		return nil
+	}
+
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "ROOM\tGAME\tTITLE\tHOST\tPLAYERS\tPORT\tPASSWORD")
+	for _, room := range rooms {
+		port := "-"
+		if room.GamePort != 0 {
+			port = strconv.Itoa(int(room.GamePort))
+		}
+		password := "no"
+		if room.HasPassword {
+			password = "yes"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d/%d\t%s\t%s\n",
+			room.RoomCode, room.Game, room.Title, room.HostName,
+			room.PlayerCount, room.MaxPlayers, port, password)
+	}
+	return w.Flush()
 }

@@ -112,9 +112,12 @@ func TestLobbyLifecycle(t *testing.T) {
 	}
 
 	// Verify lobby listing.
-	rooms := lobby.ListRooms()
-	if len(rooms) != 1 || rooms[0].PlayerCount != 3 || !rooms[0].HasPassword {
+	rooms, err := lobby.ListRooms("secret-123")
+	if err != nil || len(rooms) != 1 || rooms[0].PlayerCount != 3 || !rooms[0].HasPassword {
 		t.Fatalf("unexpected room list: %+v", rooms)
+	}
+	if _, err := lobby.ListRooms("wrong-secret"); err != ErrUnauthorized {
+		t.Fatalf("ListRooms with wrong secret err = %v, want ErrUnauthorized", err)
 	}
 
 	// Host leaves -> room is automatically torn down.
@@ -122,7 +125,7 @@ func TestLobbyLifecycle(t *testing.T) {
 	if !closed {
 		t.Fatalf("room should be closed when host leaves")
 	}
-	if len(lobby.ListRooms()) != 0 {
+	if rooms, _ := lobby.ListRooms("secret-123"); len(rooms) != 0 {
 		t.Fatalf("expected 0 rooms after host leaves")
 	}
 }

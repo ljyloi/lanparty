@@ -181,7 +181,7 @@ func (s *Server) handleSignalingWS(w http.ResponseWriter, r *http.Request) {
 		case protocol.MsgLeaveRoom:
 			s.cleanupClient(client)
 		case protocol.MsgListRooms:
-			_ = client.send(protocol.MsgRoomList, s.lobby.ListRooms())
+			s.onListRooms(client, env)
 		case protocol.MsgPing:
 			_ = client.send(protocol.MsgPong, nil)
 		default:
@@ -349,6 +349,20 @@ func memberToPeerInfo(m *Member, relayAddr string) protocol.PeerInfo {
 		Candidates: m.Endpoints.CandidateList(),
 		Relay:      relayAddr,
 	}
+}
+
+func (s *Server) onListRooms(client *wsClient, env protocol.Envelope) {
+	req, err := protocol.UnmarshalPayload[protocol.ListRoomsRequest](env)
+	if err != nil {
+		client.sendError("bad_payload", err.Error())
+		return
+	}
+	rooms, err := s.lobby.ListRooms(req.GroupSecret)
+	if err != nil {
+		client.sendError(errorCodeFor(err), err.Error())
+		return
+	}
+	_ = client.send(protocol.MsgRoomList, rooms)
 }
 
 func errorCodeFor(err error) string {

@@ -56,6 +56,22 @@ go build -o bin/lanparty-agent.exe ./cmd/agent
 .\bin\lanparty-agent.exe -server ws://<你的VPS公网IP>:8080/ws -secret myparty -room 8848 -role guest -name Bob
 ```
 
+### 游戏大厅列表
+
+玩家入房前可以先查看服务端大厅中的在线房间（服务端配置了 `-secret` 时需提供相同的群密钥）：
+
+```powershell
+.\bin\lanparty-agent.exe -server ws://<你的VPS公网IP>:8080/ws -secret myparty -list
+# ROOM  GAME             TITLE         HOST   PLAYERS  PORT   PASSWORD
+# 8848  Civilization VI  Friday Night  Alice  1/16     62900  yes
+```
+
+同一份列表也可以通过 HTTP 获取，群密钥放在 `X-LANParty-Secret` 请求头中，密钥错误时返回 `401`：
+
+```bash
+curl -H "X-LANParty-Secret: myparty" http://<你的VPS公网IP>:8080/api/rooms
+```
+
 ## 迭代路线图
 
 - [x] **Phase 0（骨架）**：初始化仓库、共享协议与分流器、服务端内存大厅/UDP 中继骨架、客户端网络栈与 TUN 拦截规则。
