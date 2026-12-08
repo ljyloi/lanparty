@@ -144,6 +144,32 @@ def smoke(server, agent):
             run(*host, "ip", "route", "del", multicast, "dev", "host-wire", "metric", "1")
             print("PASS a route conflict leaves the existing route intact and removes the new TUN")
 
+            overlapping_routes = [
+                ("main", "10.10.0.0/24"),
+                ("main", "10.10.0.64/26"),
+                ("main", "10.0.0.0/8"),
+                ("100", "10.10.0.42/32"),
+            ]
+            for idx, (table, prefix) in enumerate(overlapping_routes):
+                run(*host, "ip", "route", "add", prefix, "dev", "host-wire", "table", table)
+                route_show = ["ip", "-j", "route", "show", "table", table, "exact", prefix]
+                existing = run(*host, *route_show)
+                node, log = start(host, f"subnet-conflict-{idx}.log", *agent_args,
+                                  "-room", f"subnet-conflict-{idx}", "-role", "host", env=agent_env)
+                wait_until(lambda: node.poll() is not None or "[agent] ready" in log.read_text(),
+                           "route conflict result")
+                if node.poll() in (None, 0) or f"overlaps existing route {prefix}" not in log.read_text():
+                    raise RuntimeError(f"agent did not reject overlapping route {prefix}")
+                if run(*host, *route_show) != existing:
+                    raise RuntimeError(f"agent changed overlapping route {prefix}")
+                if "LANParty" in run(*host, "ip", "-j", "link", "show"):
+                    raise RuntimeError("TUN persisted after subnet route conflict")
+                run(*host, "ip", "route", "del", prefix, "dev", "host-wire", "table", table)
+            print("PASS overlapping LAN subnets are rejected without changing existing routes")
+
+            # Usual Internet connectivity via a default gateway is compatible with the virtual subnet.
+            run(*host, "ip", "route", "add", "default", "via", "192.0.2.2")
+
             nodes = []
             for ns, role, ip in [(host, "host", "10.10.0.1"), (guest, "guest", "10.10.0.2")]:
                 node, log = start(ns, f"{role}.log", *agent_args,

@@ -7,6 +7,7 @@ import (
 
 	"github.com/ljyloi/lanparty/pkg/protocol"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 // ConfigureAdapter sets up the Linux TUN interface and the LAN discovery routes.
@@ -24,6 +25,10 @@ func ConfigureAdapter(cfg AdapterConfig) error {
 	if err != nil {
 		return fmt.Errorf("find TUN: %w", err)
 	}
+	linkIndex := link.Attrs().Index
+	if err := checkVirtualSubnetRoutes(subnet, linkIndex); err != nil {
+		return err
+	}
 	addr := &netlink.Addr{IPNet: &net.IPNet{IP: ip.AsSlice(), Mask: net.CIDRMask(subnet.Bits(), 32)}}
 	if err := netlink.AddrAdd(link, addr); err != nil {
 		return fmt.Errorf("assign virtual IP: %w", err)
@@ -40,12 +45,32 @@ func ConfigureAdapter(cfg AdapterConfig) error {
 			return err
 		}
 		if err := netlink.RouteAdd(&netlink.Route{
-			LinkIndex: link.Attrs().Index,
+			LinkIndex: linkIndex,
 			Dst:       dst,
 			Scope:     netlink.SCOPE_LINK,
 			Priority:  cfg.Metric,
 		}); err != nil {
 			return fmt.Errorf("add discovery route %s: %w", prefix, err)
+		}
+	}
+	// Check again before reporting readiness in case a competing link came up during setup.
+	return checkVirtualSubnetRoutes(subnet, linkIndex)
+}
+
+func checkVirtualSubnetRoutes(subnet netip.Prefix, linkIndex int) error {
+	// Include local and policy-routing tables as well as the main table.
+	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4,
+		&netlink.Route{Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE)
+	if err != nil {
+		return fmt.Errorf("check virtual subnet routes: %w", err)
+	}
+	for _, route := range routes {
+		if route.Dst == nil || route.LinkIndex == linkIndex || route.Type == unix.RTN_THROW {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(route.Dst.String())
+		if err == nil && prefix.Bits() > 0 && subnet.Overlaps(prefix) {
+			return fmt.Errorf("virtual subnet %s overlaps existing route %s (table %d)", subnet, prefix, route.Table)
 		}
 	}
 	return nil
