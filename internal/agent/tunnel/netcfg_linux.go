@@ -69,9 +69,14 @@ func checkVirtualSubnetRoutes(subnet netip.Prefix, linkIndex int) error {
 			continue
 		}
 		prefix, err := netip.ParsePrefix(route.Dst.String())
-		if err == nil && prefix.Bits() > 0 && subnet.Overlaps(prefix) {
-			return fmt.Errorf("virtual subnet %s overlaps existing route %s (table %d)", subnet, prefix, route.Table)
+		if err != nil || prefix.Bits() == 0 || !subnet.Overlaps(prefix) {
+			continue
 		}
+		// The connected LANParty route takes precedence over a split default in the main table.
+		if prefix.Bits() == 1 && route.Table == unix.RT_TABLE_MAIN && route.Type == unix.RTN_UNICAST {
+			continue
+		}
+		return fmt.Errorf("virtual subnet %s overlaps existing route %s (table %d)", subnet, prefix, route.Table)
 	}
 	return nil
 }

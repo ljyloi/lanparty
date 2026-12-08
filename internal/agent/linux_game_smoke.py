@@ -167,8 +167,15 @@ def smoke(server, agent):
                 run(*host, "ip", "route", "del", prefix, "dev", "host-wire", "table", table)
             print("PASS overlapping LAN subnets are rejected without changing existing routes")
 
-            # Usual Internet connectivity via a default gateway is compatible with the virtual subnet.
+            # Model OpenVPN's redirect-gateway def1 alongside the ordinary default gateway.
             run(*host, "ip", "route", "add", "default", "via", "192.0.2.2")
+            split_defaults = ["0.0.0.0/1", "128.0.0.0/1"]
+            for prefix in split_defaults:
+                run(*host, "ip", "route", "add", prefix, "via", "192.0.2.2")
+            original_defaults = {
+                prefix: run(*host, "ip", "-j", "route", "show", "exact", prefix)
+                for prefix in split_defaults
+            }
 
             nodes = []
             for ns, role, ip in [(host, "host", "10.10.0.1"), (guest, "guest", "10.10.0.2")]:
@@ -206,6 +213,10 @@ def smoke(server, agent):
                     if json.loads(run(*ns, "ip", "-j", "route", "show", "exact", dst)):
                         raise RuntimeError(f"discovery route {dst} persisted after agent exit")
             print("PASS TUN interfaces and discovery routes removed on exit")
+            for prefix, original in original_defaults.items():
+                if run(*host, "ip", "-j", "route", "show", "exact", prefix) != original:
+                    raise RuntimeError(f"agent changed split default route {prefix}")
+            print("PASS game traffic works with split default routes, which are preserved")
         except Exception:
             for log in logs:
                 print(f"--- {log.name} ---\n{log.read_text()}", file=sys.stderr)
