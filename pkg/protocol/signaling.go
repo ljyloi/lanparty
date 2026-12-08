@@ -5,6 +5,9 @@ import (
 	"fmt"
 )
 
+// VirtualSubnetCIDR is the subnet used by the room's virtual IP allocator.
+const VirtualSubnetCIDR = "10.10.0.0/24"
+
 // Role defines a participant's role in a star-topology room.
 type Role string
 

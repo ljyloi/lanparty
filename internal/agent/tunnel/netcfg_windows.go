@@ -10,22 +10,6 @@ import (
 	"time"
 )
 
-// targetedBroadcastRoutes directs LAN game discovery broadcasts/multicasts to the
-// virtual adapter without installing a default route or affecting normal internet traffic.
-var targetedBroadcastRoutes = []string{
-	"255.255.255.255/32", // Limited broadcast (Civilization VI, Stardew Valley, L4D2, etc.)
-	"224.0.2.60/32",      // Minecraft LAN world discovery multicast
-}
-
-// AdapterConfig holds Windows Wintun adapter tuning parameters needed for LAN games.
-type AdapterConfig struct {
-	Name       string
-	VirtualIP  string
-	SubnetCIDR string
-	MTU        int
-	Metric     int // Set to 1 (without default gateway) so Civ VI / LAN games pick this adapter
-}
-
 // ConfigureAdapter applies IPv4 address, subnet mask, MTU (1280), Interface Metric=1,
 // targeted broadcast/multicast routes, and switches the adapter's Windows Firewall
 // profile from Public to Private asynchronously.

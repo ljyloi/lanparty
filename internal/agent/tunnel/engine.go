@@ -75,13 +75,19 @@ func (e *WireGuardEngine) Start(_ context.Context, cfg EngineConfig) error {
 	var tunDev tun.Device
 	var err error
 	managed := false
+	adapterName := cfg.AdapterName
 
 	if e.customTUN != nil {
 		tunDev = e.customTUN
 	} else {
-		tunDev, err = tun.CreateTUN(cfg.AdapterName, cfg.MTU)
+		tunDev, err = createSystemTUN(cfg.AdapterName, cfg.MTU)
 		if err != nil {
-			return fmt.Errorf("create TUN adapter %q (ensure Administrator rights and wintun.dll): %w", cfg.AdapterName, err)
+			return err
+		}
+		adapterName, err = tunDev.Name()
+		if err != nil {
+			_ = tunDev.Close()
+			return fmt.Errorf("get TUN adapter name: %w", err)
 		}
 		managed = true
 	}
@@ -91,7 +97,7 @@ func (e *WireGuardEngine) Start(_ context.Context, cfg EngineConfig) error {
 		logLevel = device.LogLevelError
 	}
 	intercept := NewInterceptTUN(tunDev, cfg.VirtualIP, cfg.SubnetCIDR, cfg.IsHost)
-	logger := device.NewLogger(logLevel, fmt.Sprintf("[wg/%s] ", cfg.AdapterName))
+	logger := device.NewLogger(logLevel, fmt.Sprintf("[wg/%s] ", adapterName))
 	dev := device.NewDevice(intercept, e.bind, logger)
 
 	uapi := fmt.Sprintf("private_key=%s\nlisten_port=0\n", cfg.PrivateKeyHex)
@@ -113,14 +119,14 @@ func (e *WireGuardEngine) Start(_ context.Context, cfg EngineConfig) error {
 
 	if managed {
 		if err := ConfigureAdapter(AdapterConfig{
-			Name:       cfg.AdapterName,
+			Name:       adapterName,
 			VirtualIP:  cfg.VirtualIP,
 			SubnetCIDR: cfg.SubnetCIDR,
 			MTU:        cfg.MTU,
 			Metric:     1,
 		}); err != nil {
 			dev.Close()
-			return fmt.Errorf("configure OS adapter %q: %w", cfg.AdapterName, err)
+			return fmt.Errorf("configure OS adapter %q: %w", adapterName, err)
 		}
 	}
 
@@ -128,7 +134,7 @@ func (e *WireGuardEngine) Start(_ context.Context, cfg EngineConfig) error {
 	e.tunDev = tunDev
 	e.intercept = intercept
 	e.managedTUN = managed
-	e.adapter = cfg.AdapterName
+	e.adapter = adapterName
 	return nil
 }
 
