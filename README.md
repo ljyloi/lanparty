@@ -18,7 +18,8 @@
 lanparty/
 ├── cmd/
 │   ├── server/                 # 公网轻量 VPS 服务端（大厅 + 信令 + 地址探测 + UDP 加密中继）
-│   └── agent/                  # 客户端 Agent CLI（后续可直接被 Wails GUI 复用）
+│   ├── agent/                  # 客户端 Agent CLI
+│   └── gui/                    # Wails 便携 GUI（内嵌前端资产，复用 Agent）
 ├── pkg/
 │   └── protocol/               # 共享信令 JSON 协议、UDP 包分类器、Relay/Punch 帧编解码
 ├── internal/
@@ -39,7 +40,20 @@ go test -v ./...
 # 构建服务端与客户端 CLI
 go build -o bin/lanparty-server.exe ./cmd/server
 go build -o bin/lanparty-agent.exe ./cmd/agent
+
+# 构建 GUI（前端已嵌入二进制，无需 npm）
+go build -o bin/lanparty-gui ./cmd/gui
 ```
+
+### Wails 便携 GUI
+
+GUI 集成了游戏大厅、创建/加入房间、房主网络体检、连接状态和传输路径事件。Windows 交叉构建不显示控制台窗口的单文件版本：
+
+```bash
+GOOS=windows GOARCH=amd64 go build -ldflags "-H=windowsgui" -o bin/lanparty-gui.exe ./cmd/gui
+```
+
+Windows 运行房间连接时仍需把官方签名的 amd64 `wintun.dll` 放到 `lanparty-gui.exe` 同级目录，并以**管理员权限**运行；系统还需安装 WebView2 Runtime（多数 Windows 10/11 已预装）。`wintun.dll` 只由系统动态加载，GUI 的界面和前端资源已经嵌入可执行文件。在 Linux 上编译 GUI 需要 GTK/WebKitGTK 开发包，例如 `pkg-config libgtk-3-dev libwebkit2gtk-4.0-dev`。
 
 ### Phase 1 实机运行（Windows）
 
@@ -92,4 +106,4 @@ curl -H "X-LANParty-Secret: myparty" https://party.example.com:8443/api/rooms
 - [x] **Phase 1（通网）**：接入 WebSocket 信令与 `wireguard-go` + `wintun`，实现自定义 `RelayBind`（逻辑 Peer Endpoint），跑通 `10.10.0.1 ↔ 10.10.0.2` 端到端加密中继互通。
 - [x] **Phase 2（直连）**：实现同 Socket 公网双栈 Echo 探测（IPv4 NAT + IPv6 RFC 4941 隐私地址）、`punch_start` 同时打洞、`MagicBind` Happy Eyeballs 无缝升级 P2P 裸直连与断线自动回落中继。
 - [x] **Phase 3（游戏适配）**：落地 `InterceptTUN` 广播/组播加密透传（《文明 6》`255.255.255.255` + 《Minecraft》`224.0.2.60`）、房主用户态三层转发（`10.10.0.x -> 10.10.0.y`）、Windows `Private` 专用网络与广播路由自动配置及退出清理。
-- [ ] **Phase 4（体验打磨）**：Wails 便携单文件 GUI、游戏大厅列表、「谁最适合当房主」网络体检。
+- [x] **Phase 4（体验打磨）**：Wails 便携单文件 GUI、游戏大厅列表、「谁最适合当房主」网络体检。

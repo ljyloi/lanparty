@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LANParty</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div>
+      <h1>LANParty</h1>
+      <p>虚拟局域网联机助手</p>
+    </div>
+    <div id="connectionBadge" class="badge">未连接</div>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>连接设置</h2>
+      <div class="grid four">
+        <label>信令服务器
+          <input id="serverUrl" spellcheck="false" placeholder="wss://party.example.com:8443/ws">
+        </label>
+        <label>群密钥
+          <input id="groupSecret" type="password" autocomplete="off">
+        </label>
+        <label>玩家名称
+          <input id="playerName" maxlength="32" placeholder="Player">
+        </label>
+        <label>中继地址（可选）
+          <input id="relayAddr" spellcheck="false" placeholder="party.example.com:3478">
+        </label>
+      </div>
+      <label class="inline"><input id="relayOnly" type="checkbox"> 仅使用中继（关闭 P2P 打洞）</label>
+    </section>
+
+    <section class="card">
+      <div class="section-title">
+        <h2>游戏大厅</h2>
+        <button id="refreshRooms">刷新列表</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>房间号</th><th>游戏</th><th>标题</th><th>房主</th><th>人数</th><th>端口</th><th>密码</th></tr></thead>
+          <tbody id="roomsBody"><tr><td colspan="7" class="muted">尚未刷新</td></tr></tbody>
+        </table>
+      </div>
+      <p class="hint">点击房间可填入右侧加入表单。</p>
+    </section>
+
+    <div class="two-col">
+      <section class="card">
+        <div class="section-title">
+          <h2>创建房间</h2>
+          <button id="randomRoom" class="secondary">随机房间号</button>
+        </div>
+        <div class="grid two">
+          <label>房间号<input id="hostRoomCode" inputmode="numeric" placeholder="8848"></label>
+          <label>房间密码（可选）<input id="hostPassword" type="password" autocomplete="off"></label>
+          <label>游戏<input id="hostGame" list="gameNames" placeholder="Civilization VI"></label>
+          <label>房间标题<input id="hostTitle" placeholder="Friday Night"></label>
+          <label>游戏端口<input id="hostGamePort" inputmode="numeric" placeholder="62900"></label>
+        </div>
+        <datalist id="gameNames">
+          <option value="Civilization VI"></option>
+          <option value="Minecraft"></option>
+          <option value="Palworld"></option>
+          <option value="Stardew Valley"></option>
+        </datalist>
+        <button id="startHost" class="primary">创建并启动虚拟局域网</button>
+      </section>
+
+      <section class="card">
+        <h2>加入房间</h2>
+        <div class="grid two">
+          <label>房间号<input id="joinRoomCode" inputmode="numeric" placeholder="8848"></label>
+          <label>房间密码（可选）<input id="joinPassword" type="password" autocomplete="off"></label>
+        </div>
+        <button id="joinRoom" class="primary">加入虚拟局域网</button>
+      </section>
+    </div>
+
+    <section class="card">
+      <div class="section-title">
+        <h2>房主网络体检</h2>
+        <button id="runNetCheck">开始检测</button>
+      </div>
+      <p id="netSummary" class="hint">检测本机到中继的 IPv4 和 IPv6 UDP 路径。</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>路径</th><th>RTT</th><th>本地端点</th><th>观察端点</th><th>结果</th></tr></thead>
+          <tbody id="netBody"><tr><td colspan="5" class="muted">尚未检测</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-title">
+        <h2>连接状态</h2>
+        <button id="stopAgent" class="danger" disabled>断开连接</button>
+      </div>
+      <dl class="status-grid">
+        <dt>状态</dt><dd id="statusMessage">未连接</dd>
+        <dt>角色</dt><dd id="statusRole">-</dd>
+        <dt>房间</dt><dd id="statusRoom">-</dd>
+        <dt>虚拟 IP</dt><dd id="statusIP">-</dd>
+      </dl>
+      <div id="lastError" class="error" hidden></div>
+      <h3>事件</h3>
+      <ol id="eventLog" class="event-log"></ol>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>
