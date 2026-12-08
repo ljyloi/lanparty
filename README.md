@@ -42,7 +42,7 @@ go build -o bin/lanparty-server.exe ./cmd/server
 go build -o bin/lanparty-agent.exe ./cmd/agent
 
 # 构建 GUI（前端已嵌入二进制，无需 npm）
-go build -o bin/lanparty-gui ./cmd/gui
+go build -tags production -o bin/lanparty-gui ./cmd/gui
 ```
 
 ### Wails 便携 GUI
@@ -50,7 +50,7 @@ go build -o bin/lanparty-gui ./cmd/gui
 GUI 集成了游戏大厅、创建/加入房间、房主网络体检、连接状态和传输路径事件。Windows 交叉构建不显示控制台窗口的单文件版本：
 
 ```bash
-GOOS=windows GOARCH=amd64 go build -ldflags "-H=windowsgui" -o bin/lanparty-gui.exe ./cmd/gui
+GOOS=windows GOARCH=amd64 go build -tags production -ldflags "-H=windowsgui" -o bin/lanparty-gui.exe ./cmd/gui
 ```
 
 Windows 运行房间连接时仍需把官方签名的 amd64 `wintun.dll` 放到 `lanparty-gui.exe` 同级目录，并以**管理员权限**运行；系统还需安装 WebView2 Runtime（多数 Windows 10/11 已预装）。`wintun.dll` 只由系统动态加载，GUI 的界面和前端资源已经嵌入可执行文件。在 Linux 上编译 GUI 需要 GTK/WebKitGTK 开发包，例如 `pkg-config libgtk-3-dev libwebkit2gtk-4.0-dev`。
