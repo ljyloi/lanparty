@@ -2,12 +2,9 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"net"
-	"net/http"
-	"net/url"
 	"time"
 
 	"github.com/ljyloi/lanparty/internal/agent/netstack"
@@ -112,7 +109,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	// before sending join_room so NAT/firewall pinholes match what we advertise.
 	var endpoints protocol.Endpoints
 	if !a.cfg.DisableDirect {
-		probeTarget := a.resolveProbeTarget(ctx)
+		probeTarget, _ := resolveProbeTarget(ctx, a.cfg)
 		endpoints = bind.ProbeEndpoints(ctx, probeTarget)
 		log.Printf("[probe] discovered endpoints lan=%q v6=%q v4=%q",
 			endpoints.LAN, endpoints.V6, endpoints.V4)
@@ -234,41 +231,6 @@ func (a *Agent) Run(ctx context.Context) error {
 			log.Printf("[agent] server error (%s): %s", ep.Code, ep.Message)
 		},
 	})
-}
-
-func (a *Agent) resolveProbeTarget(ctx context.Context) string {
-	if a.cfg.RelayAddr != "" {
-		return a.cfg.RelayAddr
-	}
-	u, err := url.Parse(a.cfg.ServerURL)
-	if err != nil || u.Host == "" {
-		return ""
-	}
-	scheme := "http"
-	if u.Scheme == "wss" {
-		scheme = "https"
-	}
-	infoURL := (&url.URL{Scheme: scheme, Host: u.Host, Path: "/api/info"}).String()
-
-	probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer cancel()
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, infoURL, nil)
-	if err != nil {
-		return ""
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return ""
-	}
-	defer resp.Body.Close()
-
-	var info struct {
-		RelayAddr string `json:"relay_addr"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
-		return ""
-	}
-	return info.RelayAddr
 }
 
 func applyPeer(engine tunnel.Engine, localRole protocol.Role, subnetCIDR string, p protocol.PeerInfo) error {

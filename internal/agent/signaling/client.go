@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -33,15 +35,8 @@ type Client struct {
 
 // Dial connects to the signaling endpoint. Plaintext WebSockets are for local development only.
 func Dial(ctx context.Context, serverURL string) (*Client, error) {
-	endpoint, err := url.Parse(serverURL)
-	if err != nil {
-		return nil, fmt.Errorf("parse signaling URL: %w", err)
-	}
-	if endpoint.Scheme == "ws" {
-		host := endpoint.Hostname()
-		if !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
-			return nil, errors.New("signaling outside loopback requires wss://")
-		}
+	if _, err := parseServerURL(serverURL); err != nil {
+		return nil, err
 	}
 	conn, _, err := websocket.DefaultDialer.DialContext(ctx, serverURL, nil)
 	if err != nil {
@@ -51,6 +46,67 @@ func Dial(ctx context.Context, serverURL string) (*Client, error) {
 		conn:   conn,
 		closed: make(chan struct{}),
 	}, nil
+}
+
+// RelayAddr returns the UDP address advertised by the signaling server.
+func RelayAddr(ctx context.Context, serverURL string) (string, error) {
+	endpoint, err := parseServerURL(serverURL)
+	if err != nil {
+		return "", err
+	}
+	infoURL := url.URL{Scheme: "https", Host: endpoint.Host, Path: "/api/info"}
+	if endpoint.Scheme == "ws" {
+		infoURL.Scheme = "http"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, infoURL.String(), nil)
+	if err != nil {
+		return "", err
+	}
+	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("GET /api/info: %s", resp.Status)
+	}
+	var info struct {
+		RelayAddr string `json:"relay_addr"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&info); err != nil {
+		return "", fmt.Errorf("decode /api/info: %w", err)
+	}
+	if info.RelayAddr == "" {
+		return "", errors.New("server did not advertise a UDP relay address")
+	}
+	host, port, err := net.SplitHostPort(info.RelayAddr)
+	if err != nil {
+		return "", fmt.Errorf("invalid advertised UDP relay address %q", info.RelayAddr)
+	}
+	if host == "" || net.ParseIP(host).IsUnspecified() {
+		return net.JoinHostPort(endpoint.Hostname(), port), nil
+	}
+	return info.RelayAddr, nil
+}
+
+func parseServerURL(serverURL string) (*url.URL, error) {
+	endpoint, err := url.Parse(serverURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse signaling URL: %w", err)
+	}
+	if endpoint.Hostname() == "" || (endpoint.Scheme != "ws" && endpoint.Scheme != "wss") {
+		return nil, errors.New("signaling URL must use ws:// or wss:// and include a host")
+	}
+	if endpoint.Scheme == "ws" {
+		host := endpoint.Hostname()
+		if !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
+			return nil, errors.New("signaling outside loopback requires wss://")
+		}
+	}
+	return endpoint, nil
 }
 
 // JoinRoom sends a join_room request and waits for the server's room_joined confirmation.
