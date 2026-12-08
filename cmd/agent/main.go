@@ -133,7 +133,7 @@ func writeRoomList(out io.Writer, rooms []protocol.RoomSummary) error {
 // terminalField keeps host-provided text from inserting terminal controls or table delimiters.
 func terminalField(value string) string {
 	return strings.Map(func(r rune) rune {
-		if !unicode.IsPrint(r) {
+		if !unicode.IsGraphic(r) {
 			return ' '
 		}
 		return r
