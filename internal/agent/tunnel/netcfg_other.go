@@ -1,17 +1,8 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package tunnel
 
 import "log"
-
-// AdapterConfig holds virtual adapter tuning parameters.
-type AdapterConfig struct {
-	Name       string
-	VirtualIP  string
-	SubnetCIDR string
-	MTU        int
-	Metric     int
-}
 
 // ConfigureAdapter configures the TUN interface on non-Windows platforms.
 func ConfigureAdapter(cfg AdapterConfig) error {

@@ -55,6 +55,26 @@ GOOS=windows GOARCH=amd64 go build -tags production -ldflags "-H=windowsgui" -o 
 
 Windows 运行房间连接时仍需把官方签名的 amd64 `wintun.dll` 放到 `lanparty-gui.exe` 同级目录，并以**管理员权限**运行；系统还需安装 WebView2 Runtime（多数 Windows 10/11 已预装）。`wintun.dll` 只由系统动态加载，GUI 的界面和前端资源已经嵌入可执行文件。在 Linux 上编译 GUI 需要 GTK/WebKitGTK 开发包，例如 `pkg-config libgtk-3-dev libwebkit2gtk-4.0-dev`。
 
+### 在 Linux 上联机
+
+Linux 客户端需要可用的 `/dev/net/tun`。使用 GUI 建房或加房前，可给本地构建的客户端可执行文件授予 `CAP_NET_ADMIN`，再以普通桌面用户启动。重新构建后需重新设置权限。
+
+```bash
+go build -tags production -o bin/lanparty-gui ./cmd/gui
+sudo setcap cap_net_admin=ep bin/lanparty-gui
+./bin/lanparty-gui
+```
+
+CLI 与 GUI 共用同一套网卡配置。建房或加房时，客户端会配置虚拟 IPv4 地址和游戏发现路由（`255.255.255.255/32` 广播、`224.0.2.60/32` 组播），退出时由内核随 TUN 网卡一同清理。
+
+可用下面的命令在一台 Linux 机器上复现模拟游戏流量测试。测试需要 root、Python 3、iproute2、util-linux 和 OpenSSL。房主和玩家分别运行在独立的网络命名空间，通过 UDP 中继传输模拟的文明 VI 广播、Minecraft 组播和游戏单播，再验证单播回复与退出清理。
+
+```bash
+go build -o bin/lanparty-server ./cmd/server
+go build -o bin/lanparty-agent ./cmd/agent
+sudo python3 internal/agent/linux_game_smoke.py bin/lanparty-server bin/lanparty-agent
+```
+
 ### Phase 1 实机运行（Windows）
 
 在 Windows 上启用真实虚拟网卡需要将官方签名的 `wintun.dll`（amd64，可从 [wintun.net](https://www.wintun.net/) 下载）放到 `lanparty-agent.exe` 同级目录，并以**管理员权限**运行：

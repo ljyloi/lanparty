@@ -1,9 +1,11 @@
 package server
 
+import "github.com/ljyloi/lanparty/pkg/protocol"
+
 const (
 	DefaultHTTPAddr   = "127.0.0.1:8080"
 	DefaultUDPAddr    = ":3478"
-	DefaultSubnetCIDR = "10.10.0.0/24"
+	DefaultSubnetCIDR = protocol.VirtualSubnetCIDR
 	DefaultHostIP     = "10.10.0.1"
 	DefaultMTU        = 1280
 	DefaultMaxPlayers = 16
