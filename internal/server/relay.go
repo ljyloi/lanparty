@@ -21,9 +21,8 @@ type RelaySession struct {
 }
 
 type udpPacketPath struct {
-	valid   bool
-	ifindex uint32
-	dst     net.IP
+	valid bool
+	dst   net.IP
 }
 
 // RelayServer handles lightweight endpoint reflection (Echo/STUN-like) and

@@ -3,7 +3,6 @@
 package server
 
 import (
-	"encoding/binary"
 	"fmt"
 	"net"
 	"unsafe"
@@ -48,8 +47,9 @@ func writeUDPPacket(conn *net.UDPConn, b []byte, dst *net.UDPAddr, path udpPacke
 		if ip == nil {
 			return conn.WriteToUDP(b, dst)
 		}
+		// Constrain only the source address. Leaving the interface index zero
+		// lets routing choose the egress interface on asymmetric routes.
 		data := make([]byte, 12)
-		binary.NativeEndian.PutUint32(data[0:4], path.ifindex)
 		copy(data[4:8], ip)
 		oob = socketControlMessage(unix.IPPROTO_IP, unix.IP_PKTINFO, data)
 	} else {
@@ -59,7 +59,6 @@ func writeUDPPacket(conn *net.UDPConn, b []byte, dst *net.UDPAddr, path udpPacke
 		}
 		data := make([]byte, 20)
 		copy(data[:16], ip)
-		binary.NativeEndian.PutUint32(data[16:20], path.ifindex)
 		oob = socketControlMessage(unix.IPPROTO_IPV6, unix.IPV6_PKTINFO, data)
 	}
 	n, _, err := conn.WriteMsgUDP(b, oob, dst)
@@ -76,20 +75,12 @@ func parseUDPPathInfo(oob []byte, src *net.UDPAddr) udpPacketPath {
 		if wantIPv4 && msg.Header.Level == unix.IPPROTO_IP && msg.Header.Type == unix.IP_PKTINFO && len(msg.Data) >= 12 {
 			dst := make(net.IP, net.IPv4len)
 			copy(dst, msg.Data[8:12])
-			return udpPacketPath{
-				valid:   true,
-				ifindex: binary.NativeEndian.Uint32(msg.Data[0:4]),
-				dst:     dst,
-			}
+			return udpPacketPath{valid: true, dst: dst}
 		}
 		if !wantIPv4 && msg.Header.Level == unix.IPPROTO_IPV6 && msg.Header.Type == unix.IPV6_PKTINFO && len(msg.Data) >= 20 {
 			dst := make(net.IP, net.IPv6len)
 			copy(dst, msg.Data[:16])
-			return udpPacketPath{
-				valid:   true,
-				ifindex: binary.NativeEndian.Uint32(msg.Data[16:20]),
-				dst:     dst,
-			}
+			return udpPacketPath{valid: true, dst: dst}
 		}
 	}
 	return udpPacketPath{}
