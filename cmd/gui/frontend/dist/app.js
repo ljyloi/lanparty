@@ -10,6 +10,10 @@ function value(id) {
   return $(id).value.trim();
 }
 
+function rawValue(id) {
+  return $(id).value;
+}
+
 function errorText(err) {
   if (!err) return '未知错误';
   if (typeof err === 'string') return err;
@@ -48,7 +52,7 @@ function baseRequest() {
   return {
     server_url: value('serverUrl'),
     relay_addr: value('relayAddr'),
-    group_secret: value('groupSecret'),
+    group_secret: rawValue('groupSecret'),
     player_name: value('playerName'),
     disable_direct: $('relayOnly').checked
   };
@@ -107,13 +111,13 @@ async function startAgent(role) {
     req.role = role;
     if (role === 'host') {
       req.room_code = value('hostRoomCode');
-      req.room_pass = value('hostPassword');
+      req.room_pass = rawValue('hostPassword');
       req.game = value('hostGame');
       req.title = value('hostTitle');
       req.game_port = portValue('hostGamePort');
     } else {
       req.room_code = value('joinRoomCode');
-      req.room_pass = value('joinPassword');
+      req.room_pass = rawValue('joinPassword');
       req.game_port = 0;
     }
     await backend().StartAgent(req);
