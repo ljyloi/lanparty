@@ -16,6 +16,7 @@ import (
 	"unicode"
 
 	"github.com/ljyloi/lanparty/internal/agent"
+	"github.com/ljyloi/lanparty/internal/agent/netstack"
 	"github.com/ljyloi/lanparty/internal/agent/signaling"
 	"github.com/ljyloi/lanparty/internal/agent/tunnel"
 	"github.com/ljyloi/lanparty/pkg/protocol"
@@ -27,6 +28,7 @@ func main() {
 	var gamePort uint
 	var memPing bool
 	var listRooms bool
+	var netCheck bool
 
 	flag.StringVar(&cfg.ServerURL, "server", cfg.ServerURL, "Signaling WebSocket URL")
 	flag.StringVar(&cfg.RelayAddr, "relay", "", "Override UDP relay address (optional)")
@@ -42,7 +44,21 @@ func main() {
 	flag.BoolVar(&cfg.DisableDirect, "relay-only", false, "Disable P2P direct hole punching and force VPS relay")
 	flag.BoolVar(&memPing, "mem-ping", false, "Run with in-memory TUN that auto-replies to ICMP pings (for single-host testing)")
 	flag.BoolVar(&listRooms, "list", false, "List rooms in the server lobby and exit")
+	flag.BoolVar(&netCheck, "net-check", false, "Check IPv4 and IPv6 UDP connectivity to the relay and exit")
 	flag.Parse()
+
+	if netCheck {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		report, err := agent.CheckNetwork(ctx, cfg)
+		if err != nil {
+			log.Fatalf("network check failed: %v", err)
+		}
+		if err := writeNetworkReport(os.Stdout, report); err != nil {
+			log.Fatalf("write network report: %v", err)
+		}
+		return
+	}
 
 	if listRooms {
 		if err := printRoomList(cfg.ServerURL, cfg.GroupSecret); err != nil {
@@ -138,4 +154,47 @@ func terminalField(value string) string {
 		}
 		return r
 	}, value)
+}
+
+func writeNetworkReport(out io.Writer, report agent.NetworkReport) error {
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintf(w, "UDP relay: %s\n\n", terminalField(report.Relay))
+	fmt.Fprintln(w, "PATH\tRTT\tLOCAL ENDPOINT\tOBSERVED ENDPOINT\tRESULT")
+	writeMeasurement(w, "IPv4", report.IPv4)
+	writeMeasurement(w, "IPv6", report.IPv6)
+	fmt.Fprintln(w)
+	switch {
+	case report.IPv6.Observed.Addr().Is6():
+		fmt.Fprintln(w, "Host preference: IPv6 UDP available.")
+	case report.IPv4.Observed.Addr().Is4():
+		fmt.Fprintln(w, "Host preference: IPv4 UDP available.")
+	case report.IPv6.Observed.IsValid():
+		fmt.Fprintln(w, "Host preference: IPv6 UDP available via translation to IPv4.")
+	case report.IPv4.Observed.IsValid():
+		fmt.Fprintln(w, "Host preference: IPv4 UDP available via translation to IPv6.")
+	default:
+		fmt.Fprintln(w, "Host preference: no UDP echo received from this relay.")
+	}
+	return w.Flush()
+}
+
+func writeMeasurement(w io.Writer, family string, m netstack.UDPMeasurement) {
+	local := "-"
+	if m.Local.IsValid() {
+		local = m.Local.String()
+	}
+	if m.Err != nil {
+		fmt.Fprintf(w, "%s\t-\t%s\t-\t%s\n", family, local, terminalField(m.Err.Error()))
+		return
+	}
+
+	result := "reachable"
+	if m.Local.Addr().Is6() && m.Observed.Addr().Is4() {
+		result = "reachable, translated to IPv4"
+	} else if m.Local.Addr().Is4() && m.Observed.Addr().Is6() {
+		result = "reachable, translated to IPv6"
+	} else if m.Local != m.Observed {
+		result = "reachable, endpoint differs"
+	}
+	fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", family, m.RTT.Round(time.Microsecond), local, m.Observed, result)
 }

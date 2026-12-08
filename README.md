@@ -76,6 +76,16 @@ go build -o bin/lanparty-agent.exe ./cmd/agent
 curl -H "X-LANParty-Secret: myparty" https://party.example.com:8443/api/rooms
 ```
 
+### 房主网络体检
+
+每位玩家连接同一个中继测一次 IPv4 和 IPv6 UDP 往返延迟。体检无需建房，也无需启动 Wintun。
+
+```powershell
+.\bin\lanparty-agent.exe -server wss://party.example.com:8443/ws -net-check
+```
+
+已知中继地址时，可以用 `-relay party.example.com:3478 -net-check` 直接测量。输出显示本地端点和中继观察到的端点，两者不同表示途中发生了地址或端口转换。选房主时可优先考虑原生 IPv6 UDP 可达的玩家，其次是 IPv4 UDP 可达的玩家，再考虑经 IPv4 和 IPv6 转换后可达的玩家。同种情况下，比较对应行的 RTT，优先选延迟较低的玩家。结果只反映到该中继的 UDP 路径，NAT 类型和玩家之间的直连能力需要另外验证。
+
 ## 迭代路线图
 
 - [x] **Phase 0（骨架）**：初始化仓库、共享协议与分流器、服务端内存大厅/UDP 中继骨架、客户端网络栈与 TUN 拦截规则。
