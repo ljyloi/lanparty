@@ -4,13 +4,16 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
+	"unicode"
 
 	"github.com/ljyloi/lanparty/internal/agent"
 	"github.com/ljyloi/lanparty/internal/agent/signaling"
@@ -100,12 +103,16 @@ func printRoomList(serverURL, groupSecret string) error {
 	if err != nil {
 		return err
 	}
+	return writeRoomList(os.Stdout, rooms)
+}
+
+func writeRoomList(out io.Writer, rooms []protocol.RoomSummary) error {
 	if len(rooms) == 0 {
-		fmt.Println("No rooms in the lobby.")
-		return nil
+		_, err := fmt.Fprintln(out, "No rooms in the lobby.")
+		return err
 	}
 
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "ROOM\tGAME\tTITLE\tHOST\tPLAYERS\tPORT\tPASSWORD")
 	for _, room := range rooms {
 		port := "-"
@@ -117,8 +124,18 @@ func printRoomList(serverURL, groupSecret string) error {
 			password = "yes"
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d/%d\t%s\t%s\n",
-			room.RoomCode, room.Game, room.Title, room.HostName,
+			terminalField(room.RoomCode), terminalField(room.Game), terminalField(room.Title), terminalField(room.HostName),
 			room.PlayerCount, room.MaxPlayers, port, password)
 	}
 	return w.Flush()
+}
+
+// terminalField keeps host-provided text from inserting terminal controls or table delimiters.
+func terminalField(value string) string {
+	return strings.Map(func(r rune) rune {
+		if !unicode.IsPrint(r) {
+			return ' '
+		}
+		return r
+	}, value)
 }
