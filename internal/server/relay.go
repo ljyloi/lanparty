@@ -17,6 +17,13 @@ type RelaySession struct {
 	SessionToken uint64
 	RoomCode     string
 	Addr         *net.UDPAddr
+	path         udpPacketPath
+}
+
+type udpPacketPath struct {
+	valid   bool
+	ifindex uint32
+	dst     net.IP
 }
 
 // RelayServer handles lightweight endpoint reflection (Echo/STUN-like) and
@@ -119,9 +126,22 @@ func (r *RelayServer) Serve(ctx context.Context, conn *net.UDPConn) error {
 
 	log.Printf("[relay] listening on UDP %s", conn.LocalAddr())
 
+	pathInfo := enableUDPPathInfo(conn) == nil
+	if !pathInfo {
+		log.Printf("[relay] exact reply source addresses are unavailable on this platform")
+	}
 	buf := make([]byte, 2048)
+	oob := make([]byte, 256)
 	for {
-		n, src, err := conn.ReadFromUDP(buf)
+		var n int
+		var src *net.UDPAddr
+		var path udpPacketPath
+		var err error
+		if pathInfo {
+			n, src, path, err = readUDPPacket(conn, buf, oob)
+		} else {
+			n, src, err = conn.ReadFromUDP(buf)
+		}
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
@@ -129,7 +149,7 @@ func (r *RelayServer) Serve(ctx context.Context, conn *net.UDPConn) error {
 			log.Printf("[relay] read error: %v", err)
 			continue
 		}
-		r.handlePacket(conn, src, buf[:n])
+		r.handlePacket(conn, src, path, buf[:n])
 	}
 }
 
@@ -142,26 +162,26 @@ func (r *RelayServer) Run(ctx context.Context) error {
 	return r.Serve(ctx, conn)
 }
 
-func (r *RelayServer) handlePacket(conn *net.UDPConn, src *net.UDPAddr, pkt []byte) {
+func (r *RelayServer) handlePacket(conn *net.UDPConn, src *net.UDPAddr, path udpPacketPath, pkt []byte) {
 	switch protocol.ClassifyPacket(pkt) {
 	case protocol.PacketEchoReq:
 		// Lightweight public endpoint discovery (works for both IPv4 NAT & IPv6 privacy address).
 		resp := append([]byte{protocol.CustomMagic, protocol.FrameEchoResp}, []byte(src.String())...)
-		_, _ = conn.WriteToUDP(resp, src)
+		_, _ = writeUDPPacket(conn, resp, src, path)
 
 	case protocol.PacketRelayData:
 		frame, err := protocol.DecodeRelayFrame(pkt)
 		if err != nil {
 			return
 		}
-		r.forwardRelay(conn, src, frame)
+		r.forwardRelay(conn, src, path, frame)
 
 	default:
 		// Drop unrecognized or unauthenticated traffic silently.
 	}
 }
 
-func (r *RelayServer) forwardRelay(conn *net.UDPConn, src *net.UDPAddr, frame protocol.RelayFrame) {
+func (r *RelayServer) forwardRelay(conn *net.UDPConn, src *net.UDPAddr, path udpPacketPath, frame protocol.RelayFrame) {
 	r.mu.Lock()
 	sender, ok := r.byToken[frame.SessionToken]
 	if !ok {
@@ -170,6 +190,7 @@ func (r *RelayServer) forwardRelay(conn *net.UDPConn, src *net.UDPAddr, frame pr
 	}
 	// Always refresh sender's reflexive UDP address (handles initial bind & NAT rebinding).
 	sender.Addr = src
+	sender.path = path
 
 	// Empty payload with TargetPeerID == 0 acts as a relay address-registration / keepalive packet.
 	if frame.TargetPeerID == 0 || len(frame.Payload) == 0 {
@@ -179,8 +200,10 @@ func (r *RelayServer) forwardRelay(conn *net.UDPConn, src *net.UDPAddr, frame pr
 
 	target, targetOK := r.byPeerID[frame.TargetPeerID]
 	var targetAddr *net.UDPAddr
+	var targetPath udpPacketPath
 	if targetOK && target.RoomCode == sender.RoomCode {
 		targetAddr = target.Addr
+		targetPath = target.path
 	}
 	r.mu.Unlock()
 
@@ -195,7 +218,7 @@ func (r *RelayServer) forwardRelay(conn *net.UDPConn, src *net.UDPAddr, frame pr
 		TargetPeerID: sender.PeerID,
 		Payload:      frame.Payload,
 	})
-	if _, err := conn.WriteToUDP(out, targetAddr); err == nil {
+	if _, err := writeUDPPacket(conn, out, targetAddr, targetPath); err == nil {
 		r.forwardedPackets.Add(1)
 	}
 }
