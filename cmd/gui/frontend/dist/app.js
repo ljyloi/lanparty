@@ -72,7 +72,7 @@ async function refreshRooms() {
   cell(loading, '正在加载').colSpan = 7;
   tbody.appendChild(loading);
   try {
-    const rooms = await backend().ListRooms(value('serverUrl'), value('groupSecret'));
+    const rooms = await backend().ListRooms(value('serverUrl'), rawValue('groupSecret'));
     tbody.textContent = '';
     if (!rooms || rooms.length === 0) {
       const empty = document.createElement('tr');
