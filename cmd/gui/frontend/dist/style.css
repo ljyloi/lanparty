@@ -54,6 +54,12 @@ input {
   padding: 9px 10px;
   outline: none;
 }
+input[type="checkbox"] {
+  width: auto;
+  flex: 0 0 auto;
+  padding: 0;
+  accent-color: var(--accent-2);
+}
 input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgb(88 166 255 / 18%); }
 button {
   border: 1px solid var(--line);
