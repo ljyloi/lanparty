@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -53,20 +55,38 @@ func (s *Server) RelayForwardedPackets() uint64 {
 // Start binds both the HTTP/WS listener and the UDP relay listener immediately,
 // runs both serve loops in background goroutines, and returns their bound addresses.
 func (s *Server) Start(ctx context.Context) (httpAddr, udpAddr string, done <-chan error, err error) {
-	udpConn, err := s.relay.Listen()
-	if err != nil {
-		return "", "", nil, err
+	httpSrv := &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	useTLS := s.cfg.TLSCertFile != "" || s.cfg.TLSKeyFile != ""
+	if useTLS {
+		if s.cfg.TLSCertFile == "" || s.cfg.TLSKeyFile == "" {
+			return "", "", nil, errors.New("both -tls-cert and -tls-key are required")
+		}
+		cert, err := tls.LoadX509KeyPair(s.cfg.TLSCertFile, s.cfg.TLSKeyFile)
+		if err != nil {
+			return "", "", nil, fmt.Errorf("load signaling TLS certificate: %w", err)
+		}
+		httpSrv.TLSConfig = &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{cert},
+		}
 	}
 
 	httpLn, err := net.Listen("tcp", s.cfg.HTTPAddr)
 	if err != nil {
-		_ = udpConn.Close()
 		return "", "", nil, err
 	}
+	if !useTLS && !httpLn.Addr().(*net.TCPAddr).IP.IsLoopback() {
+		_ = httpLn.Close()
+		return "", "", nil, errors.New("listening outside loopback requires TLS (-tls-cert and -tls-key)")
+	}
 
-	httpSrv := &http.Server{
-		Handler:           s.Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
+	udpConn, err := s.relay.Listen()
+	if err != nil {
+		_ = httpLn.Close()
+		return "", "", nil, err
 	}
 
 	errCh := make(chan error, 2)
@@ -77,12 +97,18 @@ func (s *Server) Start(ctx context.Context) (httpAddr, udpAddr string, done <-ch
 	}()
 
 	go func() {
-		log.Printf("[signaling] listening on HTTP %s", httpLn.Addr())
-		if err := httpSrv.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-			return
+		var err error
+		if useTLS {
+			log.Printf("[signaling] listening on HTTPS %s", httpLn.Addr())
+			err = httpSrv.ServeTLS(httpLn, "", "")
+		} else {
+			log.Printf("[signaling] listening on HTTP %s", httpLn.Addr())
+			err = httpSrv.Serve(httpLn)
 		}
-		errCh <- nil
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		errCh <- err
 	}()
 
 	go func() {

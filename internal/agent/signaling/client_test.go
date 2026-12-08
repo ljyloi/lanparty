@@ -11,6 +11,18 @@ import (
 	"github.com/ljyloi/lanparty/pkg/protocol"
 )
 
+func TestDialRejectsNonLoopbackPlaintext(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	if conn, err := Dial(ctx, "ws://192.0.2.1:8080/ws"); err == nil || !strings.Contains(err.Error(), "requires wss://") {
+		if conn != nil {
+			conn.Close()
+		}
+		t.Fatalf("Dial returned %v, want WSS requirement error", err)
+	}
+}
+
 func TestClientListRooms(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

@@ -1,7 +1,7 @@
 package server
 
 const (
-	DefaultHTTPAddr   = ":8080"
+	DefaultHTTPAddr   = "127.0.0.1:8080"
 	DefaultUDPAddr    = ":3478"
 	DefaultSubnetCIDR = "10.10.0.0/24"
 	DefaultHostIP     = "10.10.0.1"
@@ -12,6 +12,8 @@ const (
 // Config holds runtime settings for the public signaling and relay server.
 type Config struct {
 	HTTPAddr    string
+	TLSCertFile string
+	TLSKeyFile  string
 	UDPAddr     string
 	PublicRelay string
 	GroupSecret string

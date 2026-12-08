@@ -4,10 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/ljyloi/lanparty/pkg/protocol"
 )
+
+func TestStartRejectsNonLoopbackWithoutTLS(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := DefaultConfig()
+	cfg.HTTPAddr = "0.0.0.0:0"
+	cfg.UDPAddr = "127.0.0.1:0"
+
+	if _, _, _, err := New(cfg).Start(ctx); err == nil || !strings.Contains(err.Error(), "requires TLS") {
+		t.Fatalf("Start without TLS returned %v, want TLS requirement error", err)
+	}
+}
 
 func TestHTTPListRoomsRequiresGroupSecret(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

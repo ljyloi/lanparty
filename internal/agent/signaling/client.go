@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,8 +31,18 @@ type Client struct {
 	once    sync.Once
 }
 
-// Dial connects to the server WebSocket endpoint (e.g. ws://host:8080/ws).
+// Dial connects to the signaling endpoint. Plaintext WebSockets are for local development only.
 func Dial(ctx context.Context, serverURL string) (*Client, error) {
+	endpoint, err := url.Parse(serverURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse signaling URL: %w", err)
+	}
+	if endpoint.Scheme == "ws" {
+		host := endpoint.Hostname()
+		if !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
+			return nil, errors.New("signaling outside loopback requires wss://")
+		}
+	}
 	conn, _, err := websocket.DefaultDialer.DialContext(ctx, serverURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("dial signaling %s: %w", serverURL, err)
