@@ -25,6 +25,7 @@ const (
 	MsgRoomJoined MessageType = "room_joined"
 	MsgPeerSync   MessageType = "peer_sync"
 	MsgPeerLeft   MessageType = "peer_left"
+	MsgRoomRoster MessageType = "room_roster"
 	MsgPunchStart MessageType = "punch_start"
 	MsgListRooms  MessageType = "list_rooms"
 	MsgRoomList   MessageType = "room_list"
@@ -90,6 +91,7 @@ func (e Endpoints) CandidateList() []string {
 }
 
 // JoinRoomRequest is sent by a host creating a room or a guest joining one.
+// Setting ResumeToken reclaims an existing session during the server's reconnect grace window.
 type JoinRoomRequest struct {
 	RoomCode    string    `json:"room_code"`
 	GroupSecret string    `json:"group_secret,omitempty"`
@@ -101,19 +103,31 @@ type JoinRoomRequest struct {
 	GamePort    uint16    `json:"game_port,omitempty"`
 	WGPubKey    string    `json:"wg_pubkey"`
 	Endpoints   Endpoints `json:"endpoints"`
+	ResumeToken string    `json:"resume_token,omitempty"`
 }
 
-// RoomJoinedResponse confirms room entry and delivers virtual IP and relay credentials.
+// RoomMember describes a participant in the room for live roster display.
+type RoomMember struct {
+	PeerID     uint64 `json:"peer_id"`
+	PlayerName string `json:"player_name,omitempty"`
+	Role       Role   `json:"role"`
+	VirtualIP  string `json:"virtual_ip"`
+	Online     bool   `json:"online"`
+}
+
+// RoomJoinedResponse confirms room entry and delivers virtual IP, relay credentials, and roster.
 type RoomJoinedResponse struct {
-	RoomCode   string     `json:"room_code"`
-	PeerID     uint64     `json:"peer_id"`
-	Role       Role       `json:"role"`
-	AssignedIP string     `json:"assigned_ip"`
-	SubnetCIDR string     `json:"subnet_cidr"`
-	MTU        int        `json:"mtu"`
-	RelayAddr  string     `json:"relay_addr"`
-	RelayToken uint64     `json:"relay_token"`
-	Peers      []PeerInfo `json:"peers,omitempty"`
+	RoomCode    string       `json:"room_code"`
+	PeerID      uint64       `json:"peer_id"`
+	Role        Role         `json:"role"`
+	AssignedIP  string       `json:"assigned_ip"`
+	SubnetCIDR  string       `json:"subnet_cidr"`
+	MTU         int          `json:"mtu"`
+	RelayAddr   string       `json:"relay_addr"`
+	RelayToken  uint64       `json:"relay_token"`
+	ResumeToken string       `json:"resume_token,omitempty"`
+	Peers       []PeerInfo   `json:"peers,omitempty"`
+	Members     []RoomMember `json:"members,omitempty"`
 }
 
 // PeerInfo describes a remote WireGuard peer in the room.
@@ -141,6 +155,12 @@ type PeerLeftEvent struct {
 	VirtualIP  string `json:"virtual_ip"`
 	WGPubKey   string `json:"wg_pubkey"`
 	RoomClosed bool   `json:"room_closed,omitempty"`
+}
+
+// RoomRosterEvent pushes the full participant list to room members whenever membership or online state changes.
+type RoomRosterEvent struct {
+	RoomCode string       `json:"room_code"`
+	Members  []RoomMember `json:"members"`
 }
 
 // PunchStartEvent coordinates simultaneous UDP hole punching between two peers.

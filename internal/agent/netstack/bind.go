@@ -320,6 +320,24 @@ func (b *MagicBind) PeerPath(peerID uint64) *Candidate {
 	return pe.state.CurrentPath()
 }
 
+// AllPeerPaths returns a snapshot of the active transport candidate for every registered peer.
+func (b *MagicBind) AllPeerPaths() map[uint64]Candidate {
+	b.mu.RLock()
+	entries := make([]*peerEntry, 0, len(b.peers))
+	for _, pe := range b.peers {
+		entries = append(entries, pe)
+	}
+	b.mu.RUnlock()
+
+	out := make(map[uint64]Candidate, len(entries))
+	for _, pe := range entries {
+		if active := pe.state.CurrentPath(); active != nil {
+			out[pe.peerID] = *active
+		}
+	}
+	return out
+}
+
 // InvalidatePeerDirect forces a peer to drop its cached direct paths and fall back to Relay.
 func (b *MagicBind) InvalidatePeerDirect(peerID uint64) {
 	b.mu.RLock()

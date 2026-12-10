@@ -36,6 +36,18 @@ func sendEnvelope(t *testing.T, conn *websocket.Conn, msgType protocol.MessageTy
 	}
 }
 
+func readUntilType(t *testing.T, conn *websocket.Conn, want protocol.MessageType) protocol.Envelope {
+	t.Helper()
+	for i := 0; i < 8; i++ {
+		env := readEnvelope(t, conn)
+		if env.Type == want {
+			return env
+		}
+	}
+	t.Fatalf("did not receive message type %s", want)
+	return protocol.Envelope{}
+}
+
 func TestSignalingHostGuestLifecycle(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -44,6 +56,7 @@ func TestSignalingHostGuestLifecycle(t *testing.T) {
 	cfg.HTTPAddr = "127.0.0.1:0"
 	cfg.UDPAddr = "127.0.0.1:0"
 	cfg.GroupSecret = "party-secret"
+	cfg.ReconnectGrace = 60 * time.Millisecond
 
 	srv := New(cfg)
 	httpAddr, udpAddr, _, err := srv.Start(ctx)
@@ -79,8 +92,11 @@ func TestSignalingHostGuestLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unmarshal host joined: %v", err)
 	}
-	if hostJoined.AssignedIP != "10.10.0.1" || hostJoined.RelayAddr != udpAddr || hostJoined.RelayToken == 0 {
+	if hostJoined.AssignedIP != "10.10.0.1" || hostJoined.RelayAddr != udpAddr || hostJoined.RelayToken == 0 || hostJoined.ResumeToken == "" {
 		t.Fatalf("unexpected host joined response: %+v", hostJoined)
+	}
+	if len(hostJoined.Members) != 1 || hostJoined.Members[0].PlayerName != "Alice" || !hostJoined.Members[0].Online {
+		t.Fatalf("unexpected initial host roster: %+v", hostJoined.Members)
 	}
 
 	// 2. Guest connects and joins room.
@@ -109,8 +125,11 @@ func TestSignalingHostGuestLifecycle(t *testing.T) {
 	if guestJoined.AssignedIP != "10.10.0.2" || len(guestJoined.Peers) != 1 || guestJoined.Peers[0].PeerID != hostJoined.PeerID {
 		t.Fatalf("unexpected guest joined response: %+v", guestJoined)
 	}
+	if len(guestJoined.Members) != 2 {
+		t.Fatalf("expected 2 members in guest roster, got %+v", guestJoined.Members)
+	}
 
-	// 3. Host receives real-time peer_sync for Bob.
+	// 3. Host receives real-time peer_sync and updated room_roster for Bob.
 	syncEnv := readEnvelope(t, hostWS)
 	if syncEnv.Type != protocol.MsgPeerSync {
 		t.Fatalf("expected peer_sync on host, got %s", syncEnv.Type)
@@ -122,19 +141,192 @@ func TestSignalingHostGuestLifecycle(t *testing.T) {
 	if syncEvt.Peer.PeerID != guestJoined.PeerID || syncEvt.Peer.VirtualIP != "10.10.0.2" {
 		t.Fatalf("unexpected peer_sync event: %+v", syncEvt)
 	}
-
-	// 4. Host disconnects -> guest receives peer_left with RoomClosed=true and lobby empties.
-	_ = hostWS.Close()
-	leftEnv := readEnvelope(t, guestWS)
-	if leftEnv.Type != protocol.MsgPeerLeft {
-		t.Fatalf("expected peer_left on guest, got %s", leftEnv.Type)
+	rosterEnv := readEnvelope(t, hostWS)
+	if rosterEnv.Type != protocol.MsgRoomRoster {
+		t.Fatalf("expected room_roster on host, got %s", rosterEnv.Type)
 	}
+
+	// 4. Host disconnects abruptly -> guest first sees host offline in roster, then room closes after grace period.
+	_ = hostWS.Close()
+	offlineRosterEnv := readUntilType(t, guestWS, protocol.MsgRoomRoster)
+	offlineRoster, err := protocol.UnmarshalPayload[protocol.RoomRosterEvent](offlineRosterEnv)
+	if err != nil {
+		t.Fatalf("unmarshal offline roster: %v", err)
+	}
+	if len(offlineRoster.Members) != 2 || offlineRoster.Members[0].Online {
+		t.Fatalf("expected host marked offline in grace roster, got %+v", offlineRoster.Members)
+	}
+
+	leftEnv := readUntilType(t, guestWS, protocol.MsgPeerLeft)
 	leftEvt, err := protocol.UnmarshalPayload[protocol.PeerLeftEvent](leftEnv)
 	if err != nil {
 		t.Fatalf("unmarshal peer_left: %v", err)
 	}
 	if !leftEvt.RoomClosed {
-		t.Fatalf("expected RoomClosed=true when host leaves")
+		t.Fatalf("expected RoomClosed=true when host grace expires")
+	}
+}
+
+func TestSignalingGracefulLeaveClosesImmediately(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := DefaultConfig()
+	cfg.HTTPAddr = "127.0.0.1:0"
+	cfg.UDPAddr = "127.0.0.1:0"
+	cfg.ReconnectGrace = 30 * time.Second
+
+	srv := New(cfg)
+	httpAddr, _, _, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatalf("server start failed: %v", err)
+	}
+	wsURL := (&url.URL{Scheme: "ws", Host: httpAddr, Path: "/ws"}).String()
+
+	hostWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostWS.Close()
+
+	sendEnvelope(t, hostWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "quick-close", Role: protocol.RoleHost, PlayerName: "Alice", WGPubKey: "h-key",
+	})
+	_ = readUntilType(t, hostWS, protocol.MsgRoomJoined)
+
+	guestWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guestWS.Close()
+	sendEnvelope(t, guestWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "quick-close", Role: protocol.RoleGuest, PlayerName: "Bob", WGPubKey: "g-key",
+	})
+	_ = readUntilType(t, guestWS, protocol.MsgRoomJoined)
+
+	// Intentional leave_room bypasses the 30s grace window.
+	start := time.Now()
+	sendEnvelope(t, hostWS, protocol.MsgLeaveRoom, nil)
+	leftEnv := readUntilType(t, guestWS, protocol.MsgPeerLeft)
+	leftEvt, err := protocol.UnmarshalPayload[protocol.PeerLeftEvent](leftEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !leftEvt.RoomClosed {
+		t.Fatalf("expected immediate RoomClosed=true on leave_room")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("graceful leave took too long: %s", elapsed)
+	}
+}
+
+func TestSignalingHostAndGuestReconnectWithinGrace(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := DefaultConfig()
+	cfg.HTTPAddr = "127.0.0.1:0"
+	cfg.UDPAddr = "127.0.0.1:0"
+	cfg.ReconnectGrace = 3 * time.Second
+
+	srv := New(cfg)
+	httpAddr, _, _, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatalf("server start failed: %v", err)
+	}
+	wsURL := (&url.URL{Scheme: "ws", Host: httpAddr, Path: "/ws"}).String()
+
+	hostWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendEnvelope(t, hostWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "resume-room", Role: protocol.RoleHost, PlayerName: "Alice", WGPubKey: "host-k",
+	})
+	hostJoined, err := protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, hostWS, protocol.MsgRoomJoined))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	guestWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendEnvelope(t, guestWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "resume-room", Role: protocol.RoleGuest, PlayerName: "Bob", WGPubKey: "guest-k",
+	})
+	guestJoined, err := protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, guestWS, protocol.MsgRoomJoined))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = readUntilType(t, hostWS, protocol.MsgRoomRoster)
+
+	// 1. Host drops abruptly; guest observes host offline but stays connected.
+	_ = hostWS.Close()
+	rEvt, err := protocol.UnmarshalPayload[protocol.RoomRosterEvent](readUntilType(t, guestWS, protocol.MsgRoomRoster))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rEvt.Members) != 2 || rEvt.Members[0].Online {
+		t.Fatalf("expected host offline in roster, got %+v", rEvt.Members)
+	}
+
+	// 2. Forged resume token must be rejected.
+	badWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendEnvelope(t, badWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "resume-room", Role: protocol.RoleHost, PlayerName: "Mallory", WGPubKey: "host-k", ResumeToken: "wrong-token",
+	})
+	errEnv := readEnvelope(t, badWS)
+	if errEnv.Type != protocol.MsgError {
+		t.Fatalf("expected error for forged resume token, got %s", errEnv.Type)
+	}
+	_ = badWS.Close()
+
+	// 3. Host reconnects with valid ResumeToken -> preserves PeerID/IP and restores guest roster.
+	hostWS2, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostWS2.Close()
+	sendEnvelope(t, hostWS2, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "resume-room", Role: protocol.RoleHost, PlayerName: "Alice", WGPubKey: "host-k", ResumeToken: hostJoined.ResumeToken,
+	})
+	hostResumed, err := protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, hostWS2, protocol.MsgRoomJoined))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hostResumed.PeerID != hostJoined.PeerID || hostResumed.AssignedIP != "10.10.0.1" || len(hostResumed.Peers) != 1 {
+		t.Fatalf("unexpected resumed host state: %+v", hostResumed)
+	}
+	rEvt2, err := protocol.UnmarshalPayload[protocol.RoomRosterEvent](readUntilType(t, guestWS, protocol.MsgRoomRoster))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rEvt2.Members) != 2 || !rEvt2.Members[0].Online || !rEvt2.Members[1].Online {
+		t.Fatalf("expected both online after host resume, got %+v", rEvt2.Members)
+	}
+
+	// 4. Guest drops and reconnects with valid ResumeToken -> preserves 10.10.0.2 & PeerID.
+	_ = guestWS.Close()
+	_ = readUntilType(t, hostWS2, protocol.MsgRoomRoster)
+
+	guestWS2, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guestWS2.Close()
+	sendEnvelope(t, guestWS2, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "resume-room", Role: protocol.RoleGuest, PlayerName: "Bob", WGPubKey: "guest-k", ResumeToken: guestJoined.ResumeToken,
+	})
+	guestResumed, err := protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, guestWS2, protocol.MsgRoomJoined))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if guestResumed.PeerID != guestJoined.PeerID || guestResumed.AssignedIP != "10.10.0.2" {
+		t.Fatalf("unexpected resumed guest state: %+v", guestResumed)
 	}
 }
 

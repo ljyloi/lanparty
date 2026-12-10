@@ -43,6 +43,10 @@ func (c *wsClient) send(msgType protocol.MessageType, payload any) error {
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	return c.writeRawLocked(data)
+}
+
+func (c *wsClient) writeRawLocked(data []byte) error {
 	_ = c.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
 	return c.conn.WriteMessage(websocket.TextMessage, data)
 }
@@ -69,9 +73,12 @@ func newSignalingHub() *signalingHub {
 	}
 }
 
-func (h *signalingHub) register(roomCode string, peerID uint64, role protocol.Role, c *wsClient) {
+func (h *signalingHub) register(roomCode string, peerID uint64, role protocol.Role, c *wsClient) (replaced *wsClient) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if prev, ok := h.clients[peerID]; ok && prev != c {
+		replaced = prev
+	}
 	h.clients[peerID] = c
 	if h.rooms[roomCode] == nil {
 		h.rooms[roomCode] = make(map[uint64]*wsClient)
@@ -79,6 +86,24 @@ func (h *signalingHub) register(roomCode string, peerID uint64, role protocol.Ro
 	h.rooms[roomCode][peerID] = c
 	if role == protocol.RoleHost {
 		h.hosts[roomCode] = c
+	}
+	return replaced
+}
+
+func (h *signalingHub) detachClient(roomCode string, peerID uint64, c *wsClient) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.clients[peerID] == c {
+		delete(h.clients, peerID)
+	}
+	if members := h.rooms[roomCode]; members != nil && members[peerID] == c {
+		delete(members, peerID)
+		if len(members) == 0 {
+			delete(h.rooms, roomCode)
+		}
+	}
+	if h.hosts[roomCode] == c {
+		delete(h.hosts, roomCode)
 	}
 }
 
@@ -116,6 +141,23 @@ func (h *signalingHub) hostOf(roomCode string) *wsClient {
 	return h.hosts[roomCode]
 }
 
+func (h *signalingHub) membersOf(roomCode string, excludePeerID uint64) []*wsClient {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	members := h.rooms[roomCode]
+	if len(members) == 0 {
+		return nil
+	}
+	out := make([]*wsClient, 0, len(members))
+	for pid, cl := range members {
+		if excludePeerID != 0 && pid == excludePeerID {
+			continue
+		}
+		out = append(out, cl)
+	}
+	return out
+}
+
 func (s *Server) handleSignalingWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := wsUpgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -125,7 +167,7 @@ func (s *Server) handleSignalingWS(w http.ResponseWriter, r *http.Request) {
 
 	client := &wsClient{conn: conn}
 	defer func() {
-		s.cleanupClient(client)
+		s.cleanupClient(client, false)
 		_ = conn.Close()
 	}()
 
@@ -179,7 +221,7 @@ func (s *Server) handleSignalingWS(w http.ResponseWriter, r *http.Request) {
 		case protocol.MsgJoinRoom:
 			s.onJoinRoom(client, env)
 		case protocol.MsgLeaveRoom:
-			s.cleanupClient(client)
+			s.cleanupClient(client, true)
 		case protocol.MsgListRooms:
 			s.onListRooms(client, env)
 		case protocol.MsgPing:
@@ -198,16 +240,20 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 	}
 
 	// Clean up any previous room membership on this same connection first.
-	s.cleanupClient(client)
+	s.cleanupClient(client, true)
 
-	member, peers, err := s.lobby.Join(req)
+	member, peers, resumed, err := s.lobby.JoinOrResume(req)
 	if err != nil {
 		client.sendError(errorCodeFor(err), err.Error())
 		return
 	}
 
 	relayAddr := s.advertisedRelayAddr()
-	s.relay.RegisterSession(req.RoomCode, member.PeerID, member.RelayToken)
+	if resumed {
+		s.relay.EnsureSession(req.RoomCode, member.PeerID, member.RelayToken)
+	} else {
+		s.relay.RegisterSession(req.RoomCode, member.PeerID, member.RelayToken)
+	}
 
 	client.mu.Lock()
 	client.roomCode = req.RoomCode
@@ -216,8 +262,6 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 	client.virtIP = member.VirtualIP
 	client.wgPubKey = member.WGPubKey
 	client.mu.Unlock()
-
-	s.hub.register(req.RoomCode, member.PeerID, member.Role, client)
 
 	peerInfos := make([]protocol.PeerInfo, 0, len(peers))
 	for _, p := range peers {
@@ -241,25 +285,52 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 		}
 	}
 
+	roster := s.lobby.RoomRoster(req.RoomCode)
 	resp := protocol.RoomJoinedResponse{
-		RoomCode:   req.RoomCode,
-		PeerID:     member.PeerID,
-		Role:       member.Role,
-		AssignedIP: member.VirtualIP,
-		SubnetCIDR: s.cfg.SubnetCIDR,
-		MTU:        s.cfg.MTU,
-		RelayAddr:  relayAddr,
-		RelayToken: member.RelayToken,
-		Peers:      peerInfos,
+		RoomCode:    req.RoomCode,
+		PeerID:      member.PeerID,
+		Role:        member.Role,
+		AssignedIP:  member.VirtualIP,
+		SubnetCIDR:  s.cfg.SubnetCIDR,
+		MTU:         s.cfg.MTU,
+		RelayAddr:   relayAddr,
+		RelayToken:  member.RelayToken,
+		ResumeToken: member.ResumeToken,
+		Peers:       peerInfos,
+		Members:     roster,
 	}
-	if err := client.send(protocol.MsgRoomJoined, resp); err != nil {
-		log.Printf("[signaling] failed to send room_joined: %v", err)
-		s.cleanupClient(client)
+	joinedFrame, marshalErr := protocol.MarshalEnvelope(protocol.MsgRoomJoined, resp)
+	if marshalErr != nil {
+		log.Printf("[signaling] failed to marshal room_joined: %v", marshalErr)
+		s.cleanupClient(client, !resumed)
+		return
+	}
+
+	// Register into hub and send room_joined under client.writeMu so no concurrent
+	// room_roster / peer_sync broadcast can overtake room_joined on the wire.
+	client.writeMu.Lock()
+	replaced := s.hub.register(req.RoomCode, member.PeerID, member.Role, client)
+	sendErr := client.writeRawLocked(joinedFrame)
+	client.writeMu.Unlock()
+
+	if replaced != nil {
+		replaced.mu.Lock()
+		if replaced.roomCode == req.RoomCode && replaced.peerID == member.PeerID {
+			replaced.roomCode = ""
+			replaced.peerID = 0
+		}
+		replaced.mu.Unlock()
+		_ = replaced.conn.Close()
+	}
+
+	if sendErr != nil {
+		log.Printf("[signaling] failed to send room_joined: %v", sendErr)
+		s.cleanupClient(client, !resumed)
 		return
 	}
 
 	// Coordinate simultaneous UDP hole punching (LAN / IPv6 4-over-6 / IPv4 NAT)
-	// between the newly joined Guest and the Host Hub.
+	// between the newly joined or resumed peer and its hub counterpart.
 	if member.Role == protocol.RoleGuest && hostClient != nil && len(peers) > 0 {
 		hostMember := peers[0]
 		startAtMs := time.Now().Add(100 * time.Millisecond).UnixMilli()
@@ -280,13 +351,57 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 				StartAtMs:  startAtMs,
 			})
 		}
+	} else if member.Role == protocol.RoleHost && resumed {
+		hostInfo := memberToPeerInfo(member, relayAddr)
+		hostCandidates := member.Endpoints.CandidateList()
+		peersByID := make(map[uint64]*Member, len(peers))
+		for _, p := range peers {
+			peersByID[p.PeerID] = p
+		}
+		startAtMs := time.Now().Add(100 * time.Millisecond).UnixMilli()
+		for _, gClient := range s.hub.membersOf(req.RoomCode, member.PeerID) {
+			gClient.mu.RLock()
+			gPeerID := gClient.peerID
+			gVirtIP := gClient.virtIP
+			gClient.mu.RUnlock()
+
+			_ = gClient.send(protocol.MsgPeerSync, protocol.PeerSyncEvent{
+				RoomCode:   req.RoomCode,
+				AssignedIP: gVirtIP,
+				Peer:       hostInfo,
+			})
+			if len(hostCandidates) > 0 {
+				_ = gClient.send(protocol.MsgPunchStart, protocol.PunchStartEvent{
+					RoomCode:   req.RoomCode,
+					TargetID:   member.PeerID,
+					Candidates: hostCandidates,
+					StartAtMs:  startAtMs,
+				})
+			}
+			if gMember := peersByID[gPeerID]; gMember != nil {
+				if guestCandidates := gMember.Endpoints.CandidateList(); len(guestCandidates) > 0 {
+					_ = client.send(protocol.MsgPunchStart, protocol.PunchStartEvent{
+						RoomCode:   req.RoomCode,
+						TargetID:   gPeerID,
+						Candidates: guestCandidates,
+						StartAtMs:  startAtMs,
+					})
+				}
+			}
+		}
 	}
 
-	log.Printf("[signaling] peer joined room=%s role=%s peer_id=%d ip=%s",
-		req.RoomCode, member.Role, member.PeerID, member.VirtualIP)
+	s.broadcastRoster(req.RoomCode, member.PeerID)
+
+	action := "joined"
+	if resumed {
+		action = "resumed"
+	}
+	log.Printf("[signaling] peer %s room=%s role=%s peer_id=%d ip=%s",
+		action, req.RoomCode, member.Role, member.PeerID, member.VirtualIP)
 }
 
-func (s *Server) cleanupClient(client *wsClient) {
+func (s *Server) cleanupClient(client *wsClient, immediate bool) {
 	client.mu.Lock()
 	roomCode := client.roomCode
 	peerID := client.peerID
@@ -300,7 +415,41 @@ func (s *Server) cleanupClient(client *wsClient) {
 		return
 	}
 
-	_, roomClosed := s.lobby.Leave(roomCode, peerID)
+	if immediate || s.cfg.ReconnectGrace <= 0 {
+		s.finalizeLeave(roomCode, peerID, virtIP, wgPubKey, false, 0)
+		return
+	}
+
+	s.hub.detachClient(roomCode, peerID, client)
+	gen, ok := s.lobby.MarkDisconnected(roomCode, peerID)
+	if !ok {
+		return
+	}
+	s.broadcastRoster(roomCode, 0)
+
+	grace := s.cfg.ReconnectGrace
+	log.Printf("[signaling] peer disconnected (grace=%s) room=%s peer_id=%d ip=%s",
+		grace, roomCode, peerID, virtIP)
+
+	time.AfterFunc(grace, func() {
+		s.finalizeLeave(roomCode, peerID, virtIP, wgPubKey, true, gen)
+	})
+}
+
+func (s *Server) finalizeLeave(roomCode string, peerID uint64, virtIP, wgPubKey string, fromGrace bool, expectedGen uint64) {
+	var (
+		left       *Member
+		roomClosed bool
+	)
+	if fromGrace {
+		left, roomClosed = s.lobby.ExpireDisconnected(roomCode, peerID, expectedGen)
+	} else {
+		left, roomClosed = s.lobby.Leave(roomCode, peerID)
+	}
+	if left == nil {
+		return
+	}
+
 	if roomClosed {
 		s.relay.UnregisterRoom(roomCode)
 	} else {
@@ -334,7 +483,22 @@ func (s *Server) cleanupClient(client *wsClient) {
 	if host != nil {
 		_ = host.send(protocol.MsgPeerLeft, leftEvt)
 	}
+	s.broadcastRoster(roomCode, 0)
 	log.Printf("[signaling] peer left room=%s peer_id=%d ip=%s", roomCode, peerID, virtIP)
+}
+
+func (s *Server) broadcastRoster(roomCode string, excludePeerID uint64) {
+	roster := s.lobby.RoomRoster(roomCode)
+	if len(roster) == 0 {
+		return
+	}
+	evt := protocol.RoomRosterEvent{
+		RoomCode: roomCode,
+		Members:  roster,
+	}
+	for _, cl := range s.hub.membersOf(roomCode, excludePeerID) {
+		_ = cl.send(protocol.MsgRoomRoster, evt)
+	}
 }
 
 func (s *Server) advertisedRelayAddr() string {
@@ -386,6 +550,8 @@ func errorCodeFor(err error) string {
 		return "invalid_room_code"
 	case errors.Is(err, ErrDuplicatePubKey):
 		return "duplicate_pubkey"
+	case errors.Is(err, ErrInvalidResumeToken):
+		return "invalid_resume_token"
 	default:
 		return "join_failed"
 	}

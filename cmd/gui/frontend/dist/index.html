@@ -3,114 +3,364 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>LANParty</title>
+  <title>LANParty — 虚拟局域网联机工作台</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <header>
-    <div>
-      <h1>LANParty</h1>
-      <p>虚拟局域网联机助手</p>
-    </div>
-    <div id="connectionBadge" class="badge">未连接</div>
-  </header>
-
-  <main>
-    <section class="card">
-      <h2>连接设置</h2>
-      <div class="grid four">
-        <label>信令服务器
-          <input id="serverUrl" spellcheck="false" placeholder="wss://party.example.com:8443/ws">
-        </label>
-        <label>群密钥
-          <input id="groupSecret" type="password" autocomplete="off">
-        </label>
-        <label>玩家名称
-          <input id="playerName" maxlength="32" placeholder="Player">
-        </label>
-        <label>中继地址（可选）
-          <input id="relayAddr" spellcheck="false" placeholder="party.example.com:3478">
-        </label>
-      </div>
-      <label class="inline"><input id="relayOnly" type="checkbox"> 仅使用中继（关闭 P2P 打洞）</label>
-    </section>
-
-    <section class="card">
-      <div class="section-title">
-        <h2>游戏大厅</h2>
-        <button id="refreshRooms">刷新列表</button>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>房间号</th><th>游戏</th><th>标题</th><th>房主</th><th>人数</th><th>端口</th><th>密码</th></tr></thead>
-          <tbody id="roomsBody"><tr><td colspan="7" class="muted">尚未刷新</td></tr></tbody>
-        </table>
-      </div>
-      <p class="hint">点击房间可填入右侧加入表单。</p>
-    </section>
-
-    <div class="two-col">
-      <section class="card">
-        <div class="section-title">
-          <h2>创建房间</h2>
-          <button id="randomRoom" class="secondary">随机房间号</button>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div>
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"></circle>
+              <circle cx="12" cy="4" r="1.8"></circle>
+              <circle cx="19.5" cy="16.5" r="1.8"></circle>
+              <circle cx="4.5" cy="16.5" r="1.8"></circle>
+              <line x1="12" y1="9" x2="12" y2="5.8"></line>
+              <line x1="14.6" y1="13.5" x2="18" y2="15.5"></line>
+              <line x1="9.4" y1="13.5" x2="6" y2="15.5"></line>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <h1>LANParty</h1>
+            <span class="brand-sub">WG · 10.10.0.0/24</span>
+          </div>
         </div>
-        <div class="grid two">
-          <label>房间号<input id="hostRoomCode" inputmode="numeric" placeholder="8848"></label>
-          <label>房间密码（可选）<input id="hostPassword" type="password" autocomplete="off"></label>
-          <label>游戏<input id="hostGame" list="gameNames" placeholder="Civilization VI"></label>
-          <label>房间标题<input id="hostTitle" placeholder="Friday Night"></label>
-          <label>游戏端口<input id="hostGamePort" inputmode="numeric" placeholder="62900"></label>
+
+        <nav class="nav" aria-label="主导航">
+          <button class="nav-item active" data-view="session">
+            <span class="nav-item-left">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2.5"></circle><path d="M12 2v5M12 17v5M4.93 4.93l3.54 3.54M15.54 15.54l3.53 3.53M2 12h5M17 12h5"></path></svg>
+              <span>联机工作台</span>
+            </span>
+            <span id="navMemberCount" class="nav-count">0</span>
+          </button>
+
+          <button class="nav-item" data-view="lobby">
+            <span class="nav-item-left">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="1.5"></rect><rect x="3" y="14" width="18" height="6" rx="1.5"></rect><line x1="7" y1="7" x2="7.01" y2="7"></line><line x1="7" y1="17" x2="7.01" y2="17"></line></svg>
+              <span>游戏大厅</span>
+            </span>
+            <span id="navRoomCount" class="nav-count">-</span>
+          </button>
+
+          <button class="nav-item" data-view="diagnostics">
+            <span class="nav-item-left">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
+              <span>网络体检</span>
+            </span>
+          </button>
+
+          <button class="nav-item" data-view="settings">
+            <span class="nav-item-left">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+              <span>节点设置</span>
+            </span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="dock-card">
+          <div class="dock-row">
+            <span class="dock-title">
+              <span id="dockDot" class="dot"></span>
+              <span id="dockStateText">隧道未启动</span>
+            </span>
+            <button id="dockStop" class="btn btn-danger btn-sm" hidden>断开</button>
+          </div>
+          <div id="dockMeta" class="dock-meta">MTU 1280 · 4-over-6</div>
         </div>
-        <datalist id="gameNames">
-          <option value="Civilization VI"></option>
-          <option value="Minecraft"></option>
-          <option value="Palworld"></option>
-          <option value="Stardew Valley"></option>
-        </datalist>
-        <button id="startHost" class="primary">创建并启动虚拟局域网</button>
+
+        <div class="theme-switch" role="group" aria-label="界面主题">
+          <button class="theme-btn" data-theme-choice="dark">深色</button>
+          <button class="theme-btn" data-theme-choice="light">白天</button>
+          <button class="theme-btn" data-theme-choice="auto">自动</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <header class="topbar">
+        <div class="topbar-title">
+          <h2 id="viewHeading">联机工作台</h2>
+          <p id="viewSubtitle">星型 Hub-and-Spoke 虚拟局域网 · 实时路径与拓扑遥测</p>
+        </div>
+        <div class="topbar-actions">
+          <span id="connectionBadge" class="status-chip"><span id="badgeDot" class="dot"></span><span id="badgeText">未连接</span></span>
+          <button id="stopAgent" class="btn btn-danger" disabled>断开连接</button>
+        </div>
+      </header>
+
+      <section id="preflightBanner" class="preflight-strip" hidden>
+        <div class="preflight-body">
+          <div class="preflight-head">运行环境预检提醒</div>
+          <ul id="preflightList" class="preflight-list"></ul>
+        </div>
+        <button id="recheckPreflight" class="btn btn-sm">重新检测</button>
       </section>
 
-      <section class="card">
-        <h2>加入房间</h2>
-        <div class="grid two">
-          <label>房间号<input id="joinRoomCode" inputmode="numeric" placeholder="8848"></label>
-          <label>房间密码（可选）<input id="joinPassword" type="password" autocomplete="off"></label>
+      <!-- VIEW 1: SESSION WORKBENCH -->
+      <section id="view-session" class="view">
+        <div class="telemetry-strip">
+          <div class="metric-cell">
+            <span class="metric-label">本机虚拟 IP <button id="copyLocalIP" class="copy-mini" disabled>复制</button></span>
+            <span id="statusIP" class="metric-value">-</span>
+            <span id="statusRole" class="metric-sub">待分配</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">房主 HUB IP <button id="copyHostIP" class="copy-mini" disabled>复制</button></span>
+            <span id="statusHostIP" class="metric-value">-</span>
+            <span class="metric-sub">游戏直连目标地址</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">当前房间 <button id="copyRoomCode" class="copy-mini" disabled>复制</button></span>
+            <span id="statusRoom" class="metric-value">-</span>
+            <span id="statusPeerID" class="metric-sub">Peer -</span>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">信令链路</span>
+            <span id="statusSignaling" class="metric-value">STANDBY</span>
+            <span id="statusMessage" class="metric-sub">未连接</span>
+          </div>
         </div>
-        <button id="joinRoom" class="primary">加入虚拟局域网</button>
+
+        <div id="lastError" class="error-box" hidden></div>
+
+        <!-- Connect Panel (visible when disconnected) -->
+        <section id="connectPanel" class="panel">
+          <div class="panel-header">
+            <div class="segmented" role="tablist">
+              <button id="modeHost" class="seg-btn active" role="tab" aria-selected="true">创建房间 · Host Hub</button>
+              <button id="modeGuest" class="seg-btn" role="tab" aria-selected="false">加入房间 · Guest Spoke</button>
+            </div>
+            <button id="openLobbyShortcut" class="btn btn-sm">浏览游戏大厅 →</button>
+          </div>
+
+          <div id="hostFormWrap">
+            <div class="preset-row">
+              <span class="preset-label">快速预设</span>
+              <button class="chip-btn" data-preset-game="Civilization VI" data-preset-port="62900">文明 6 <span class="port">62900</span></button>
+              <button class="chip-btn" data-preset-game="Minecraft" data-preset-port="25565">Minecraft <span class="port">25565</span></button>
+              <button class="chip-btn" data-preset-game="Palworld" data-preset-port="8211">幻兽帕鲁 <span class="port">8211</span></button>
+              <button class="chip-btn" data-preset-game="Stardew Valley" data-preset-port="24642">星露谷 <span class="port">24642</span></button>
+            </div>
+            <div class="form-grid three">
+              <div class="field">
+                <label for="hostRoomCode">房间号</label>
+                <div class="input-row">
+                  <input id="hostRoomCode" class="mono-input" inputmode="numeric" placeholder="8848">
+                  <button id="randomRoom" class="btn btn-sm" type="button">随机</button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="hostPassword">房间密码（可选）</label>
+                <input id="hostPassword" type="password" autocomplete="off" placeholder="留空表示公开">
+              </div>
+              <div class="field">
+                <label for="hostGamePort">游戏端口</label>
+                <input id="hostGamePort" class="mono-input" inputmode="numeric" placeholder="62900">
+              </div>
+              <div class="field">
+                <label for="hostGame">游戏名称</label>
+                <input id="hostGame" placeholder="Civilization VI">
+              </div>
+              <div class="field">
+                <label for="hostTitle">房间标题</label>
+                <input id="hostTitle" placeholder="Friday Night">
+              </div>
+              <div class="field">
+                <label>&nbsp;</label>
+                <button id="startHost" class="btn btn-primary btn-block" type="button">创建并启动虚拟局域网</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="guestFormWrap" hidden>
+            <div class="form-grid three">
+              <div class="field">
+                <label for="joinRoomCode">房间号</label>
+                <input id="joinRoomCode" class="mono-input" inputmode="numeric" placeholder="输入 4 位房间号">
+              </div>
+              <div class="field">
+                <label for="joinPassword">房间密码（可选）</label>
+                <input id="joinPassword" type="password" autocomplete="off" placeholder="无密码可留空">
+              </div>
+              <div class="field">
+                <label>&nbsp;</label>
+                <button id="joinRoom" class="btn btn-primary btn-block" type="button">加入虚拟局域网</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Live Topology & Members -->
+        <div class="live-grid">
+          <section class="panel">
+            <div class="panel-header">
+              <div class="panel-title">
+                <h3>虚拟局域网拓扑</h3>
+              </div>
+              <span class="panel-kicker">HUB-AND-SPOKE</span>
+            </div>
+            <div class="topo-stage">
+              <svg id="topologySvg" class="topo-svg" viewBox="0 0 320 210" role="img" aria-label="星型网络拓扑图"></svg>
+              <div class="topo-legend">
+                <span class="legend-item"><span class="legend-line lan"></span>LAN</span>
+                <span class="legend-item"><span class="legend-line v6"></span>IPv6 4o6</span>
+                <span class="legend-item"><span class="legend-line v4"></span>IPv4 NAT</span>
+                <span class="legend-item"><span class="legend-line relay"></span>VPS 中继</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <div class="panel-title">
+                <h3>房间成员与链路质量</h3>
+              </div>
+              <span id="memberSummary" class="panel-kicker">0 ONLINE</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>玩家</th><th>角色</th><th>虚拟 IP</th><th>状态</th><th>传输路径</th><th>RTT</th></tr>
+                </thead>
+                <tbody id="membersBody">
+                  <tr><td colspan="6" class="muted">加入或创建房间后显示在线成员与实时链路</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+
+        <!-- Terminal Event Stream -->
+        <section class="panel">
+          <div class="panel-header">
+            <div class="panel-title">
+              <h3>事件流</h3>
+              <span class="panel-kicker">EVENT STREAM</span>
+            </div>
+            <button id="clearLog" class="btn btn-sm" type="button">清空</button>
+          </div>
+          <ul id="eventLog" class="console-box"></ul>
+        </section>
       </section>
-    </div>
 
-    <section class="card">
-      <div class="section-title">
-        <h2>房主网络体检</h2>
-        <button id="runNetCheck">开始检测</button>
-      </div>
-      <p id="netSummary" class="hint">检测本机到中继的 IPv4 和 IPv6 UDP 路径。</p>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>路径</th><th>RTT</th><th>本地端点</th><th>观察端点</th><th>结果</th></tr></thead>
-          <tbody id="netBody"><tr><td colspan="5" class="muted">尚未检测</td></tr></tbody>
-        </table>
-      </div>
-    </section>
+      <!-- VIEW 2: LOBBY -->
+      <section id="view-lobby" class="view" hidden>
+        <section class="panel">
+          <div class="panel-header">
+            <div class="panel-title">
+              <h3>在线游戏大厅</h3>
+              <span class="panel-kicker">LIVE DIRECTORY</span>
+            </div>
+            <div class="topbar-actions">
+              <input id="lobbyFilter" placeholder="搜索房间号 / 游戏 / 房主..." style="width: 220px;">
+              <button id="refreshRooms" class="btn btn-primary" type="button">刷新列表</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>房间号</th><th>游戏</th><th>标题</th><th>房主</th><th>人数</th><th>端口</th><th>密码</th><th>操作</th></tr>
+              </thead>
+              <tbody id="roomsBody">
+                <tr><td colspan="8" class="muted">点击右上角「刷新列表」拉取当前在线房间</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </section>
 
-    <section class="card">
-      <div class="section-title">
-        <h2>连接状态</h2>
-        <button id="stopAgent" class="danger" disabled>断开连接</button>
-      </div>
-      <dl class="status-grid">
-        <dt>状态</dt><dd id="statusMessage">未连接</dd>
-        <dt>角色</dt><dd id="statusRole">-</dd>
-        <dt>房间</dt><dd id="statusRoom">-</dd>
-        <dt>虚拟 IP</dt><dd id="statusIP">-</dd>
-      </dl>
-      <div id="lastError" class="error" hidden></div>
-      <h3>事件</h3>
-      <ol id="eventLog" class="event-log"></ol>
-    </section>
-  </main>
+      <!-- VIEW 3: NETWORK DIAGNOSTICS -->
+      <section id="view-diagnostics" class="view" hidden>
+        <section class="panel">
+          <div class="panel-header">
+            <div class="panel-title">
+              <h3>房主网络体检</h3>
+              <span class="panel-kicker">DUAL-STACK UDP ECHO</span>
+            </div>
+            <button id="runNetCheck" class="btn btn-primary" type="button">开始双栈探测</button>
+          </div>
+          <div id="netSummary" class="diag-verdict">检测本机到中继的 IPv4 与 IPv6 UDP 往返延迟及 NAT 端口映射，用于判断谁最适合担任房主。</div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>协议栈</th><th>RTT</th><th>本地端点</th><th>中继观察端点</th><th>判定结果</th></tr>
+              </thead>
+              <tbody id="netBody">
+                <tr><td colspan="5" class="muted">尚未探测</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <!-- VIEW 4: NODE SETTINGS -->
+      <section id="view-settings" class="view" hidden>
+        <section class="panel">
+          <div class="panel-header">
+            <div class="panel-title">
+              <h3>信令与节点配置</h3>
+              <span class="panel-kicker">AGENT CONFIG</span>
+            </div>
+          </div>
+          <div class="form-grid two">
+            <div class="field">
+              <label for="serverUrl">信令服务器（WSS）</label>
+              <input id="serverUrl" class="mono-input" spellcheck="false" placeholder="wss://party.example.com:8443/ws">
+            </div>
+            <div class="field">
+              <label for="groupSecret">群密钥（Group Secret）</label>
+              <div class="input-row">
+                <input id="groupSecret" type="password" autocomplete="off" placeholder="服务端未启用可留空">
+                <button id="toggleSecret" class="btn btn-sm" type="button">显示</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="playerName">玩家显示名称</label>
+              <input id="playerName" maxlength="32" placeholder="Player">
+            </div>
+            <div class="field">
+              <label for="relayAddr">自定义中继地址（可选）</label>
+              <input id="relayAddr" class="mono-input" spellcheck="false" placeholder="留空自动使用服务端下发地址">
+            </div>
+          </div>
+          <div style="margin-top: 12px;">
+            <label class="switch-row">
+              <span class="switch-text">
+                <strong>仅使用中继模式（Relay Only）</strong>
+                <span>关闭 P2P 同时打洞，强制所有 WireGuard 加密流量走公网 VPS 中继（排障时启用）</span>
+              </span>
+              <input id="relayOnly" type="checkbox">
+            </label>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <div class="panel-title">
+              <h3>本机运行环境自检</h3>
+              <span class="panel-kicker">SYSTEM PREFLIGHT</span>
+            </div>
+            <button id="recheckPreflightSettings" class="btn btn-sm" type="button">重新检测</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>检查项</th><th>状态</th><th>说明</th></tr>
+              </thead>
+              <tbody id="preflightTableBody">
+                <tr><td colspan="3" class="muted">正在检测...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
 
   <div id="toast" class="toast" hidden></div>
   <script src="app.js"></script>

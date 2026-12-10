@@ -2,7 +2,9 @@ package server
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sort"
@@ -13,26 +15,39 @@ import (
 )
 
 var (
-	ErrUnauthorized    = errors.New("invalid group secret")
-	ErrInvalidPassword = errors.New("invalid room password")
-	ErrRoomExists      = errors.New("room already exists")
-	ErrRoomNotFound    = errors.New("room not found")
-	ErrRoomFull        = errors.New("room is full")
-	ErrInvalidRoomCode = errors.New("room code is required")
-	ErrInvalidRole     = errors.New("invalid role")
-	ErrDuplicatePubKey = errors.New("wireguard public key already in room")
+	ErrUnauthorized       = errors.New("invalid group secret")
+	ErrInvalidPassword    = errors.New("invalid room password")
+	ErrRoomExists         = errors.New("room already exists")
+	ErrRoomNotFound       = errors.New("room not found")
+	ErrRoomFull           = errors.New("room is full")
+	ErrInvalidRoomCode    = errors.New("room code is required")
+	ErrInvalidRole        = errors.New("invalid role")
+	ErrDuplicatePubKey    = errors.New("wireguard public key already in room")
+	ErrInvalidResumeToken = errors.New("invalid or expired resume token")
 )
 
 // Member represents a connected participant inside a room.
 type Member struct {
-	PeerID     uint64
-	PlayerName string
-	Role       protocol.Role
-	VirtualIP  string
-	WGPubKey   string
-	RelayToken uint64
-	Endpoints  protocol.Endpoints
-	JoinedAt   time.Time
+	PeerID         uint64
+	PlayerName     string
+	Role           protocol.Role
+	VirtualIP      string
+	WGPubKey       string
+	RelayToken     uint64
+	ResumeToken    string
+	Endpoints      protocol.Endpoints
+	JoinedAt       time.Time
+	Disconnected   bool
+	DisconnectedAt time.Time
+	DisconnectGen  uint64
+}
+
+func cloneMember(m *Member) *Member {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	return &cp
 }
 
 // Room holds the live star-topology state for a game session.
@@ -51,7 +66,7 @@ type Room struct {
 }
 
 // Lobby manages active rooms in memory. Rooms are automatically torn down
-// when the host disconnects or the last member leaves.
+// when the host disconnects permanently or the last member leaves.
 type Lobby struct {
 	mu          sync.RWMutex
 	groupSecret string
@@ -74,30 +89,41 @@ func NewLobby(groupSecret string, maxPlayers int) *Lobby {
 // Join creates a room (if RoleHost) or adds a guest (if RoleGuest), assigning a
 // deterministic virtual IP (10.10.0.1 for host, 10.10.0.2+ for guests) and relay token.
 func (l *Lobby) Join(req protocol.JoinRoomRequest) (*Member, []*Member, error) {
+	member, peers, _, err := l.JoinOrResume(req)
+	return member, peers, err
+}
+
+// JoinOrResume creates/joins a room, or reclaims an existing session when req.ResumeToken is set.
+func (l *Lobby) JoinOrResume(req protocol.JoinRoomRequest) (*Member, []*Member, bool, error) {
 	if err := l.Authorize(req.GroupSecret); err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	if req.RoomCode == "" {
-		return nil, nil, ErrInvalidRoomCode
+		return nil, nil, false, ErrInvalidRoomCode
 	}
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	if req.ResumeToken != "" {
+		return l.resumeLocked(req)
+	}
+
 	switch req.Role {
 	case protocol.RoleHost:
 		if _, exists := l.rooms[req.RoomCode]; exists {
-			return nil, nil, ErrRoomExists
+			return nil, nil, false, ErrRoomExists
 		}
 		member := &Member{
-			PeerID:     randomUint64(),
-			PlayerName: req.PlayerName,
-			Role:       protocol.RoleHost,
-			VirtualIP:  DefaultHostIP,
-			WGPubKey:   req.WGPubKey,
-			RelayToken: randomUint64(),
-			Endpoints:  req.Endpoints,
-			JoinedAt:   time.Now(),
+			PeerID:      randomUint64(),
+			PlayerName:  req.PlayerName,
+			Role:        protocol.RoleHost,
+			VirtualIP:   DefaultHostIP,
+			WGPubKey:    req.WGPubKey,
+			RelayToken:  randomUint64(),
+			ResumeToken: randomHexToken(16),
+			Endpoints:   req.Endpoints,
+			JoinedAt:    time.Now(),
 		}
 		room := &Room{
 			Code:       req.RoomCode,
@@ -112,53 +138,140 @@ func (l *Lobby) Join(req protocol.JoinRoomRequest) (*Member, []*Member, error) {
 			UsedIPs:    map[byte]bool{1: true},
 		}
 		l.rooms[req.RoomCode] = room
-		return member, nil, nil
+		return cloneMember(member), nil, false, nil
 
 	case protocol.RoleGuest:
 		room, exists := l.rooms[req.RoomCode]
 		if !exists {
-			return nil, nil, ErrRoomNotFound
+			return nil, nil, false, ErrRoomNotFound
 		}
 		if room.Password != "" && room.Password != req.RoomPass {
-			return nil, nil, ErrInvalidPassword
+			return nil, nil, false, ErrInvalidPassword
 		}
 		if len(room.Members) >= room.MaxPlayers {
-			return nil, nil, ErrRoomFull
+			return nil, nil, false, ErrRoomFull
 		}
 		for _, m := range room.Members {
 			if req.WGPubKey != "" && m.WGPubKey == req.WGPubKey {
-				return nil, nil, ErrDuplicatePubKey
+				return nil, nil, false, ErrDuplicatePubKey
 			}
 		}
 
 		octet, ok := allocGuestOctet(room.UsedIPs)
 		if !ok {
-			return nil, nil, ErrRoomFull
+			return nil, nil, false, ErrRoomFull
 		}
 		room.UsedIPs[octet] = true
 
 		member := &Member{
-			PeerID:     randomUint64(),
-			PlayerName: req.PlayerName,
-			Role:       protocol.RoleGuest,
-			VirtualIP:  fmt.Sprintf("10.10.0.%d", octet),
-			WGPubKey:   req.WGPubKey,
-			RelayToken: randomUint64(),
-			Endpoints:  req.Endpoints,
-			JoinedAt:   time.Now(),
+			PeerID:      randomUint64(),
+			PlayerName:  req.PlayerName,
+			Role:        protocol.RoleGuest,
+			VirtualIP:   fmt.Sprintf("10.10.0.%d", octet),
+			WGPubKey:    req.WGPubKey,
+			RelayToken:  randomUint64(),
+			ResumeToken: randomHexToken(16),
+			Endpoints:   req.Endpoints,
+			JoinedAt:    time.Now(),
 		}
 		room.Members[member.PeerID] = member
 
 		// In star topology, a guest only peers directly with the host.
 		var peers []*Member
 		if room.Host != nil {
-			peers = append(peers, room.Host)
+			peers = append(peers, cloneMember(room.Host))
 		}
-		return member, peers, nil
+		return cloneMember(member), peers, false, nil
 
 	default:
-		return nil, nil, ErrInvalidRole
+		return nil, nil, false, ErrInvalidRole
 	}
+}
+
+func (l *Lobby) resumeLocked(req protocol.JoinRoomRequest) (*Member, []*Member, bool, error) {
+	room, exists := l.rooms[req.RoomCode]
+	if !exists {
+		return nil, nil, false, ErrRoomNotFound
+	}
+	if req.Role == protocol.RoleGuest && room.Password != "" && room.Password != req.RoomPass {
+		return nil, nil, false, ErrInvalidPassword
+	}
+
+	var matched *Member
+	wantToken := []byte(req.ResumeToken)
+	for _, m := range room.Members {
+		if m.ResumeToken != "" && subtle.ConstantTimeCompare([]byte(m.ResumeToken), wantToken) == 1 {
+			matched = m
+			break
+		}
+	}
+	if matched == nil || matched.Role != req.Role {
+		return nil, nil, false, ErrInvalidResumeToken
+	}
+	if req.WGPubKey != "" && matched.WGPubKey != "" && matched.WGPubKey != req.WGPubKey {
+		return nil, nil, false, ErrInvalidResumeToken
+	}
+
+	matched.Disconnected = false
+	matched.DisconnectedAt = time.Time{}
+	matched.DisconnectGen++
+	matched.Endpoints = req.Endpoints
+	if req.PlayerName != "" {
+		matched.PlayerName = req.PlayerName
+	}
+
+	var peers []*Member
+	if matched.Role == protocol.RoleGuest {
+		if room.Host != nil {
+			peers = append(peers, cloneMember(room.Host))
+		}
+	} else {
+		for _, m := range room.Members {
+			if m.PeerID != matched.PeerID {
+				peers = append(peers, cloneMember(m))
+			}
+		}
+		sort.Slice(peers, func(i, j int) bool {
+			return memberSortLess(peers[i], peers[j])
+		})
+	}
+	return cloneMember(matched), peers, true, nil
+}
+
+// MarkDisconnected marks a room member as temporarily disconnected during the reconnect grace period.
+// The returned generation token prevents stale timers from evicting a member who already reconnected.
+func (l *Lobby) MarkDisconnected(roomCode string, peerID uint64) (gen uint64, ok bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	room, exists := l.rooms[roomCode]
+	if !exists {
+		return 0, false
+	}
+	member, found := room.Members[peerID]
+	if !found {
+		return 0, false
+	}
+	member.Disconnected = true
+	member.DisconnectedAt = time.Now()
+	member.DisconnectGen++
+	return member.DisconnectGen, true
+}
+
+// ExpireDisconnected removes a member only if they are still disconnected with the matching generation.
+func (l *Lobby) ExpireDisconnected(roomCode string, peerID uint64, expectedGen uint64) (left *Member, roomClosed bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	room, exists := l.rooms[roomCode]
+	if !exists {
+		return nil, false
+	}
+	member, ok := room.Members[peerID]
+	if !ok || !member.Disconnected || member.DisconnectGen != expectedGen {
+		return nil, false
+	}
+	return l.removeMemberLocked(roomCode, room, member)
 }
 
 // Leave removes a member from a room. If the leaving member is the host,
@@ -175,21 +288,55 @@ func (l *Lobby) Leave(roomCode string, peerID uint64) (left *Member, roomClosed 
 	if !ok {
 		return nil, false
 	}
+	return l.removeMemberLocked(roomCode, room, member)
+}
 
+func (l *Lobby) removeMemberLocked(roomCode string, room *Room, member *Member) (left *Member, roomClosed bool) {
+	snapshot := cloneMember(member)
 	if member.Role == protocol.RoleHost {
 		delete(l.rooms, roomCode)
-		return member, true
+		return snapshot, true
 	}
 
-	delete(room.Members, peerID)
+	delete(room.Members, member.PeerID)
 	if octet, parsed := parseLastOctet(member.VirtualIP); parsed {
 		delete(room.UsedIPs, octet)
 	}
 	if len(room.Members) == 0 {
 		delete(l.rooms, roomCode)
-		return member, true
+		return snapshot, true
 	}
-	return member, false
+	return snapshot, false
+}
+
+// RoomRoster returns a deterministic snapshot of all participants in the specified room.
+func (l *Lobby) RoomRoster(roomCode string) []protocol.RoomMember {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+
+	room, exists := l.rooms[roomCode]
+	if !exists {
+		return nil
+	}
+	members := make([]*Member, 0, len(room.Members))
+	for _, m := range room.Members {
+		members = append(members, m)
+	}
+	sort.Slice(members, func(i, j int) bool {
+		return memberSortLess(members[i], members[j])
+	})
+
+	roster := make([]protocol.RoomMember, 0, len(members))
+	for _, m := range members {
+		roster = append(roster, protocol.RoomMember{
+			PeerID:     m.PeerID,
+			PlayerName: m.PlayerName,
+			Role:       m.Role,
+			VirtualIP:  m.VirtualIP,
+			Online:     !m.Disconnected,
+		})
+	}
+	return roster
 }
 
 // Authorize checks a client-supplied group secret against the lobby's secret.
@@ -242,6 +389,21 @@ func (l *Lobby) ListRooms(groupSecret string) ([]protocol.RoomSummary, error) {
 	return summaries, nil
 }
 
+func memberSortLess(a, b *Member) bool {
+	if a.Role != b.Role {
+		return a.Role == protocol.RoleHost
+	}
+	ao, aOK := parseLastOctet(a.VirtualIP)
+	bo, bOK := parseLastOctet(b.VirtualIP)
+	if aOK && bOK && ao != bo {
+		return ao < bo
+	}
+	if !a.JoinedAt.Equal(b.JoinedAt) {
+		return a.JoinedAt.Before(b.JoinedAt)
+	}
+	return a.PeerID < b.PeerID
+}
+
 func allocGuestOctet(used map[byte]bool) (byte, bool) {
 	for i := 2; i <= 254; i++ {
 		b := byte(i)
@@ -268,4 +430,10 @@ func randomUint64() uint64 {
 		return 1
 	}
 	return v
+}
+
+func randomHexToken(numBytes int) string {
+	buf := make([]byte, numBytes)
+	_, _ = rand.Read(buf)
+	return hex.EncodeToString(buf)
 }

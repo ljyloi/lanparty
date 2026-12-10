@@ -22,20 +22,142 @@ function errorText(err) {
 }
 
 let toastTimer = null;
-function toast(message) {
+function toast(message, ok) {
   const el = $('toast');
   el.textContent = message;
+  el.classList.toggle('ok', !!ok);
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(function () { el.hidden = true; }, 6000);
+  toastTimer = setTimeout(function () { el.hidden = true; }, ok ? 2600 : 5600);
 }
 
-function addLog(message) {
+async function copyText(text, label) {
+  if (!text) return;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+    toast('已复制 ' + label + '：' + text, true);
+  } catch (err) {
+    toast('复制失败：' + errorText(err));
+  }
+}
+
+function addLog(tag, message) {
   const log = $('eventLog');
-  const item = document.createElement('li');
-  item.textContent = new Date().toLocaleTimeString() + ' ' + message;
-  log.prepend(item);
-  while (log.children.length > 80) log.removeChild(log.lastChild);
+  const li = document.createElement('li');
+
+  const ts = document.createElement('span');
+  ts.className = 'ts';
+  ts.textContent = new Date().toLocaleTimeString('en-GB', { hour12: false });
+
+  const badge = document.createElement('span');
+  const kind = (tag || 'sys').toLowerCase();
+  badge.className = 'tag ' + kind;
+  badge.textContent = '[' + kind.toUpperCase() + ']';
+
+  const body = document.createElement('span');
+  body.textContent = message;
+
+  li.appendChild(ts);
+  li.appendChild(badge);
+  li.appendChild(body);
+  log.prepend(li);
+  while (log.children.length > 100) {
+    log.removeChild(log.lastChild);
+  }
+}
+
+/* Theme management: dark / light / auto */
+const themeMedia = window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)') : null;
+let themePreference = 'auto';
+
+function resolveTheme(pref) {
+  if (pref === 'light' || pref === 'dark') return pref;
+  return (themeMedia && themeMedia.matches) ? 'light' : 'dark';
+}
+
+function applyTheme(pref) {
+  themePreference = pref || 'auto';
+  const actual = resolveTheme(themePreference);
+  document.documentElement.setAttribute('data-theme', actual);
+  document.querySelectorAll('[data-theme-choice]').forEach(function (btn) {
+    btn.classList.toggle('active', btn.dataset.themeChoice === themePreference);
+  });
+  try {
+    localStorage.setItem('lanparty.theme', themePreference);
+  } catch (_) {}
+  renderTopology(currentMembers);
+}
+
+function initTheme() {
+  let saved = 'auto';
+  try {
+    saved = localStorage.getItem('lanparty.theme') || 'auto';
+  } catch (_) {}
+  applyTheme(saved);
+  document.querySelectorAll('[data-theme-choice]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      applyTheme(btn.dataset.themeChoice);
+    });
+  });
+  if (themeMedia && themeMedia.addEventListener) {
+    themeMedia.addEventListener('change', function () {
+      if (themePreference === 'auto') applyTheme('auto');
+    });
+  }
+}
+
+/* Navigation & mode switching */
+const viewMeta = {
+  session: {
+    title: '联机工作台',
+    subtitle: '星型 Hub-and-Spoke 虚拟局域网 · 实时路径与拓扑遥测'
+  },
+  lobby: {
+    title: '游戏大厅',
+    subtitle: '查看当前在线房间，一键填入房间号加入开黑'
+  },
+  diagnostics: {
+    title: '网络体检',
+    subtitle: '双栈 UDP Echo 探测，判断最适合担任房主的玩家'
+  },
+  settings: {
+    title: '节点设置',
+    subtitle: '信令服务器、群密钥、玩家昵称与运行环境自检'
+  }
+};
+
+function switchView(name) {
+  Object.keys(viewMeta).forEach(function (key) {
+    const el = $('view-' + key);
+    if (el) el.hidden = (key !== name);
+  });
+  document.querySelectorAll('.nav-item[data-view]').forEach(function (btn) {
+    btn.classList.toggle('active', btn.dataset.view === name);
+  });
+  const meta = viewMeta[name] || viewMeta.session;
+  $('viewHeading').textContent = meta.title;
+  $('viewSubtitle').textContent = meta.subtitle;
+}
+
+function setConnectMode(mode) {
+  const isHost = mode !== 'guest';
+  $('modeHost').classList.toggle('active', isHost);
+  $('modeHost').setAttribute('aria-selected', String(isHost));
+  $('modeGuest').classList.toggle('active', !isHost);
+  $('modeGuest').setAttribute('aria-selected', String(!isHost));
+  $('hostFormWrap').hidden = !isHost;
+  $('guestFormWrap').hidden = isHost;
 }
 
 function portValue(id) {
@@ -58,48 +180,341 @@ function baseRequest() {
   };
 }
 
-function cell(row, text) {
+function cell(row, text, cls) {
   const td = document.createElement('td');
   td.textContent = text || '-';
+  if (cls) td.className = cls;
   row.appendChild(td);
   return td;
+}
+
+/* Preflight checks */
+async function refreshPreflight() {
+  try {
+    const res = await backend().Preflight();
+    const banner = $('preflightBanner');
+    const list = $('preflightList');
+    list.textContent = '';
+    if (!res || !res.warnings || res.warnings.length === 0) {
+      banner.hidden = true;
+    } else {
+      res.warnings.forEach(function (w) {
+        const li = document.createElement('li');
+        li.textContent = w;
+        list.appendChild(li);
+      });
+      banner.hidden = false;
+    }
+
+    const tbody = $('preflightTableBody');
+    if (tbody && res) {
+      tbody.textContent = '';
+      const rows = [
+        ['运行平台', res.platform || '-', '虚拟网卡 MTU 1280 · 子网 10.10.0.0/24'],
+        ['网络配置权限', res.is_elevated ? '已就绪' : '缺少权限', res.platform === 'windows' ? '需要以管理员身份运行' : '需要 root 或 CAP_NET_ADMIN'],
+        ['虚拟网卡驱动', res.wintun_found ? '已就绪' : '缺失', res.platform === 'windows' ? '需同目录放置官方签名 wintun.dll (amd64)' : '依赖内核 /dev/net/tun']
+      ];
+      rows.forEach(function (r) {
+        const tr = document.createElement('tr');
+        cell(tr, r[0]);
+        const ok = r[1] === '已就绪' || r[0] === '运行平台';
+        const td = document.createElement('td');
+        const tag = document.createElement('span');
+        tag.className = 'path-tag ' + (r[0] === '运行平台' ? 'self' : (ok ? 'lan' : 'relay'));
+        tag.textContent = r[1];
+        td.appendChild(tag);
+        tr.appendChild(td);
+        cell(tr, r[2], 'muted');
+        tbody.appendChild(tr);
+      });
+    }
+  } catch (_) {}
+}
+
+/* Hub-and-Spoke SVG Topology Visualizer */
+let currentMembers = [];
+let currentStatus = {};
+
+function svgEl(tag, attrs) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  if (attrs) {
+    Object.keys(attrs).forEach(function (k) {
+      el.setAttribute(k, String(attrs[k]));
+    });
+  }
+  return el;
+}
+
+function tierColor(tier) {
+  const style = getComputedStyle(document.documentElement);
+  switch (tier) {
+    case 'lan': return style.getPropertyValue('--ok').trim() || '#10b981';
+    case 'v6': return style.getPropertyValue('--v6').trim() || '#38bdf8';
+    case 'v4': return style.getPropertyValue('--v4').trim() || '#14b8a6';
+    case 'relay': return style.getPropertyValue('--warn').trim() || '#f59e0b';
+    default: return style.getPropertyValue('--hub').trim() || '#64748b';
+  }
+}
+
+function renderTopology(members) {
+  currentMembers = members || [];
+  const svg = $('topologySvg');
+  if (!svg) return;
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+  const style = getComputedStyle(document.documentElement);
+  const cSurface = style.getPropertyValue('--surface').trim() || '#131822';
+  const cBorder = style.getPropertyValue('--border-strong').trim() || '#313c50';
+  const cText = style.getPropertyValue('--text').trim() || '#edf1f7';
+  const cMuted = style.getPropertyValue('--text-muted').trim() || '#677389';
+  const cOk = style.getPropertyValue('--ok').trim() || '#10b981';
+  const cWarn = style.getPropertyValue('--warn').trim() || '#f59e0b';
+  const cAccent = style.getPropertyValue('--accent').trim() || '#38bdf8';
+
+  const cx = 160;
+  const cy = 104;
+
+  if (!currentMembers.length) {
+    svg.appendChild(svgEl('circle', { cx: cx, cy: cy, r: 58, fill: 'none', stroke: cBorder, 'stroke-dasharray': '3 4', 'stroke-width': 1.2 }));
+    svg.appendChild(svgEl('circle', { cx: cx, cy: cy, r: 22, fill: cSurface, stroke: cBorder, 'stroke-width': 1.5 }));
+    const t1 = svgEl('text', { x: cx, y: cy + 4, 'text-anchor': 'middle', fill: cMuted, 'font-size': 11, 'font-family': 'var(--font-mono)' });
+    t1.textContent = 'HUB';
+    svg.appendChild(t1);
+    const t2 = svgEl('text', { x: cx, y: cy + 82, 'text-anchor': 'middle', fill: cMuted, 'font-size': 12 });
+    t2.textContent = '未加入房间 · 待机中';
+    svg.appendChild(t2);
+    return;
+  }
+
+  let host = currentMembers.find(function (m) { return m.role === 'host'; }) || currentMembers[0];
+  const guests = currentMembers.filter(function (m) { return m !== host; });
+
+  const radius = guests.length <= 2 ? 78 : 82;
+  const nodes = guests.map(function (g, i) {
+    const angle = (-Math.PI / 2) + (2 * Math.PI * i) / Math.max(guests.length, 1);
+    return {
+      member: g,
+      x: cx + Math.cos(angle) * radius,
+      y: cy + Math.sin(angle) * (radius * 0.82)
+    };
+  });
+
+  // Draw edges from Hub to every Spoke
+  nodes.forEach(function (n) {
+    const m = n.member;
+    let edgeTier = m.path_tier;
+    let rttLabel = m.has_rtt ? (m.rtt_ms.toFixed(1) + 'ms') : '';
+    if (m.is_self && host && !host.is_self) {
+      edgeTier = host.path_tier;
+      rttLabel = host.has_rtt ? (host.rtt_ms.toFixed(1) + 'ms') : '';
+    }
+    const stroke = tierColor(edgeTier);
+    const lineAttrs = {
+      x1: cx, y1: cy, x2: n.x, y2: n.y,
+      stroke: stroke,
+      'stroke-width': m.is_self || host.is_self ? 2 : 1.4,
+      'stroke-opacity': m.online ? 0.9 : 0.45
+    };
+    if (edgeTier === 'relay' || !m.online) {
+      lineAttrs['stroke-dasharray'] = '4 3';
+    }
+    svg.appendChild(svgEl('line', lineAttrs));
+
+    if (rttLabel) {
+      const mx = (cx + n.x) / 2;
+      const my = (cy + n.y) / 2;
+      svg.appendChild(svgEl('rect', {
+        x: mx - 22, y: my - 9, width: 44, height: 16, rx: 4,
+        fill: cSurface, stroke: cBorder, 'stroke-width': 0.8
+      }));
+      const lbl = svgEl('text', {
+        x: mx, y: my + 2.5, 'text-anchor': 'middle',
+        fill: stroke, 'font-size': 10, 'font-family': 'var(--font-mono)', 'font-weight': 600
+      });
+      lbl.textContent = rttLabel;
+      svg.appendChild(lbl);
+    }
+  });
+
+  // Draw Center Hub node
+  svg.appendChild(svgEl('circle', {
+    cx: cx, cy: cy, r: 24,
+    fill: cSurface,
+    stroke: host.online ? cAccent : cWarn,
+    'stroke-width': 2
+  }));
+  const hubIp = svgEl('text', {
+    x: cx, y: cy - 2, 'text-anchor': 'middle',
+    fill: cText, 'font-size': 10, 'font-family': 'var(--font-mono)', 'font-weight': 600
+  });
+  hubIp.textContent = '.1';
+  svg.appendChild(hubIp);
+
+  const hubName = svgEl('text', {
+    x: cx, y: cy + 11, 'text-anchor': 'middle',
+    fill: cMuted, 'font-size': 9.5
+  });
+  hubName.textContent = (host.player_name || 'Host').slice(0, 8);
+  svg.appendChild(hubName);
+
+  // Draw Spoke nodes
+  nodes.forEach(function (n) {
+    const m = n.member;
+    const dotColor = m.online ? (m.is_self ? cAccent : cOk) : cWarn;
+    svg.appendChild(svgEl('circle', {
+      cx: n.x, cy: n.y, r: 17,
+      fill: cSurface,
+      stroke: m.is_self ? cAccent : cBorder,
+      'stroke-width': m.is_self ? 2 : 1.4
+    }));
+    svg.appendChild(svgEl('circle', {
+      cx: n.x + 12, cy: n.y - 12, r: 3.5,
+      fill: dotColor
+    }));
+    const octet = (m.virtual_ip || '').split('.').pop() || '?';
+    const ipTxt = svgEl('text', {
+      x: n.x, y: n.y + 3.5, 'text-anchor': 'middle',
+      fill: cText, 'font-size': 10.5, 'font-family': 'var(--font-mono)', 'font-weight': 600
+    });
+    ipTxt.textContent = '.' + octet;
+    svg.appendChild(ipTxt);
+
+    const nameTxt = svgEl('text', {
+      x: n.x, y: n.y + 29, 'text-anchor': 'middle',
+      fill: m.is_self ? cText : cMuted,
+      'font-size': 10.5,
+      'font-weight': m.is_self ? 600 : 400
+    });
+    nameTxt.textContent = (m.player_name || 'Player').slice(0, 10) + (m.is_self ? ' (我)' : '');
+    svg.appendChild(nameTxt);
+  });
+}
+
+function renderMembers(members) {
+  currentMembers = members || [];
+  renderTopology(currentMembers);
+
+  const onlineCount = currentMembers.filter(function (m) { return m.online; }).length;
+  $('navMemberCount').textContent = String(currentMembers.length);
+  $('memberSummary').textContent = onlineCount + '/' + currentMembers.length + ' ONLINE';
+
+  const tbody = $('membersBody');
+  tbody.textContent = '';
+  if (!currentMembers.length) {
+    const empty = document.createElement('tr');
+    const td = cell(empty, '加入或创建房间后显示在线成员与实时链路', 'muted');
+    td.colSpan = 6;
+    tbody.appendChild(empty);
+    return;
+  }
+
+  currentMembers.forEach(function (m) {
+    const row = document.createElement('tr');
+    const name = m.player_name + (m.is_self ? '（本机）' : '');
+    cell(row, name);
+    cell(row, m.role === 'host' ? 'HUB' : 'SPOKE', 'mono muted');
+    cell(row, m.virtual_ip, 'mono');
+
+    const statusTd = document.createElement('td');
+    const dot = document.createElement('span');
+    dot.className = 'dot ' + (m.online ? 'online' : 'reconnecting');
+    statusTd.appendChild(dot);
+    statusTd.appendChild(document.createTextNode(' ' + (m.online ? '在线' : '重连中')));
+    row.appendChild(statusTd);
+
+    const pathTd = document.createElement('td');
+    const tag = document.createElement('span');
+    tag.className = 'path-tag ' + (m.path_tier || 'relay');
+    tag.textContent = m.path_kind || '-';
+    if (m.path_addr) tag.title = m.path_addr;
+    pathTd.appendChild(tag);
+    row.appendChild(pathTd);
+
+    if (m.has_rtt) {
+      const rttCls = m.rtt_ms < 20 ? 'mono rtt-good' : (m.rtt_ms < 60 ? 'mono rtt-mid' : 'mono rtt-slow');
+      cell(row, m.rtt_ms.toFixed(1) + ' ms', rttCls);
+    } else {
+      cell(row, '-', 'mono muted');
+    }
+    tbody.appendChild(row);
+  });
+}
+
+/* Lobby list + client-side filtering */
+let cachedRooms = [];
+
+function renderRooms() {
+  const tbody = $('roomsBody');
+  tbody.textContent = '';
+  const q = value('lobbyFilter').toLowerCase();
+  const filtered = cachedRooms.filter(function (room) {
+    if (!q) return true;
+    return [room.room_code, room.game, room.title, room.host_name]
+      .join(' ')
+      .toLowerCase()
+      .indexOf(q) !== -1;
+  });
+
+  if (!filtered.length) {
+    const empty = document.createElement('tr');
+    const td = cell(empty, cachedRooms.length ? '没有匹配的房间' : '大厅暂无在线房间', 'muted');
+    td.colSpan = 8;
+    tbody.appendChild(empty);
+    return;
+  }
+
+  filtered.forEach(function (room) {
+    const row = document.createElement('tr');
+    row.dataset.room = room.room_code;
+    cell(row, room.room_code, 'mono');
+    cell(row, room.game);
+    cell(row, room.title);
+    cell(row, room.host_name);
+    cell(row, String(room.player_count) + '/' + String(room.max_players), 'mono');
+    cell(row, room.game_port ? String(room.game_port) : '-', 'mono muted');
+    cell(row, room.has_password ? '需密码' : '公开', room.has_password ? 'muted' : '');
+
+    const actTd = document.createElement('td');
+    const btn = document.createElement('button');
+    btn.className = 'btn btn-sm';
+    btn.textContent = '填入加入';
+    btn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      pickRoomToJoin(room.room_code);
+    });
+    actTd.appendChild(btn);
+    row.appendChild(actTd);
+
+    row.addEventListener('click', function () {
+      pickRoomToJoin(room.room_code);
+    });
+    tbody.appendChild(row);
+  });
+}
+
+function pickRoomToJoin(code) {
+  $('joinRoomCode').value = code || '';
+  switchView('session');
+  setConnectMode('guest');
+  $('joinPassword').focus();
+  toast('已填入房间 #' + code, true);
 }
 
 async function refreshRooms() {
   const tbody = $('roomsBody');
   tbody.textContent = '';
   const loading = document.createElement('tr');
-  cell(loading, '正在加载').colSpan = 7;
+  cell(loading, '正在从信令服务器拉取房间列表...', 'muted').colSpan = 8;
   tbody.appendChild(loading);
   try {
     const rooms = await backend().ListRooms(value('serverUrl'), rawValue('groupSecret'));
-    tbody.textContent = '';
-    if (!rooms || rooms.length === 0) {
-      const empty = document.createElement('tr');
-      cell(empty, '大厅暂无房间').colSpan = 7;
-      tbody.appendChild(empty);
-      return;
-    }
-    rooms.forEach(function (room) {
-      const row = document.createElement('tr');
-      row.dataset.room = room.room_code;
-      cell(row, room.room_code);
-      cell(row, room.game);
-      cell(row, room.title);
-      cell(row, room.host_name);
-      cell(row, String(room.player_count) + '/' + String(room.max_players));
-      cell(row, room.game_port ? String(room.game_port) : '-');
-      cell(row, room.has_password ? 'yes' : 'no');
-      row.addEventListener('click', function () {
-        $('joinRoomCode').value = room.room_code || '';
-        $('joinPassword').focus();
-      });
-      tbody.appendChild(row);
-    });
+    cachedRooms = rooms || [];
+    $('navRoomCount').textContent = String(cachedRooms.length);
+    renderRooms();
   } catch (err) {
     tbody.textContent = '';
     const failed = document.createElement('tr');
-    cell(failed, '加载失败').colSpan = 7;
+    cell(failed, '拉取失败', 'muted').colSpan = 8;
     tbody.appendChild(failed);
     toast(errorText(err));
   }
@@ -121,7 +536,7 @@ async function startAgent(role) {
       req.game_port = 0;
     }
     await backend().StartAgent(req);
-    addLog(role === 'host' ? '正在创建房间' : '正在加入房间');
+    addLog('sys', role === 'host' ? ('正在创建房间 #' + req.room_code) : ('正在加入房间 #' + req.room_code));
   } catch (err) {
     toast(errorText(err));
   }
@@ -137,10 +552,15 @@ async function stopAgent() {
 
 function measurementRow(name, m) {
   const row = document.createElement('tr');
-  cell(row, name);
-  cell(row, m.reachable ? m.rtt_ms.toFixed(1) + ' ms' : '-');
-  cell(row, m.local || '-');
-  cell(row, m.observed || '-');
+  cell(row, name, 'mono');
+  if (m.reachable) {
+    const rttCls = m.rtt_ms < 25 ? 'mono rtt-good' : (m.rtt_ms < 60 ? 'mono rtt-mid' : 'mono rtt-slow');
+    cell(row, m.rtt_ms.toFixed(1) + ' ms', rttCls);
+  } else {
+    cell(row, '-', 'mono muted');
+  }
+  cell(row, m.local || '-', 'mono');
+  cell(row, m.observed || '-', 'mono');
   cell(row, m.error ? (m.result + '：' + m.error) : m.result);
   return row;
 }
@@ -149,21 +569,21 @@ async function runNetCheck() {
   const tbody = $('netBody');
   tbody.textContent = '';
   const loading = document.createElement('tr');
-  cell(loading, '正在检测').colSpan = 5;
+  cell(loading, '正在发送 IPv4 / IPv6 UDP Echo 探测包...', 'muted').colSpan = 5;
   tbody.appendChild(loading);
-  $('netSummary').textContent = '正在检测，请稍候。';
+  $('netSummary').textContent = '正在探测双栈中继可达性，请稍候...';
   try {
     const result = await backend().CheckNetwork(value('serverUrl'), value('relayAddr'));
     tbody.textContent = '';
     tbody.appendChild(measurementRow('IPv4', result.ipv4));
     tbody.appendChild(measurementRow('IPv6', result.ipv6));
-    $('netSummary').textContent = 'UDP 中继 ' + result.relay + '；' + result.preference + '。结果只反映到中继的路径，不能证明玩家之间可直连。';
+    $('netSummary').textContent = 'UDP 中继 ' + result.relay + ' · ' + result.preference + '（结果仅反映到中继的路径）';
   } catch (err) {
     tbody.textContent = '';
     const failed = document.createElement('tr');
-    cell(failed, '检测失败').colSpan = 5;
+    cell(failed, '探测失败', 'muted').colSpan = 5;
     tbody.appendChild(failed);
-    $('netSummary').textContent = '检测失败。';
+    $('netSummary').textContent = '探测失败：' + errorText(err);
     toast(errorText(err));
   }
 }
@@ -178,16 +598,46 @@ async function randomRoom() {
 
 function updateStatus(status) {
   status = status || {};
+  currentStatus = status;
   const running = !!status.running;
-  $('connectionBadge').textContent = running ? '连接中' : '未连接';
-  $('connectionBadge').classList.toggle('running', running);
-  $('statusMessage').textContent = status.message || '未连接';
-  $('statusRole').textContent = status.role || '-';
-  $('statusRoom').textContent = status.room_code || '-';
+  const reconnecting = running && status.signaling_state === 'reconnecting';
+
+  const chip = $('connectionBadge');
+  chip.classList.toggle('running', running && !reconnecting);
+  chip.classList.toggle('reconnecting', reconnecting);
+  $('badgeDot').className = 'dot' + (reconnecting ? ' reconnecting' : (running ? ' online' : ''));
+  $('badgeText').textContent = reconnecting ? '信令重连中' : (running ? '隧道已就绪' : '未连接');
+
+  $('dockDot').className = 'dot' + (reconnecting ? ' reconnecting' : (running ? ' online' : ''));
+  $('dockStateText').textContent = reconnecting ? '信令重连中' : (running ? ('#' + (status.room_code || '-')) : '隧道未启动');
+  $('dockMeta').textContent = running ? ((status.assigned_ip || '10.10.0.x') + ' · ' + (status.role || '-').toUpperCase()) : 'MTU 1280 · 4-over-6';
+  $('dockStop').hidden = !running;
+
   $('statusIP').textContent = status.assigned_ip || '-';
+  $('statusRole').textContent = status.role === 'host' ? '房主 HUB' : (status.role === 'guest' ? '玩家 SPOKE' : '待分配');
+  $('statusHostIP').textContent = running ? (status.host_ip || '10.10.0.1') : '-';
+  $('statusRoom').textContent = status.room_code ? ('#' + status.room_code) : '-';
+  $('statusPeerID').textContent = status.peer_id ? ('Peer ' + status.peer_id.slice(-6)) : 'Peer -';
+  $('statusMessage').textContent = status.message || '未连接';
+
+  if (!running) {
+    $('statusSignaling').textContent = 'STANDBY';
+  } else if (reconnecting) {
+    $('statusSignaling').textContent = 'RECONNECTING';
+  } else if (status.signaling_state === 'connected') {
+    $('statusSignaling').textContent = 'ONLINE';
+  } else {
+    $('statusSignaling').textContent = 'CONNECTING';
+  }
+
+  $('connectPanel').hidden = running;
   $('stopAgent').disabled = !running;
+  $('copyLocalIP').disabled = !running || !status.assigned_ip;
+  $('copyRoomCode').disabled = !running || !status.room_code;
+  $('copyHostIP').disabled = !running;
   $('startHost').disabled = running;
   $('joinRoom').disabled = running;
+
   if (status.last_error) {
     $('lastError').textContent = status.last_error;
     $('lastError').hidden = false;
@@ -198,14 +648,16 @@ function updateStatus(status) {
 
 function saveForm() {
   ['serverUrl', 'playerName', 'relayAddr', 'hostGame', 'hostTitle', 'hostGamePort'].forEach(function (id) {
-    localStorage.setItem('lanparty.' + id, $(id).value);
+    try { localStorage.setItem('lanparty.' + id, $(id).value); } catch (_) {}
   });
 }
 
 function loadForm() {
   ['serverUrl', 'playerName', 'relayAddr', 'hostGame', 'hostTitle', 'hostGamePort'].forEach(function (id) {
-    const saved = localStorage.getItem('lanparty.' + id);
-    if (saved) $(id).value = saved;
+    try {
+      const saved = localStorage.getItem('lanparty.' + id);
+      if (saved) $(id).value = saved;
+    } catch (_) {}
   });
   if (!$('serverUrl').value) $('serverUrl').value = 'ws://127.0.0.1:8080/ws';
   document.querySelectorAll('input').forEach(function (input) {
@@ -214,26 +666,83 @@ function loadForm() {
 }
 
 function init() {
+  initTheme();
   loadForm();
+  refreshPreflight();
+  renderTopology([]);
+
+  document.querySelectorAll('.nav-item[data-view]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      switchView(btn.dataset.view);
+    });
+  });
+
+  $('modeHost').addEventListener('click', function () { setConnectMode('host'); });
+  $('modeGuest').addEventListener('click', function () { setConnectMode('guest'); });
+  $('openLobbyShortcut').addEventListener('click', function () {
+    switchView('lobby');
+    refreshRooms();
+  });
+
+  document.querySelectorAll('[data-preset-game]').forEach(function (chip) {
+    chip.addEventListener('click', function () {
+      $('hostGame').value = chip.dataset.presetGame;
+      $('hostGamePort').value = chip.dataset.presetPort;
+      if (!$('hostTitle').value) $('hostTitle').value = chip.dataset.presetGame + ' Party';
+      saveForm();
+      toast('已套用预设：' + chip.dataset.presetGame + ' (' + chip.dataset.presetPort + ')', true);
+    });
+  });
+
+  $('toggleSecret').addEventListener('click', function () {
+    const input = $('groupSecret');
+    const hidden = input.type === 'password';
+    input.type = hidden ? 'text' : 'password';
+    $('toggleSecret').textContent = hidden ? '隐藏' : '显示';
+  });
+
+  $('lobbyFilter').addEventListener('input', renderRooms);
+  $('recheckPreflight').addEventListener('click', refreshPreflight);
+  $('recheckPreflightSettings').addEventListener('click', refreshPreflight);
   $('refreshRooms').addEventListener('click', refreshRooms);
   $('runNetCheck').addEventListener('click', runNetCheck);
   $('randomRoom').addEventListener('click', randomRoom);
   $('startHost').addEventListener('click', function () { startAgent('host'); });
   $('joinRoom').addEventListener('click', function () { startAgent('guest'); });
   $('stopAgent').addEventListener('click', stopAgent);
+  $('dockStop').addEventListener('click', stopAgent);
+  $('clearLog').addEventListener('click', function () { $('eventLog').textContent = ''; });
+
+  $('copyLocalIP').addEventListener('click', function () {
+    copyText(currentStatus.assigned_ip || '', '本机虚拟 IP');
+  });
+  $('copyRoomCode').addEventListener('click', function () {
+    copyText(currentStatus.room_code || '', '房间号');
+  });
+  $('copyHostIP').addEventListener('click', function () {
+    copyText(currentStatus.host_ip || '10.10.0.1', '房主虚拟 IP');
+  });
 
   window.runtime.EventsOn('agent:state', updateStatus);
+  window.runtime.EventsOn('agent:members', renderMembers);
+  window.runtime.EventsOn('agent:signaling', function (evt) {
+    if (evt && evt.message) {
+      addLog('sig', evt.message);
+    }
+  });
   window.runtime.EventsOn('agent:path', function (evt) {
-    addLog('Peer ' + evt.peer_id + ' 路径 ' + evt.old_kind + ' → ' + evt.new_kind + '（' + evt.addr + '，' + evt.rtt_ms.toFixed(1) + ' ms）');
+    addLog('path', 'peer=' + evt.peer_id + ' ' + evt.old_kind + ' -> ' + evt.new_kind + ' (' + evt.addr + ', ' + evt.rtt_ms.toFixed(1) + 'ms)');
   });
   window.runtime.EventsOn('agent:exit', function (evt) {
     if (evt && evt.error) {
-      addLog('连接退出：' + evt.error);
+      addLog('err', '会话退出：' + evt.error);
     } else {
-      addLog('连接已断开');
+      addLog('sys', '虚拟局域网已断开');
     }
   });
+
   backend().Status().then(updateStatus).catch(function () {});
+  backend().Members().then(renderMembers).catch(function () {});
 }
 
 function waitForWails() {

@@ -17,10 +17,24 @@ import (
 	"github.com/ljyloi/lanparty/pkg/protocol"
 )
 
+const wsClientReadTimeout = 50 * time.Second
+
+// RejectionError reports an explicit signaling error frame returned by the server.
+type RejectionError struct {
+	Request string
+	Code    string
+	Message string
+}
+
+func (e *RejectionError) Error() string {
+	return fmt.Sprintf("server rejected %s (%s): %s", e.Request, e.Code, e.Message)
+}
+
 // EventHandlers receives asynchronous room signaling events pushed by the server.
 type EventHandlers struct {
 	OnPeerSync   func(evt protocol.PeerSyncEvent)
 	OnPeerLeft   func(evt protocol.PeerLeftEvent)
+	OnRoomRoster func(evt protocol.RoomRosterEvent)
 	OnPunchStart func(evt protocol.PunchStartEvent)
 	OnError      func(evt protocol.ErrorPayload)
 }
@@ -151,7 +165,11 @@ func awaitReply[T any](ctx context.Context, c *Client, want protocol.MessageType
 			return protocol.UnmarshalPayload[T](env)
 		case protocol.MsgError:
 			ep, _ := protocol.UnmarshalPayload[protocol.ErrorPayload](env)
-			return zero, fmt.Errorf("server rejected %s (%s): %s", request, ep.Code, ep.Message)
+			return zero, &RejectionError{
+				Request: request,
+				Code:    ep.Code,
+				Message: ep.Message,
+			}
 		}
 	}
 }
@@ -161,6 +179,16 @@ func awaitReply[T any](ctx context.Context, c *Client, want protocol.MessageType
 func (c *Client) RunLoop(ctx context.Context, h EventHandlers) error {
 	done := make(chan struct{})
 	defer close(done)
+
+	_ = c.conn.SetReadDeadline(time.Now().Add(wsClientReadTimeout))
+	defaultPing := c.conn.PingHandler()
+	c.conn.SetPingHandler(func(appData string) error {
+		_ = c.conn.SetReadDeadline(time.Now().Add(wsClientReadTimeout))
+		return defaultPing(appData)
+	})
+	c.conn.SetPongHandler(func(string) error {
+		return c.conn.SetReadDeadline(time.Now().Add(wsClientReadTimeout))
+	})
 
 	// Close the underlying connection when ctx is canceled so ReadMessage unblocks promptly.
 	go func() {
@@ -194,11 +222,9 @@ func (c *Client) RunLoop(ctx context.Context, h EventHandlers) error {
 			if ctx.Err() != nil {
 				return nil
 			}
-			if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
-				return nil
-			}
 			return err
 		}
+		_ = c.conn.SetReadDeadline(time.Now().Add(wsClientReadTimeout))
 
 		var env protocol.Envelope
 		if err := json.Unmarshal(raw, &env); err != nil {
@@ -216,6 +242,12 @@ func (c *Client) RunLoop(ctx context.Context, h EventHandlers) error {
 			if h.OnPeerLeft != nil {
 				if evt, err := protocol.UnmarshalPayload[protocol.PeerLeftEvent](env); err == nil {
 					h.OnPeerLeft(evt)
+				}
+			}
+		case protocol.MsgRoomRoster:
+			if h.OnRoomRoster != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.RoomRosterEvent](env); err == nil {
+					h.OnRoomRoster(evt)
 				}
 			}
 		case protocol.MsgPunchStart:

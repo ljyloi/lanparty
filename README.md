@@ -47,7 +47,7 @@ go build -tags production -o bin/lanparty-gui ./cmd/gui
 
 ### Wails 便携 GUI
 
-GUI 集成了游戏大厅、创建/加入房间、房主网络体检、连接状态和传输路径事件。Windows 交叉构建不显示控制台窗口的单文件版本：
+GUI 集成了游戏大厅、创建/加入房间、房主网络体检、运行环境预检（管理员权限 / `wintun.dll` / `CAP_NET_ADMIN`）、房间实时成员列表（含传输路径徽章与 RTT 延迟）、快捷复制房间号/房主 IP，以及信令断线自动重连状态提示。Windows 交叉构建不显示控制台窗口的单文件版本：
 
 ```bash
 GOOS=windows GOARCH=amd64 go build -tags production -ldflags "-H=windowsgui" -o bin/lanparty-gui.exe ./cmd/gui
@@ -92,7 +92,7 @@ sudo python3 internal/agent/linux_game_smoke.py bin/lanparty-server bin/lanparty
 .\bin\lanparty-agent.exe -server wss://party.example.com:8443/ws -secret myparty -room 8848 -role guest -name Bob -password civ6
 ```
 
-也可以由同机反向代理提供 HTTPS 和 WSS，把 HTTP 请求和 WebSocket 升级转发到默认的 `127.0.0.1:8080`。UDP 中继需要单独开放 `3478/udp`。单机调试可以用 `ws://127.0.0.1:8080/ws`。
+也可以由同机反向代理提供 HTTPS 和 WSS，把 HTTP 请求和 WebSocket 升级转发到默认的 `127.0.0.1:8080`。UDP 中继需要单独开放 `3478/udp`。单机调试可以用 `ws://127.0.0.1:8080/ws`。服务端默认提供 `25s` 的断线重连宽限期（可通过 `-reconnect-grace` 调整，如 `-reconnect-grace 30s`），房主或玩家网络抖动时客户端会自动保活隧道并重连恢复原虚拟 IP，主动断开时则立即释放。
 
 ### 游戏大厅列表
 
