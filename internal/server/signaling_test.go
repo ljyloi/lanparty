@@ -455,3 +455,115 @@ func TestSignalingConcurrentJoinAndHostDisconnect(t *testing.T) {
 		}
 	}
 }
+
+func TestNegotiatePunchStrategy(t *testing.T) {
+	cone := protocol.Endpoints{V4: "203.0.113.1:30000", NATType: protocol.NATCone}
+	seqA := protocol.Endpoints{V4: "203.0.113.2:40000", NATType: protocol.NATSymmetricSeq, PortStride: 1}
+	seqB := protocol.Endpoints{V4: "203.0.113.3:50000", NATType: protocol.NATSymmetricSeq, PortStride: 2}
+	rnd := protocol.Endpoints{V4: "203.0.113.4:55000", NATType: protocol.NATSymmetricRand}
+	v6Only := protocol.Endpoints{V6: "[2001:db8::1]:30000"}
+
+	cases := []struct {
+		name  string
+		a, b  protocol.Endpoints
+		wantA protocol.PunchStrategy
+		wantB protocol.PunchStrategy
+	}{
+		{"Cone_Cone", cone, cone, protocol.PunchStandard, protocol.PunchStandard},
+		{"Cone_SymSeq", cone, seqA, protocol.PunchPortPredict, protocol.PunchStandard},
+		{"SymSeq_Cone", seqA, cone, protocol.PunchStandard, protocol.PunchPortPredict},
+		{"Cone_SymRand", cone, rnd, protocol.PunchBirthdayScanner, protocol.PunchBirthdayOpener},
+		{"SymRand_Cone", rnd, cone, protocol.PunchBirthdayOpener, protocol.PunchBirthdayScanner},
+		{"SymSeq_SymSeq", seqA, seqB, protocol.PunchAntiDiagUp, protocol.PunchAntiDiagDown},
+		{"SymRand_SymSeq_Fallback", rnd, seqA, protocol.PunchStandard, protocol.PunchStandard},
+		{"SymRand_SymRand_Fallback", rnd, rnd, protocol.PunchStandard, protocol.PunchStandard},
+		{"V6Only_Standard", v6Only, seqA, protocol.PunchStandard, protocol.PunchStandard},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotA, gotB := negotiatePunchStrategy(tc.a, tc.b)
+			if gotA != tc.wantA || gotB != tc.wantB {
+				t.Fatalf("negotiatePunchStrategy(%s) = (%q, %q), want (%q, %q)", tc.name, gotA, gotB, tc.wantA, tc.wantB)
+			}
+		})
+	}
+}
+
+func TestSignalingSymmetricStrategyAndEcho2(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := DefaultConfig()
+	cfg.HTTPAddr = "127.0.0.1:0"
+	cfg.UDPAddr = "127.0.0.1:0"
+
+	srv := New(cfg)
+	httpAddr, udpAddr, _, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatalf("server start failed: %v", err)
+	}
+	if srv.Echo2Addr() == "" || srv.Echo2Addr() == udpAddr {
+		t.Fatalf("expected distinct auto-derived Echo2Addr, got primary=%q echo2=%q", udpAddr, srv.Echo2Addr())
+	}
+
+	wsURL := (&url.URL{Scheme: "ws", Host: httpAddr, Path: "/ws"}).String()
+	hostWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostWS.Close()
+
+	sendEnvelope(t, hostWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode:   "sym-8848",
+		Role:       protocol.RoleHost,
+		PlayerName: "Alice",
+		WGPubKey:   "host-sym-key",
+		Endpoints: protocol.Endpoints{
+			V4:         "203.0.113.10:41000",
+			NATType:    protocol.NATSymmetricSeq,
+			PortStride: 1,
+		},
+	})
+	hostJoined, err := protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, hostWS, protocol.MsgRoomJoined))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hostJoined.Echo2Addr != srv.Echo2Addr() {
+		t.Fatalf("expected Echo2Addr=%q in room_joined, got %q", srv.Echo2Addr(), hostJoined.Echo2Addr)
+	}
+
+	guestWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guestWS.Close()
+
+	sendEnvelope(t, guestWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode:   "sym-8848",
+		Role:       protocol.RoleGuest,
+		PlayerName: "Bob",
+		WGPubKey:   "guest-sym-key",
+		Endpoints: protocol.Endpoints{
+			V4:         "203.0.113.20:52000",
+			NATType:    protocol.NATSymmetricSeq,
+			PortStride: 2,
+		},
+	})
+	_ = readUntilType(t, guestWS, protocol.MsgRoomJoined)
+
+	hostPunch, err := protocol.UnmarshalPayload[protocol.PunchStartEvent](readUntilType(t, hostWS, protocol.MsgPunchStart))
+	if err != nil {
+		t.Fatal(err)
+	}
+	guestPunch, err := protocol.UnmarshalPayload[protocol.PunchStartEvent](readUntilType(t, guestWS, protocol.MsgPunchStart))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hostPunch.Strategy != protocol.PunchAntiDiagUp || hostPunch.PeerPortStride != 2 || hostPunch.LocalStride != 1 {
+		t.Fatalf("unexpected host PunchStartEvent: %+v", hostPunch)
+	}
+	if guestPunch.Strategy != protocol.PunchAntiDiagDown || guestPunch.PeerPortStride != 1 || guestPunch.LocalStride != 2 {
+		t.Fatalf("unexpected guest PunchStartEvent: %+v", guestPunch)
+	}
+}

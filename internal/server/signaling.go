@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -296,6 +297,7 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 		SubnetCIDR:  s.cfg.SubnetCIDR,
 		MTU:         s.cfg.MTU,
 		RelayAddr:   relayAddr,
+		Echo2Addr:   s.advertisedEcho2Addr(),
 		RelayToken:  member.RelayToken,
 		ResumeToken: member.ResumeToken,
 		Peers:       peerInfos,
@@ -331,31 +333,14 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 		return
 	}
 
-	// Coordinate simultaneous UDP hole punching (LAN / IPv6 4-over-6 / IPv4 NAT)
+	// Coordinate simultaneous UDP hole punching (LAN / IPv6 4-over-6 / IPv4 NAT + Symmetric NAT strategies)
 	// between the newly joined or resumed peer and its hub counterpart.
 	if member.Role == protocol.RoleGuest && hostClient != nil && len(peers) > 0 {
 		hostMember := peers[0]
 		startAtMs := time.Now().Add(100 * time.Millisecond).UnixMilli()
-
-		if guestCandidates := member.Endpoints.CandidateList(); len(guestCandidates) > 0 {
-			_ = hostClient.send(protocol.MsgPunchStart, protocol.PunchStartEvent{
-				RoomCode:   req.RoomCode,
-				TargetID:   member.PeerID,
-				Candidates: guestCandidates,
-				StartAtMs:  startAtMs,
-			})
-		}
-		if hostCandidates := hostMember.Endpoints.CandidateList(); len(hostCandidates) > 0 {
-			_ = client.send(protocol.MsgPunchStart, protocol.PunchStartEvent{
-				RoomCode:   req.RoomCode,
-				TargetID:   hostMember.PeerID,
-				Candidates: hostCandidates,
-				StartAtMs:  startAtMs,
-			})
-		}
+		s.sendPunchPair(req.RoomCode, startAtMs, hostClient, hostMember, client, member)
 	} else if member.Role == protocol.RoleHost && resumed {
 		hostInfo := memberToPeerInfo(member, relayAddr)
-		hostCandidates := member.Endpoints.CandidateList()
 		peersByID := make(map[uint64]*Member, len(peers))
 		for _, p := range peers {
 			peersByID[p.PeerID] = p
@@ -372,23 +357,8 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 				AssignedIP: gVirtIP,
 				Peer:       hostInfo,
 			})
-			if len(hostCandidates) > 0 {
-				_ = gClient.send(protocol.MsgPunchStart, protocol.PunchStartEvent{
-					RoomCode:   req.RoomCode,
-					TargetID:   member.PeerID,
-					Candidates: hostCandidates,
-					StartAtMs:  startAtMs,
-				})
-			}
 			if gMember := peersByID[gPeerID]; gMember != nil {
-				if guestCandidates := gMember.Endpoints.CandidateList(); len(guestCandidates) > 0 {
-					_ = client.send(protocol.MsgPunchStart, protocol.PunchStartEvent{
-						RoomCode:   req.RoomCode,
-						TargetID:   gPeerID,
-						Candidates: guestCandidates,
-						StartAtMs:  startAtMs,
-					})
-				}
+				s.sendPunchPair(req.RoomCode, startAtMs, client, member, gClient, gMember)
 			}
 		}
 	}
@@ -510,6 +480,90 @@ func (s *Server) advertisedRelayAddr() string {
 	return s.relay.BoundAddr()
 }
 
+func (s *Server) advertisedEcho2Addr() string {
+	if s.cfg.PublicEcho2 != "" {
+		return s.cfg.PublicEcho2
+	}
+	if s.echo2 == nil {
+		return ""
+	}
+	bound := s.echo2.BoundAddr()
+	if bound == "" {
+		return ""
+	}
+	if s.cfg.PublicRelay != "" {
+		pubHost, _, err1 := net.SplitHostPort(s.cfg.PublicRelay)
+		_, boundPort, err2 := net.SplitHostPort(bound)
+		if err1 == nil && err2 == nil && pubHost != "" && boundPort != "" {
+			return net.JoinHostPort(pubHost, boundPort)
+		}
+	}
+	return bound
+}
+
+// negotiatePunchStrategy selects the optimal IPv4 hole-punching strategy pair
+// given both peers' dual-port NAT classifications:
+//   - SymmetricSeq <-> SymmetricSeq: Wei et al. (2008) / Tobe et al. (2010) Anti-Diagonal
+//   - Cone <-> SymmetricSeq: predicted sequential port window scan
+//   - Cone <-> SymmetricRand: Tailscale Birthday Paradox (M openers x N scanners)
+//   - SymmetricRand <-> Symmetric*: standard fallback (IPv6/LAN direct or VPS Relay)
+func negotiatePunchStrategy(a, b protocol.Endpoints) (forA, forB protocol.PunchStrategy) {
+	if a.V4 == "" || b.V4 == "" {
+		return protocol.PunchStandard, protocol.PunchStandard
+	}
+	na, nb := a.NATType, b.NATType
+	switch {
+	case na == protocol.NATSymmetricSeq && nb == protocol.NATSymmetricSeq:
+		return protocol.PunchAntiDiagUp, protocol.PunchAntiDiagDown
+	case na == protocol.NATSymmetricSeq && (nb == protocol.NATCone || nb == protocol.NATUnknown):
+		return protocol.PunchStandard, protocol.PunchPortPredict
+	case (na == protocol.NATCone || na == protocol.NATUnknown) && nb == protocol.NATSymmetricSeq:
+		return protocol.PunchPortPredict, protocol.PunchStandard
+	case na == protocol.NATSymmetricRand && nb == protocol.NATCone:
+		return protocol.PunchBirthdayOpener, protocol.PunchBirthdayScanner
+	case na == protocol.NATCone && nb == protocol.NATSymmetricRand:
+		return protocol.PunchBirthdayScanner, protocol.PunchBirthdayOpener
+	default:
+		return protocol.PunchStandard, protocol.PunchStandard
+	}
+}
+
+func (s *Server) sendPunchPair(roomCode string, startAtMs int64, clientA *wsClient, memberA *Member, clientB *wsClient, memberB *Member) {
+	if memberA == nil || memberB == nil {
+		return
+	}
+	stratA, stratB := negotiatePunchStrategy(memberA.Endpoints, memberB.Endpoints)
+
+	if clientA != nil {
+		if candsB := memberB.Endpoints.CandidateList(); len(candsB) > 0 {
+			_ = clientA.send(protocol.MsgPunchStart, protocol.PunchStartEvent{
+				RoomCode:       roomCode,
+				TargetID:       memberB.PeerID,
+				Candidates:     candsB,
+				StartAtMs:      startAtMs,
+				Strategy:       stratA,
+				PeerNATType:    memberB.Endpoints.NATType,
+				PeerPortStride: memberB.Endpoints.PortStride,
+				LocalStride:    memberA.Endpoints.PortStride,
+			})
+		}
+	}
+	if clientB != nil {
+		if candsA := memberA.Endpoints.CandidateList(); len(candsA) > 0 {
+			_ = clientB.send(protocol.MsgPunchStart, protocol.PunchStartEvent{
+				RoomCode:       roomCode,
+				TargetID:       memberA.PeerID,
+				Candidates:     candsA,
+				StartAtMs:      startAtMs,
+				Strategy:       stratB,
+				PeerNATType:    memberA.Endpoints.NATType,
+				PeerPortStride: memberA.Endpoints.PortStride,
+				LocalStride:    memberB.Endpoints.PortStride,
+			})
+		}
+	}
+}
+
 func memberToPeerInfo(m *Member, relayAddr string) protocol.PeerInfo {
 	return protocol.PeerInfo{
 		PeerID:     m.PeerID,
@@ -544,7 +598,6 @@ func (s *Server) onEndpointsUpdate(client *wsClient, env protocol.Envelope) {
 
 	relayAddr := s.advertisedRelayAddr()
 	memberInfo := memberToPeerInfo(member, relayAddr)
-	memberCandidates := member.Endpoints.CandidateList()
 	startAtMs := time.Now().Add(100 * time.Millisecond).UnixMilli()
 
 	if member.Role == protocol.RoleGuest {
@@ -558,24 +611,9 @@ func (s *Server) onEndpointsUpdate(client *wsClient, env protocol.Envelope) {
 				AssignedIP: hostVirtIP,
 				Peer:       memberInfo,
 			})
-			if len(memberCandidates) > 0 {
-				_ = hostClient.send(protocol.MsgPunchStart, protocol.PunchStartEvent{
-					RoomCode:   roomCode,
-					TargetID:   member.PeerID,
-					Candidates: memberCandidates,
-					StartAtMs:  startAtMs,
-				})
-			}
 		}
 		if len(peers) > 0 {
-			if hostCandidates := peers[0].Endpoints.CandidateList(); len(hostCandidates) > 0 {
-				_ = client.send(protocol.MsgPunchStart, protocol.PunchStartEvent{
-					RoomCode:   roomCode,
-					TargetID:   peers[0].PeerID,
-					Candidates: hostCandidates,
-					StartAtMs:  startAtMs,
-				})
-			}
+			s.sendPunchPair(roomCode, startAtMs, hostClient, peers[0], client, member)
 		}
 		return
 	}
@@ -596,23 +634,8 @@ func (s *Server) onEndpointsUpdate(client *wsClient, env protocol.Envelope) {
 			AssignedIP: gVirtIP,
 			Peer:       memberInfo,
 		})
-		if len(memberCandidates) > 0 {
-			_ = gClient.send(protocol.MsgPunchStart, protocol.PunchStartEvent{
-				RoomCode:   roomCode,
-				TargetID:   member.PeerID,
-				Candidates: memberCandidates,
-				StartAtMs:  startAtMs,
-			})
-		}
 		if gMember := peersByID[gPeerID]; gMember != nil {
-			if guestCandidates := gMember.Endpoints.CandidateList(); len(guestCandidates) > 0 {
-				_ = client.send(protocol.MsgPunchStart, protocol.PunchStartEvent{
-					RoomCode:   roomCode,
-					TargetID:   gPeerID,
-					Candidates: guestCandidates,
-					StartAtMs:  startAtMs,
-				})
-			}
+			s.sendPunchPair(roomCode, startAtMs, client, member, gClient, gMember)
 		}
 	}
 }

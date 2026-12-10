@@ -577,7 +577,8 @@ async function runNetCheck() {
     tbody.textContent = '';
     tbody.appendChild(measurementRow('IPv4', result.ipv4));
     tbody.appendChild(measurementRow('IPv6', result.ipv6));
-    $('netSummary').textContent = 'UDP 中继 ' + result.relay + ' · ' + result.preference + '（结果仅反映到中继的路径）';
+    const natText = result.nat_label ? (' · NAT: ' + result.nat_label) : '';
+    $('netSummary').textContent = 'UDP 中继 ' + result.relay + natText + ' · ' + result.preference;
   } catch (err) {
     tbody.textContent = '';
     const failed = document.createElement('tr');

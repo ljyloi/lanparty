@@ -62,11 +62,18 @@ func Dial(ctx context.Context, serverURL string) (*Client, error) {
 	}, nil
 }
 
-// RelayAddr returns the UDP address advertised by the signaling server.
-func RelayAddr(ctx context.Context, serverURL string) (string, error) {
+// ServerEndpoints holds the UDP endpoints advertised by GET /api/info.
+type ServerEndpoints struct {
+	RelayAddr string
+	Echo2Addr string
+}
+
+// FetchServerInfo fetches the server's advertised primary UDP relay address and
+// optional secondary UDP Echo address used for dual-port symmetric NAT detection.
+func FetchServerInfo(ctx context.Context, serverURL string) (ServerEndpoints, error) {
 	endpoint, err := parseServerURL(serverURL)
 	if err != nil {
-		return "", err
+		return ServerEndpoints{}, err
 	}
 	infoURL := url.URL{Scheme: "https", Host: endpoint.Host, Path: "/api/info"}
 	if endpoint.Scheme == "ws" {
@@ -74,34 +81,61 @@ func RelayAddr(ctx context.Context, serverURL string) (string, error) {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, infoURL.String(), nil)
 	if err != nil {
-		return "", err
+		return ServerEndpoints{}, err
 	}
 	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", err
+		return ServerEndpoints{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GET /api/info: %s", resp.Status)
+		return ServerEndpoints{}, fmt.Errorf("GET /api/info: %s", resp.Status)
 	}
 	var info struct {
 		RelayAddr string `json:"relay_addr"`
+		Echo2Addr string `json:"echo2_addr"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&info); err != nil {
-		return "", fmt.Errorf("decode /api/info: %w", err)
+		return ServerEndpoints{}, fmt.Errorf("decode /api/info: %w", err)
 	}
 	if info.RelayAddr == "" {
-		return "", errors.New("server did not advertise a UDP relay address")
+		return ServerEndpoints{}, errors.New("server did not advertise a UDP relay address")
 	}
-	host, port, err := net.SplitHostPort(info.RelayAddr)
+	relayAddr, err := normalizeAdvertisedUDPAddr(endpoint.Hostname(), info.RelayAddr)
 	if err != nil {
-		return "", fmt.Errorf("invalid advertised UDP relay address %q", info.RelayAddr)
+		return ServerEndpoints{}, fmt.Errorf("invalid advertised UDP relay address %q", info.RelayAddr)
+	}
+	var echo2Addr string
+	if info.Echo2Addr != "" {
+		if norm, err := normalizeAdvertisedUDPAddr(endpoint.Hostname(), info.Echo2Addr); err == nil {
+			echo2Addr = norm
+		}
+	}
+	return ServerEndpoints{
+		RelayAddr: relayAddr,
+		Echo2Addr: echo2Addr,
+	}, nil
+}
+
+func normalizeAdvertisedUDPAddr(fallbackHost, raw string) (string, error) {
+	host, port, err := net.SplitHostPort(raw)
+	if err != nil {
+		return "", err
 	}
 	if host == "" || net.ParseIP(host).IsUnspecified() {
-		return net.JoinHostPort(endpoint.Hostname(), port), nil
+		return net.JoinHostPort(fallbackHost, port), nil
+	}
+	return raw, nil
+}
+
+// RelayAddr returns the UDP address advertised by the signaling server.
+func RelayAddr(ctx context.Context, serverURL string) (string, error) {
+	info, err := FetchServerInfo(ctx, serverURL)
+	if err != nil {
+		return "", err
 	}
 	return info.RelayAddr, nil
 }

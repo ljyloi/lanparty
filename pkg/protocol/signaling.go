@@ -69,11 +69,35 @@ func UnmarshalPayload[T any](env Envelope) (T, error) {
 	return out, nil
 }
 
-// Endpoints holds candidate UDP endpoints reported by an agent.
+// NATType classifies IPv4 NAT port-mapping behavior discovered via dual-port Echo probing.
+type NATType string
+
+const (
+	NATUnknown       NATType = ""
+	NATCone          NATType = "cone"           // Endpoint-Independent Mapping (easy to punch)
+	NATSymmetricSeq  NATType = "symmetric_seq"  // Address/Port-Dependent with predictable sequential stride
+	NATSymmetricRand NATType = "symmetric_rand" // Address/Port-Dependent with random/unpredictable ports
+)
+
+// PunchStrategy instructs both peers how to coordinate IPv4 hole punching.
+type PunchStrategy string
+
+const (
+	PunchStandard        PunchStrategy = ""                 // Standard simultaneous punch (LAN / IPv6 / Cone)
+	PunchPortPredict     PunchStrategy = "port_predict"     // Cone <-> SymmetricSeq: scan predicted port window
+	PunchBirthdayOpener  PunchStrategy = "birthday_opener"  // SymmetricRand side: open M ephemeral sockets toward Cone
+	PunchBirthdayScanner PunchStrategy = "birthday_scanner" // Cone side: spray N random ports toward SymmetricRand
+	PunchAntiDiagUp      PunchStrategy = "anti_diag_up"     // SymmetricSeq <-> SymmetricSeq: upward scan (Wei et al. 2008)
+	PunchAntiDiagDown    PunchStrategy = "anti_diag_down"   // SymmetricSeq <-> SymmetricSeq: downward scan (Wei et al. 2008)
+)
+
+// Endpoints holds candidate UDP endpoints and detected IPv4 NAT characteristics reported by an agent.
 type Endpoints struct {
-	V6  string `json:"v6,omitempty"`
-	V4  string `json:"v4,omitempty"`
-	LAN string `json:"lan,omitempty"`
+	V6         string  `json:"v6,omitempty"`
+	V4         string  `json:"v4,omitempty"`
+	LAN        string  `json:"lan,omitempty"`
+	NATType    NATType `json:"nat_type,omitempty"`
+	PortStride int     `json:"port_stride,omitempty"`
 }
 
 // CandidateList returns all non-empty candidate addresses ordered by priority.
@@ -125,6 +149,7 @@ type RoomJoinedResponse struct {
 	SubnetCIDR  string       `json:"subnet_cidr"`
 	MTU         int          `json:"mtu"`
 	RelayAddr   string       `json:"relay_addr"`
+	Echo2Addr   string       `json:"echo2_addr,omitempty"`
 	RelayToken  uint64       `json:"relay_token"`
 	ResumeToken string       `json:"resume_token,omitempty"`
 	Peers       []PeerInfo   `json:"peers,omitempty"`
@@ -164,12 +189,17 @@ type RoomRosterEvent struct {
 	Members  []RoomMember `json:"members"`
 }
 
-// PunchStartEvent coordinates simultaneous UDP hole punching between two peers.
+// PunchStartEvent coordinates simultaneous UDP hole punching between two peers,
+// including negotiated symmetric-NAT traversal strategies when applicable.
 type PunchStartEvent struct {
-	RoomCode   string   `json:"room_code"`
-	TargetID   uint64   `json:"target_id"`
-	Candidates []string `json:"candidates"`
-	StartAtMs  int64    `json:"start_at_ms"`
+	RoomCode       string        `json:"room_code"`
+	TargetID       uint64        `json:"target_id"`
+	Candidates     []string      `json:"candidates"`
+	StartAtMs      int64         `json:"start_at_ms"`
+	Strategy       PunchStrategy `json:"strategy,omitempty"`
+	PeerNATType    NATType       `json:"peer_nat_type,omitempty"`
+	PeerPortStride int           `json:"peer_port_stride,omitempty"`
+	LocalStride    int           `json:"local_stride,omitempty"`
 }
 
 // EndpointsUpdateRequest refreshes a peer's LAN/IPv6/IPv4 candidates mid-session

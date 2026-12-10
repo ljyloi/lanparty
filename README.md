@@ -92,7 +92,7 @@ sudo python3 internal/agent/linux_game_smoke.py bin/lanparty-server bin/lanparty
 .\bin\lanparty-agent.exe -server wss://party.example.com:8443/ws -secret myparty -room 8848 -role guest -name Bob -password civ6
 ```
 
-也可以由同机反向代理提供 HTTPS 和 WSS，把 HTTP 请求和 WebSocket 升级转发到默认的 `127.0.0.1:8080`。UDP 中继需要单独开放 `3478/udp`。单机调试可以用 `ws://127.0.0.1:8080/ws`。服务端默认提供 `25s` 的断线重连宽限期（可通过 `-reconnect-grace` 调整，如 `-reconnect-grace 30s`），房主或玩家网络抖动时客户端会自动保活隧道并重连恢复原虚拟 IP，主动断开时则立即释放。
+也可以由同机反向代理提供 HTTPS 和 WSS，把 HTTP 请求和 WebSocket 升级转发到默认的 `127.0.0.1:8080`。UDP 中继需要开放 `3478/udp`；若同时开放 `3479/udp`（服务端默认自动在主端口 `+1` 监听第二 Echo 端口，可通过 `-udp-echo2` 自定义或设为 `off` 关闭），客户端将自动执行双端口 NAT 类型检测（Cone / 对称线性步长 / 对称随机），并由服务端协商对称型 NAT 进阶打洞策略（端口预测、Birthday Paradox 生日悖论、双端对称反对角多洞 + 低 TTL 预打洞）。单机调试可以用 `ws://127.0.0.1:8080/ws`。服务端默认提供 `25s` 的断线重连宽限期（可通过 `-reconnect-grace` 调整，如 `-reconnect-grace 30s`），房主或玩家网络抖动时客户端会自动保活隧道并重连恢复原虚拟 IP，主动断开时则立即释放。
 
 ### 游戏大厅列表
 
@@ -112,13 +112,13 @@ curl -H "X-LANParty-Secret: myparty" https://party.example.com:8443/api/rooms
 
 ### 房主网络体检
 
-每位玩家连接同一个中继测一次 IPv4 和 IPv6 UDP 往返延迟。体检无需建房，也无需启动 Wintun。
+每位玩家连接同一个中继测一次 IPv4 / IPv6 UDP 往返延迟及 IPv4 NAT 类型（需服务端开放第二 Echo 端口）。体检无需建房，也无需启动 Wintun。
 
 ```powershell
 .\bin\lanparty-agent.exe -server wss://party.example.com:8443/ws -net-check
 ```
 
-已知中继地址时，可以用 `-relay party.example.com:3478 -net-check` 直接测量。输出显示本地端点和中继观察到的端点，两者不同表示途中发生了地址或端口转换。选房主时可优先考虑原生 IPv6 UDP 可达的玩家，其次是 IPv4 UDP 可达的玩家，再考虑经 IPv4 和 IPv6 转换后可达的玩家。同种情况下，比较对应行的 RTT，优先选延迟较低的玩家。结果只反映到该中继的 UDP 路径，NAT 类型和玩家之间的直连能力需要另外验证。
+已知中继地址时，可以用 `-relay party.example.com:3478 -net-check` 直接测量。输出显示本地端点、中继观察到的端点以及检测到的 IPv4 NAT 类型（Cone / 对称型端口递增及步长 / 对称型随机端口）。选房主时可优先考虑原生 IPv6 UDP 可达的玩家，其次是 IPv4 Cone NAT 玩家；若存在对称型 NAT 玩家，服务端会自动按双方 NAT 组合协商端口预测、生日悖论或反对角打洞策略。
 
 ## VPS 一键部署与自动发版
 
@@ -127,7 +127,7 @@ curl -H "X-LANParty-Secret: myparty" https://party.example.com:8443/api/rooms
 仓库内置 [Dockerfile](Dockerfile)、[docker-compose.yml](docker-compose.yml) 与 [deploy/Caddyfile](deploy/Caddyfile)，使用 `host` 网络模式保留原生 IPv4/IPv6 UDP 源地址（完整支持 4-over-6 探测与直连），由 Caddy 自动申请并续签 TLS 证书：
 
 ```bash
-# 需提前开放 80/tcp、443/tcp 与 3478/udp
+# 需提前开放 80/tcp、443/tcp、3478/udp，建议同时开放 3479/udp 以启用双端口 NAT 分类
 LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=myparty docker compose up -d --build
 ```
 

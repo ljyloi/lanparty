@@ -95,6 +95,9 @@ type MeasurementResult struct {
 
 type NetworkResult struct {
 	Relay      string            `json:"relay"`
+	NATType    string            `json:"nat_type,omitempty"`
+	PortStride int               `json:"port_stride,omitempty"`
+	NATLabel   string            `json:"nat_label,omitempty"`
 	IPv4       MeasurementResult `json:"ipv4"`
 	IPv6       MeasurementResult `json:"ipv6"`
 	Preference string            `json:"preference"`
@@ -206,15 +209,29 @@ func (a *App) CheckNetwork(serverURL, relayAddr string) (NetworkResult, error) {
 		return NetworkResult{}, err
 	}
 	result := NetworkResult{
-		Relay: report.Relay,
-		IPv4:  measurementResult(report.IPv4),
-		IPv6:  measurementResult(report.IPv6),
+		Relay:      report.Relay,
+		NATType:    string(report.IPv4NATType),
+		PortStride: report.IPv4PortStride,
+		IPv4:       measurementResult(report.IPv4),
+		IPv6:       measurementResult(report.IPv6),
+	}
+	if report.IPv4NATType != protocol.NATUnknown {
+		result.NATLabel = netstack.NATTypeLabel(report.IPv4NATType, report.IPv4PortStride)
 	}
 	switch {
 	case report.IPv6.Observed.Addr().Is6():
-		result.Preference = "优先选择原生 IPv6 UDP 可达的玩家"
+		result.Preference = "原生 IPv6 UDP 可达，非常适合当房主（4-over-6 直连）"
 	case report.IPv4.Observed.Addr().Is4():
-		result.Preference = "优先选择 IPv4 UDP 可达的玩家"
+		switch report.IPv4NATType {
+		case protocol.NATCone:
+			result.Preference = "IPv4 Cone NAT 可达，适合当房主"
+		case protocol.NATSymmetricSeq:
+			result.Preference = "IPv4 对称型 NAT（线性步长），建议优先由 IPv6/Cone 玩家当房主，双端对称将启用反对角打洞"
+		case protocol.NATSymmetricRand:
+			result.Preference = "IPv4 对称型 NAT（随机端口），建议由 IPv6/Cone 玩家当房主（支持生日悖论打洞）"
+		default:
+			result.Preference = "优先选择 IPv4 UDP 可达的玩家"
+		}
 	case report.IPv6.Observed.IsValid():
 		result.Preference = "IPv6 经转换到 IPv4 可达，优先级低于原生 IPv4"
 	case report.IPv4.Observed.IsValid():

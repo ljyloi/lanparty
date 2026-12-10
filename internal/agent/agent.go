@@ -181,6 +181,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	defer cancelRun()
 
 	var currentRelayTarget string
+	var currentEcho2Target string
 	var currentRelayToken uint64
 
 	triggerEndpointRefresh := func(reason string) {
@@ -205,12 +206,18 @@ func (a *Agent) Run(ctx context.Context) error {
 
 			refreshMu.Lock()
 			probeTarget := currentRelayTarget
+			echo2Target := currentEcho2Target
 			relayToken := currentRelayToken
 			refreshMu.Unlock()
 			if probeTarget == "" {
-				probeTarget, _ = resolveProbeTarget(runCtx, a.cfg)
+				var targets signaling.ServerEndpoints
+				targets, _ = resolveProbeTargets(runCtx, a.cfg)
+				probeTarget = targets.RelayAddr
+				if echo2Target == "" {
+					echo2Target = targets.Echo2Addr
+				}
 			}
-			res := bind.ProbeEndpointsWithRelay(runCtx, probeTarget)
+			res := bind.ProbeEndpointsWithEcho2(runCtx, probeTarget, echo2Target)
 			if res.BestRelay != nil && relayToken != 0 {
 				_ = bind.SetRelay(res.BestRelay, relayToken)
 			}
@@ -225,8 +232,8 @@ func (a *Agent) Run(ctx context.Context) error {
 				log.Printf("[agent] endpoints refresh (%s) failed: %v", reason, err)
 				return
 			}
-			log.Printf("[agent] refreshed endpoints (%s) lan=%q v6=%q v4=%q",
-				reason, res.Endpoints.LAN, res.Endpoints.V6, res.Endpoints.V4)
+			log.Printf("[agent] refreshed endpoints (%s) lan=%q v6=%q v4=%q nat=%s stride=%d",
+				reason, res.Endpoints.LAN, res.Endpoints.V6, res.Endpoints.V4, res.Endpoints.NATType, res.Endpoints.PortStride)
 		}()
 	}
 
@@ -244,15 +251,19 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.onBindReady(bind)
 	}
 
-	// Discover local LAN + reflexive public IPv4/IPv6 endpoints (and optimal dual-stack relay)
-	// on the exact same UDP sockets before sending join_room so NAT/firewall pinholes match.
+	// Discover local LAN + reflexive public IPv4/IPv6 endpoints, dual-port NAT type,
+	// and optimal dual-stack relay on the exact same UDP sockets before join_room.
 	var probeRes netstack.ProbeResult
 	var probeTarget string
+	var echo2Target string
 	if !a.cfg.DisableDirect {
-		probeTarget, _ = resolveProbeTarget(ctx, a.cfg)
-		probeRes = bind.ProbeEndpointsWithRelay(ctx, probeTarget)
-		log.Printf("[probe] discovered endpoints lan=%q v6=%q v4=%q relay=%v",
-			probeRes.Endpoints.LAN, probeRes.Endpoints.V6, probeRes.Endpoints.V4, probeRes.BestRelay)
+		targets, _ := resolveProbeTargets(ctx, a.cfg)
+		probeTarget = targets.RelayAddr
+		echo2Target = targets.Echo2Addr
+		probeRes = bind.ProbeEndpointsWithEcho2(ctx, probeTarget, echo2Target)
+		log.Printf("[probe] discovered endpoints lan=%q v6=%q v4=%q nat=%s stride=%d relay=%v",
+			probeRes.Endpoints.LAN, probeRes.Endpoints.V6, probeRes.Endpoints.V4,
+			probeRes.Endpoints.NATType, probeRes.Endpoints.PortStride, probeRes.BestRelay)
 	}
 	endpoints := probeRes.Endpoints
 
@@ -302,6 +313,11 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	refreshMu.Lock()
 	currentRelayTarget = relayTarget
+	if joined.Echo2Addr != "" {
+		currentEcho2Target = joined.Echo2Addr
+	} else {
+		currentEcho2Target = echo2Target
+	}
 	currentRelayToken = joined.RelayToken
 	refreshMu.Unlock()
 
@@ -398,9 +414,21 @@ func (a *Agent) Run(ctx context.Context) error {
 				evt.Peer.PeerID, evt.Peer.VirtualIP, evt.Peer.PlayerName, evt.Peer.Candidates)
 		},
 		OnPunchStart: func(evt protocol.PunchStartEvent) {
-			log.Printf("[punch] starting simultaneous punch target=%d candidates=%v",
-				evt.TargetID, evt.Candidates)
-			bind.StartPunch(runCtx, evt.TargetID, evt.Candidates, evt.StartAtMs)
+			strat := string(evt.Strategy)
+			if strat == "" {
+				strat = "standard"
+			}
+			log.Printf("[punch] starting simultaneous punch target=%d strategy=%s peer_nat=%s peer_stride=%d local_stride=%d candidates=%v",
+				evt.TargetID, strat, evt.PeerNATType, evt.PeerPortStride, evt.LocalStride, evt.Candidates)
+			bind.StartPunchWithPlan(runCtx, netstack.PunchPlan{
+				PeerID:         evt.TargetID,
+				Candidates:     evt.Candidates,
+				StartAtMs:      evt.StartAtMs,
+				Strategy:       evt.Strategy,
+				PeerNATType:    evt.PeerNATType,
+				PeerPortStride: evt.PeerPortStride,
+				LocalStride:    evt.LocalStride,
+			})
 		},
 		OnRoomRoster: func(evt protocol.RoomRosterEvent) {
 			if a.onRosterChange != nil {
@@ -475,8 +503,12 @@ func (a *Agent) Run(ctx context.Context) error {
 
 			var reprobe netstack.ProbeResult
 			if !a.cfg.DisableDirect {
-				probeTarget, _ = resolveProbeTarget(runCtx, a.cfg)
-				reprobe = bind.ProbeEndpointsWithRelay(runCtx, probeTarget)
+				targets, _ := resolveProbeTargets(runCtx, a.cfg)
+				probeTarget = targets.RelayAddr
+				if targets.Echo2Addr != "" {
+					echo2Target = targets.Echo2Addr
+				}
+				reprobe = bind.ProbeEndpointsWithEcho2(runCtx, probeTarget, echo2Target)
 				endpoints = reprobe.Endpoints
 			}
 
@@ -513,6 +545,9 @@ func (a *Agent) Run(ctx context.Context) error {
 			} else {
 				refreshMu.Lock()
 				currentRelayTarget = nextRelay
+				if rejoined.Echo2Addr != "" {
+					currentEcho2Target = rejoined.Echo2Addr
+				}
 				currentRelayToken = rejoined.RelayToken
 				refreshMu.Unlock()
 				_ = bind.SendRelayKeepalive()
