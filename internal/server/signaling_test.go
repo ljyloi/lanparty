@@ -137,3 +137,71 @@ func TestSignalingHostGuestLifecycle(t *testing.T) {
 		t.Fatalf("expected RoomClosed=true when host leaves")
 	}
 }
+
+func TestSignalingConcurrentJoinAndHostDisconnect(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := DefaultConfig()
+	cfg.HTTPAddr = "127.0.0.1:0"
+	cfg.UDPAddr = "127.0.0.1:0"
+	cfg.GroupSecret = "race-secret"
+
+	srv := New(cfg)
+	httpAddr, _, _, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatalf("server start failed: %v", err)
+	}
+	wsURL := (&url.URL{Scheme: "ws", Host: httpAddr, Path: "/ws"}).String()
+
+	for round := 0; round < 5; round++ {
+		roomCode := "race-room-" + string(rune('0'+round))
+		hostWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+		if err != nil {
+			t.Fatalf("host dial failed: %v", err)
+		}
+		sendEnvelope(t, hostWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+			RoomCode:    roomCode,
+			GroupSecret: "race-secret",
+			Role:        protocol.RoleHost,
+			PlayerName:  "Alice",
+			WGPubKey:    "host-key",
+		})
+		if env := readEnvelope(t, hostWS); env.Type != protocol.MsgRoomJoined {
+			t.Fatalf("expected room_joined, got %s", env.Type)
+		}
+
+		// Launch multiple guests joining concurrently while the host disconnects.
+		const numGuests = 4
+		done := make(chan struct{}, numGuests)
+		for i := 0; i < numGuests; i++ {
+			go func(idx int) {
+				defer func() { done <- struct{}{} }()
+				gws, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+				if err != nil {
+					return
+				}
+				defer gws.Close()
+				raw, err := protocol.MarshalEnvelope(protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+					RoomCode:    roomCode,
+					GroupSecret: "race-secret",
+					Role:        protocol.RoleGuest,
+					PlayerName:  "Guest",
+					WGPubKey:    "guest-key-" + string(rune('a'+idx)),
+				})
+				if err != nil {
+					return
+				}
+				_ = gws.WriteMessage(websocket.TextMessage, raw)
+				_ = gws.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+				_, _, _ = gws.ReadMessage()
+			}(i)
+		}
+
+		time.Sleep(15 * time.Millisecond)
+		_ = hostWS.Close()
+		for i := 0; i < numGuests; i++ {
+			<-done
+		}
+	}
+}

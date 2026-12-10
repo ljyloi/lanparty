@@ -69,14 +69,14 @@ func newSignalingHub() *signalingHub {
 	}
 }
 
-func (h *signalingHub) register(roomCode string, role protocol.Role, c *wsClient) {
+func (h *signalingHub) register(roomCode string, peerID uint64, role protocol.Role, c *wsClient) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.clients[c.peerID] = c
+	h.clients[peerID] = c
 	if h.rooms[roomCode] == nil {
 		h.rooms[roomCode] = make(map[uint64]*wsClient)
 	}
-	h.rooms[roomCode][c.peerID] = c
+	h.rooms[roomCode][peerID] = c
 	if role == protocol.RoleHost {
 		h.hosts[roomCode] = c
 	}
@@ -217,7 +217,7 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 	client.wgPubKey = member.WGPubKey
 	client.mu.Unlock()
 
-	s.hub.register(req.RoomCode, member.Role, client)
+	s.hub.register(req.RoomCode, member.PeerID, member.Role, client)
 
 	peerInfos := make([]protocol.PeerInfo, 0, len(peers))
 	for _, p := range peers {
@@ -230,9 +230,12 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 	if member.Role == protocol.RoleGuest {
 		hostClient = s.hub.hostOf(req.RoomCode)
 		if hostClient != nil {
+			hostClient.mu.RLock()
+			hostVirtIP := hostClient.virtIP
+			hostClient.mu.RUnlock()
 			_ = hostClient.send(protocol.MsgPeerSync, protocol.PeerSyncEvent{
 				RoomCode:   req.RoomCode,
-				AssignedIP: hostClient.virtIP,
+				AssignedIP: hostVirtIP,
 				Peer:       memberToPeerInfo(member, relayAddr),
 			})
 		}
@@ -317,8 +320,10 @@ func (s *Server) cleanupClient(client *wsClient) {
 	if roomClosed {
 		for _, cl := range others {
 			cl.mu.Lock()
-			cl.roomCode = ""
-			cl.peerID = 0
+			if cl.roomCode == roomCode {
+				cl.roomCode = ""
+				cl.peerID = 0
+			}
 			cl.mu.Unlock()
 			_ = cl.send(protocol.MsgPeerLeft, leftEvt)
 		}

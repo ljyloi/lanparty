@@ -220,7 +220,10 @@ func TestPhase2DirectPunchZeroRelayAndFallback(t *testing.T) {
 			agent.WithOnReady(func(resp protocol.RoomJoinedResponse) { hostReady <- resp }),
 			agent.WithOnPathChange(func(evt netstack.PathChangeEvent) {
 				if evt.NewKind.IsDirect() {
-					hostDirect <- evt
+					select {
+					case hostDirect <- evt:
+					default:
+					}
 				}
 			}),
 		)
@@ -252,7 +255,10 @@ func TestPhase2DirectPunchZeroRelayAndFallback(t *testing.T) {
 			agent.WithOnReady(func(resp protocol.RoomJoinedResponse) { guestReady <- resp }),
 			agent.WithOnPathChange(func(evt netstack.PathChangeEvent) {
 				if evt.NewKind.IsDirect() {
-					guestDirect <- evt
+					select {
+					case guestDirect <- evt:
+					default:
+					}
 				}
 			}),
 		)
