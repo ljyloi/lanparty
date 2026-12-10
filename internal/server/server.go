@@ -16,28 +16,33 @@ import (
 
 // Server composes the HTTP/WebSocket control plane, in-memory Lobby, and UDP RelayServer.
 type Server struct {
-	cfg   Config
-	lobby *Lobby
-	relay *RelayServer
-	hub   *signalingHub
+	cfg       Config
+	startedAt time.Time
+	lobby     *Lobby
+	relay     *RelayServer
+	hub       *signalingHub
 }
 
 // New creates a configured Server instance.
 func New(cfg Config) *Server {
+	relay := NewRelayServer(cfg.UDPAddr)
+	relay.SetLimits(cfg.RelayMaxPPS, cfg.RelayMaxBytesPerSec)
 	return &Server{
-		cfg:   cfg,
-		lobby: NewLobby(cfg.GroupSecret, cfg.MaxPlayers),
-		relay: NewRelayServer(cfg.UDPAddr),
-		hub:   newSignalingHub(),
+		cfg:       cfg,
+		startedAt: time.Now(),
+		lobby:     NewLobby(cfg.GroupSecret, cfg.MaxPlayers),
+		relay:     relay,
+		hub:       newSignalingHub(),
 	}
 }
 
-// Handler constructs the HTTP mux for health checks, lobby listing, and WebSocket signaling.
+// Handler constructs the HTTP mux for health checks, lobby listing, stats, and WebSocket signaling.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealth)
 	mux.HandleFunc("/api/info", s.handleInfo)
 	mux.HandleFunc("/api/rooms", s.handleListRooms)
+	mux.HandleFunc("/api/stats", s.handleStats)
 	mux.HandleFunc("/ws", s.handleSignalingWS)
 	return mux
 }
@@ -161,4 +166,27 @@ func (s *Server) handleListRooms(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = json.NewEncoder(w).Encode(rooms)
+}
+
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if err := s.lobby.Authorize(r.Header.Get(protocol.GroupSecretHeader)); err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(protocol.ErrorPayload{
+			Code:    errorCodeFor(err),
+			Message: err.Error(),
+		})
+		return
+	}
+	rooms, players := s.lobby.Stats()
+	rs := s.relay.Stats()
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"uptime_seconds":             int64(time.Since(s.startedAt).Seconds()),
+		"active_rooms":               rooms,
+		"active_players":             players,
+		"relay_active_sessions":      rs.ActiveSessions,
+		"relay_forwarded_packets":    rs.ForwardedPackets,
+		"relay_forwarded_bytes":      rs.ForwardedBytes,
+		"relay_dropped_rate_limited": rs.DroppedRateLimited,
+	})
 }

@@ -102,3 +102,28 @@ func TestRelayForwardedCounterVisibleOnReceipt(t *testing.T) {
 		t.Fatalf("relay serve exited with error: %v", err)
 	}
 }
+
+func TestRelayRateLimiterEnforcesPPSAndBytes(t *testing.T) {
+	relay := NewRelayServer("127.0.0.1:0")
+	relay.SetLimits(3, 4096)
+	relay.RegisterSession("room1", 1, 1001)
+
+	relay.mu.Lock()
+	sess := relay.byPeerID[1]
+	t0 := time.Unix(1000, 0)
+	// First 3 packets fit inside 3 PPS and 4096 bytes burst.
+	for i := 0; i < 3; i++ {
+		if !relay.allowLocked(sess, 1000, t0) {
+			t.Fatalf("packet %d unexpectedly throttled", i)
+		}
+	}
+	// 4th packet at same instant exceeds 3 PPS.
+	if relay.allowLocked(sess, 1000, t0) {
+		t.Fatalf("4th packet should be throttled by PPS limit")
+	}
+	// After 1 second refill, tokens are replenished.
+	if !relay.allowLocked(sess, 1000, t0.Add(time.Second)) {
+		t.Fatalf("packet after 1s refill should be allowed")
+	}
+	relay.mu.Unlock()
+}

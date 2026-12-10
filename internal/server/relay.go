@@ -7,17 +7,30 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ljyloi/lanparty/pkg/protocol"
 )
 
-// RelaySession tracks an authorized peer's current public UDP address for fallback relay.
+// RelayStats summarizes live UDP relay throughput and abuse-protection metrics.
+type RelayStats struct {
+	ActiveSessions     int    `json:"relay_active_sessions"`
+	ForwardedPackets   uint64 `json:"relay_forwarded_packets"`
+	ForwardedBytes     uint64 `json:"relay_forwarded_bytes"`
+	DroppedRateLimited uint64 `json:"relay_dropped_rate_limited"`
+}
+
+// RelaySession tracks an authorized peer's current public UDP address and rate-limit bucket.
 type RelaySession struct {
 	PeerID       uint64
 	SessionToken uint64
 	RoomCode     string
 	Addr         *net.UDPAddr
 	path         udpPacketPath
+
+	lastRefill time.Time
+	pktTokens  float64
+	byteTokens float64
 }
 
 type udpPacketPath struct {
@@ -32,11 +45,15 @@ type RelayServer struct {
 	addr string
 
 	forwardedPackets atomic.Uint64
+	forwardedBytes   atomic.Uint64
+	droppedRateLimit atomic.Uint64
 
-	mu       sync.RWMutex
-	bound    string
-	byToken  map[uint64]*RelaySession
-	byPeerID map[uint64]*RelaySession
+	mu             sync.RWMutex
+	bound          string
+	maxPPS         int
+	maxBytesPerSec int
+	byToken        map[uint64]*RelaySession
+	byPeerID       map[uint64]*RelaySession
 }
 
 // NewRelayServer constructs a UDP relay & address reflection service.
@@ -46,6 +63,15 @@ func NewRelayServer(addr string) *RelayServer {
 		byToken:  make(map[uint64]*RelaySession),
 		byPeerID: make(map[uint64]*RelaySession),
 	}
+}
+
+// SetLimits configures optional per-session packet/sec and byte/sec token-bucket limits.
+// Passing <= 0 disables the respective limit.
+func (r *RelayServer) SetLimits(maxPPS, maxBytesPerSec int) {
+	r.mu.Lock()
+	r.maxPPS = maxPPS
+	r.maxBytesPerSec = maxBytesPerSec
+	r.mu.Unlock()
 }
 
 // BoundAddr returns the actual UDP address after Listen/Run starts.
@@ -61,6 +87,19 @@ func (r *RelayServer) BoundAddr() string {
 // ForwardedPackets returns the total number of relayed WireGuard packets forwarded.
 func (r *RelayServer) ForwardedPackets() uint64 {
 	return r.forwardedPackets.Load()
+}
+
+// Stats returns a snapshot of current relay sessions, throughput, and drops.
+func (r *RelayServer) Stats() RelayStats {
+	r.mu.RLock()
+	active := len(r.byPeerID)
+	r.mu.RUnlock()
+	return RelayStats{
+		ActiveSessions:     active,
+		ForwardedPackets:   r.forwardedPackets.Load(),
+		ForwardedBytes:     r.forwardedBytes.Load(),
+		DroppedRateLimited: r.droppedRateLimit.Load(),
+	}
 }
 
 // RegisterSession authorizes a room member to use the UDP relay.
@@ -198,7 +237,64 @@ func (r *RelayServer) handlePacket(conn *net.UDPConn, src *net.UDPAddr, path udp
 	}
 }
 
+func (r *RelayServer) allowLocked(sess *RelaySession, payloadBytes int, now time.Time) bool {
+	if r.maxPPS <= 0 && r.maxBytesPerSec <= 0 {
+		return true
+	}
+	if sess.lastRefill.IsZero() {
+		sess.lastRefill = now
+		if r.maxPPS > 0 {
+			sess.pktTokens = float64(r.maxPPS)
+		}
+		if r.maxBytesPerSec > 0 {
+			burstBytes := float64(r.maxBytesPerSec)
+			if burstBytes < 2048 {
+				burstBytes = 2048
+			}
+			sess.byteTokens = burstBytes
+		}
+	} else {
+		elapsed := now.Sub(sess.lastRefill).Seconds()
+		if elapsed > 0 {
+			if r.maxPPS > 0 {
+				maxP := float64(r.maxPPS)
+				sess.pktTokens += elapsed * maxP
+				if sess.pktTokens > maxP {
+					sess.pktTokens = maxP
+				}
+			}
+			if r.maxBytesPerSec > 0 {
+				maxB := float64(r.maxBytesPerSec)
+				burstB := maxB
+				if burstB < 2048 {
+					burstB = 2048
+				}
+				sess.byteTokens += elapsed * maxB
+				if sess.byteTokens > burstB {
+					sess.byteTokens = burstB
+				}
+			}
+			sess.lastRefill = now
+		}
+	}
+
+	if r.maxPPS > 0 && sess.pktTokens < 1 {
+		return false
+	}
+	if r.maxBytesPerSec > 0 && sess.byteTokens < float64(payloadBytes) {
+		return false
+	}
+	if r.maxPPS > 0 {
+		sess.pktTokens -= 1
+	}
+	if r.maxBytesPerSec > 0 {
+		sess.byteTokens -= float64(payloadBytes)
+	}
+	return true
+}
+
 func (r *RelayServer) forwardRelay(conn *net.UDPConn, src *net.UDPAddr, path udpPacketPath, frame protocol.RelayFrame) {
+	now := time.Now()
 	r.mu.Lock()
 	sender, ok := r.byToken[frame.SessionToken]
 	if !ok {
@@ -212,6 +308,12 @@ func (r *RelayServer) forwardRelay(conn *net.UDPConn, src *net.UDPAddr, path udp
 	// Empty payload with TargetPeerID == 0 acts as a relay address-registration / keepalive packet.
 	if frame.TargetPeerID == 0 || len(frame.Payload) == 0 {
 		r.mu.Unlock()
+		return
+	}
+
+	if !r.allowLocked(sender, len(frame.Payload), now) {
+		r.mu.Unlock()
+		r.droppedRateLimit.Add(1)
 		return
 	}
 
@@ -235,10 +337,13 @@ func (r *RelayServer) forwardRelay(conn *net.UDPConn, src *net.UDPAddr, path udp
 		TargetPeerID: sender.PeerID,
 		Payload:      frame.Payload,
 	})
+	payloadLen := uint64(len(frame.Payload))
 	// Count before sending (and roll back on write error) so any receiver
 	// observing the forwarded datagram also observes the updated counter.
 	r.forwardedPackets.Add(1)
+	r.forwardedBytes.Add(payloadLen)
 	if _, err := writeUDPPacket(conn, out, targetAddr, targetPath); err != nil {
 		r.forwardedPackets.Add(^uint64(0))
+		r.forwardedBytes.Add(^uint64(payloadLen - 1))
 	}
 }

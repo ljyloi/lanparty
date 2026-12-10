@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify tests before release
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Install Linux GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev zip
+
+      - name: Build release artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist/work
+
+          # Linux server (amd64 & arm64)
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/work/lanparty-server ./cmd/server
+          tar -C dist/work -czf dist/lanparty-server-linux-amd64.tar.gz lanparty-server
+          rm -f dist/work/lanparty-server
+
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o dist/work/lanparty-server ./cmd/server
+          tar -C dist/work -czf dist/lanparty-server-linux-arm64.tar.gz lanparty-server
+          rm -f dist/work/lanparty-server
+
+          # Linux agent (amd64)
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/work/lanparty-agent ./cmd/agent
+          tar -C dist/work -czf dist/lanparty-agent-linux-amd64.tar.gz lanparty-agent
+          rm -f dist/work/lanparty-agent
+
+          # Linux Wails GUI (amd64)
+          GOOS=linux GOARCH=amd64 go build -tags production,webkit2_41 -trimpath -ldflags "-s -w" -o dist/work/lanparty-gui ./cmd/gui
+          tar -C dist/work -czf dist/lanparty-gui-linux-amd64.tar.gz lanparty-gui
+          rm -f dist/work/lanparty-gui
+
+          # Windows server, agent, and portable GUI (amd64)
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/work/lanparty-server.exe ./cmd/server
+          (cd dist/work && zip -q ../lanparty-server-windows-amd64.zip lanparty-server.exe)
+          rm -f dist/work/lanparty-server.exe
+
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/work/lanparty-agent.exe ./cmd/agent
+          (cd dist/work && zip -q ../lanparty-agent-windows-amd64.zip lanparty-agent.exe)
+          rm -f dist/work/lanparty-agent.exe
+
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags production -trimpath -ldflags "-H=windowsgui -s -w" -o dist/work/lanparty-gui.exe ./cmd/gui
+          (cd dist/work && zip -q ../lanparty-gui-windows-amd64.zip lanparty-gui.exe)
+          rm -rf dist/work
+
+          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt \
+            --title "LANParty ${GITHUB_REF_NAME}" \
+            --generate-notes

@@ -83,3 +83,56 @@ func TestHTTPListRoomsRequiresGroupSecret(t *testing.T) {
 		t.Fatalf("unexpected rooms: %+v", rooms)
 	}
 }
+
+func TestHTTPStatsRequiresGroupSecret(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := DefaultConfig()
+	cfg.HTTPAddr = "127.0.0.1:0"
+	cfg.UDPAddr = "127.0.0.1:0"
+	cfg.GroupSecret = "stats-secret"
+
+	srv := New(cfg)
+	httpAddr, _, _, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatalf("server start failed: %v", err)
+	}
+	if _, _, err := srv.lobby.Join(protocol.JoinRoomRequest{
+		RoomCode:    "stats-room",
+		GroupSecret: "stats-secret",
+		Role:        protocol.RoleHost,
+		PlayerName:  "Alice",
+		WGPubKey:    "host-pk",
+	}); err != nil {
+		t.Fatalf("join failed: %v", err)
+	}
+
+	reqNoAuth, _ := http.NewRequest(http.MethodGet, "http://"+httpAddr+"/api/stats", nil)
+	respNoAuth, err := http.DefaultClient.Do(reqNoAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respNoAuth.Body.Close()
+	if respNoAuth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /api/stats status = %d, want 401", respNoAuth.StatusCode)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, "http://"+httpAddr+"/api/stats", nil)
+	req.Header.Set(protocol.GroupSecretHeader, "stats-secret")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/api/stats status = %d, want 200", resp.StatusCode)
+	}
+	var body map[string]float64
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode stats: %v", err)
+	}
+	if body["active_rooms"] != 1 || body["active_players"] != 1 {
+		t.Fatalf("unexpected stats body: %+v", body)
+	}
+}
