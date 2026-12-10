@@ -2,9 +2,11 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/ljyloi/lanparty/internal/agent/netstack"
@@ -14,15 +16,32 @@ import (
 	"golang.zx2c4.com/wireguard/tun"
 )
 
+const (
+	defaultReconnectInitial = 500 * time.Millisecond
+	defaultReconnectMax     = 5 * time.Second
+)
+
+// SignalingState reports control-plane connection transitions for UI/telemetry.
+type SignalingState struct {
+	Connected bool
+	Attempt   int
+	Message   string
+}
+
 // Agent coordinates signaling, dual-stack UDP transport, path selection,
 // and the local user-space WireGuard tunnel.
 type Agent struct {
-	cfg          Config
-	customTUN    tun.Device
-	staleTimeout time.Duration
-	onReady      func(resp protocol.RoomJoinedResponse)
-	onPathChange func(evt netstack.PathChangeEvent)
-	onBindReady  func(bind *netstack.MagicBind)
+	cfg              Config
+	customTUN        tun.Device
+	staleTimeout     time.Duration
+	reconnectInitial time.Duration
+	reconnectMax     time.Duration
+	onReady          func(resp protocol.RoomJoinedResponse)
+	onPathChange     func(evt netstack.PathChangeEvent)
+	onRosterChange   func(members []protocol.RoomMember)
+	onSignalingState func(state SignalingState)
+	onBindReady      func(bind *netstack.MagicBind)
+	onSignalingReady func(client *signaling.Client)
 }
 
 // Option customizes Agent behavior (primarily for testing or GUI callbacks).
@@ -49,10 +68,36 @@ func WithOnPathChange(fn func(evt netstack.PathChangeEvent)) Option {
 	}
 }
 
+// WithOnRosterChange registers a callback invoked whenever the room member roster updates.
+func WithOnRosterChange(fn func(members []protocol.RoomMember)) Option {
+	return func(a *Agent) {
+		a.onRosterChange = fn
+	}
+}
+
+// WithOnSignalingState registers a callback invoked when signaling disconnects or reconnects.
+func WithOnSignalingState(fn func(state SignalingState)) Option {
+	return func(a *Agent) {
+		a.onSignalingState = fn
+	}
+}
+
 // WithPathStaleTimeout overrides how quickly an unresponsive direct path falls back to VPS Relay.
 func WithPathStaleTimeout(d time.Duration) Option {
 	return func(a *Agent) {
 		a.staleTimeout = d
+	}
+}
+
+// WithReconnectBackoff overrides the initial and maximum delay between signaling reconnect attempts.
+func WithReconnectBackoff(initial, max time.Duration) Option {
+	return func(a *Agent) {
+		if initial > 0 {
+			a.reconnectInitial = initial
+		}
+		if max > 0 {
+			a.reconnectMax = max
+		}
 	}
 }
 
@@ -63,11 +108,25 @@ func WithBindObserver(fn func(bind *netstack.MagicBind)) Option {
 	}
 }
 
+// WithSignalingObserver exposes each active signaling.Client (including after reconnects) to tests.
+func WithSignalingObserver(fn func(client *signaling.Client)) Option {
+	return func(a *Agent) {
+		a.onSignalingReady = fn
+	}
+}
+
 // New creates a new client Agent instance.
 func New(cfg Config, opts ...Option) *Agent {
-	a := &Agent{cfg: cfg}
+	a := &Agent{
+		cfg:              cfg,
+		reconnectInitial: defaultReconnectInitial,
+		reconnectMax:     defaultReconnectMax,
+	}
 	for _, opt := range opts {
 		opt(a)
+	}
+	if a.reconnectMax < a.reconnectInitial {
+		a.reconnectMax = a.reconnectInitial
 	}
 	return a
 }
@@ -119,7 +178,11 @@ func (a *Agent) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer sigClient.Close()
+	defer func() {
+		if sigClient != nil {
+			_ = sigClient.Close()
+		}
+	}()
 
 	joinReq := protocol.JoinRoomRequest{
 		RoomCode:    a.cfg.RoomCode,
@@ -139,19 +202,12 @@ func (a *Agent) Run(ctx context.Context) error {
 		return fmt.Errorf("join room %q: %w", a.cfg.RoomCode, err)
 	}
 
+	resumeToken := joined.ResumeToken
 	bind.SetLocalPeerID(joined.PeerID)
 
-	relayTarget := joined.RelayAddr
-	if a.cfg.RelayAddr != "" {
-		relayTarget = a.cfg.RelayAddr
-	}
-	relayUDPAddr, err := net.ResolveUDPAddr("udp", relayTarget)
+	relayTarget, err := a.applyRelay(bind, joined.RelayAddr, joined.RelayToken)
 	if err != nil {
-		return fmt.Errorf("resolve relay addr %q: %w", relayTarget, err)
-	}
-
-	if err := bind.SetRelay(relayUDPAddr, joined.RelayToken); err != nil {
-		return fmt.Errorf("register relay session: %w", err)
+		return err
 	}
 
 	mtu := joined.MTU
@@ -181,15 +237,53 @@ func (a *Agent) Run(ctx context.Context) error {
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
-	// Apply initial peers (for Guest, this is the Host hub with AllowedIPs = 10.10.0.0/24).
-	for _, p := range joined.Peers {
+	var peersMu sync.Mutex
+	activePeers := make(map[uint64]string) // peerID -> WGPubKey
+
+	syncPeer := func(p protocol.PeerInfo, startPunch bool) {
 		bind.RegisterPeer(p.PeerID, p.WGPubKey, p.Candidates)
 		if err := applyPeer(engine, joined.Role, joined.SubnetCIDR, p); err != nil {
-			log.Printf("[agent] failed to apply initial peer %d: %v", p.PeerID, err)
+			log.Printf("[agent] failed to apply peer %d: %v", p.PeerID, err)
+			return
 		}
-		if len(p.Candidates) > 0 {
+		peersMu.Lock()
+		activePeers[p.PeerID] = p.WGPubKey
+		peersMu.Unlock()
+		if startPunch && len(p.Candidates) > 0 {
 			bind.StartPunch(runCtx, p.PeerID, p.Candidates, 0)
 		}
+	}
+
+	reconcilePeers := func(peers []protocol.PeerInfo) {
+		wanted := make(map[uint64]struct{}, len(peers))
+		for _, p := range peers {
+			wanted[p.PeerID] = struct{}{}
+			syncPeer(p, true)
+		}
+		peersMu.Lock()
+		var stale []struct {
+			peerID uint64
+			pubKey string
+		}
+		for pid, pub := range activePeers {
+			if _, ok := wanted[pid]; !ok {
+				stale = append(stale, struct {
+					peerID uint64
+					pubKey string
+				}{peerID: pid, pubKey: pub})
+				delete(activePeers, pid)
+			}
+		}
+		peersMu.Unlock()
+		for _, s := range stale {
+			bind.RemovePeer(s.peerID)
+			_ = engine.RemovePeer(s.pubKey)
+		}
+	}
+
+	// Apply initial peers (for Guest, this is the Host hub with AllowedIPs = 10.10.0.0/24).
+	for _, p := range joined.Peers {
+		syncPeer(p, true)
 	}
 
 	log.Printf("[agent] ready room=%s role=%s ip=%s peer_id=%d relay=%s",
@@ -198,14 +292,16 @@ func (a *Agent) Run(ctx context.Context) error {
 	if a.onReady != nil {
 		a.onReady(joined)
 	}
+	if a.onRosterChange != nil && len(joined.Members) > 0 {
+		a.onRosterChange(joined.Members)
+	}
+	if a.onSignalingState != nil {
+		a.onSignalingState(SignalingState{Connected: true, Message: "信令已连接"})
+	}
 
-	return sigClient.RunLoop(runCtx, signaling.EventHandlers{
+	handlers := signaling.EventHandlers{
 		OnPeerSync: func(evt protocol.PeerSyncEvent) {
-			bind.RegisterPeer(evt.Peer.PeerID, evt.Peer.WGPubKey, evt.Peer.Candidates)
-			if err := applyPeer(engine, joined.Role, joined.SubnetCIDR, evt.Peer); err != nil {
-				log.Printf("[agent] failed to sync peer %d: %v", evt.Peer.PeerID, err)
-				return
-			}
+			syncPeer(evt.Peer, false)
 			log.Printf("[agent] peer synced peer_id=%d ip=%s name=%s candidates=%v",
 				evt.Peer.PeerID, evt.Peer.VirtualIP, evt.Peer.PlayerName, evt.Peer.Candidates)
 		},
@@ -214,6 +310,11 @@ func (a *Agent) Run(ctx context.Context) error {
 				evt.TargetID, evt.Candidates)
 			bind.StartPunch(runCtx, evt.TargetID, evt.Candidates, evt.StartAtMs)
 		},
+		OnRoomRoster: func(evt protocol.RoomRosterEvent) {
+			if a.onRosterChange != nil {
+				a.onRosterChange(evt.Members)
+			}
+		},
 		OnPeerLeft: func(evt protocol.PeerLeftEvent) {
 			if evt.RoomClosed {
 				log.Printf("[agent] host closed room %s, shutting down tunnel", evt.RoomCode)
@@ -221,6 +322,9 @@ func (a *Agent) Run(ctx context.Context) error {
 				return
 			}
 			bind.RemovePeer(evt.PeerID)
+			peersMu.Lock()
+			delete(activePeers, evt.PeerID)
+			peersMu.Unlock()
 			if err := engine.RemovePeer(evt.WGPubKey); err != nil {
 				log.Printf("[agent] failed to remove peer %d: %v", evt.PeerID, err)
 				return
@@ -230,7 +334,124 @@ func (a *Agent) Run(ctx context.Context) error {
 		OnError: func(ep protocol.ErrorPayload) {
 			log.Printf("[agent] server error (%s): %s", ep.Code, ep.Message)
 		},
-	})
+	}
+
+	for {
+		if a.onSignalingReady != nil {
+			a.onSignalingReady(sigClient)
+		}
+		loopErr := sigClient.RunLoop(runCtx, handlers)
+		_ = sigClient.Close()
+		sigClient = nil
+
+		if runCtx.Err() != nil {
+			return nil
+		}
+
+		log.Printf("[agent] signaling disconnected (%v); keeping tunnel alive and reconnecting", loopErr)
+		backoff := a.reconnectInitial
+		attempt := 0
+		for {
+			attempt++
+			if a.onSignalingState != nil {
+				a.onSignalingState(SignalingState{
+					Connected: false,
+					Attempt:   attempt,
+					Message:   fmt.Sprintf("信令断开，正在第 %d 次重连（虚拟局域网保活中）", attempt),
+				})
+			}
+
+			select {
+			case <-runCtx.Done():
+				return nil
+			case <-time.After(backoff):
+			}
+			if backoff < a.reconnectMax {
+				backoff *= 2
+				if backoff > a.reconnectMax {
+					backoff = a.reconnectMax
+				}
+			}
+
+			if !a.cfg.DisableDirect {
+				probeTarget, _ := resolveProbeTarget(runCtx, a.cfg)
+				endpoints = bind.ProbeEndpoints(runCtx, probeTarget)
+			}
+
+			nextClient, dialErr := signaling.Dial(runCtx, a.cfg.ServerURL)
+			if dialErr != nil {
+				log.Printf("[agent] reconnect dial attempt %d failed: %v", attempt, dialErr)
+				continue
+			}
+
+			resumeReq := joinReq
+			resumeReq.Endpoints = endpoints
+			resumeReq.ResumeToken = resumeToken
+
+			rejoined, joinErr := nextClient.JoinRoom(runCtx, resumeReq)
+			if joinErr != nil {
+				_ = nextClient.Close()
+				if isPermanentJoinError(joinErr) {
+					return fmt.Errorf("reconnect room %q failed: %w", a.cfg.RoomCode, joinErr)
+				}
+				log.Printf("[agent] reconnect join attempt %d failed: %v", attempt, joinErr)
+				continue
+			}
+
+			sigClient = nextClient
+			if rejoined.ResumeToken != "" {
+				resumeToken = rejoined.ResumeToken
+			}
+			if _, err := a.applyRelay(bind, rejoined.RelayAddr, rejoined.RelayToken); err != nil {
+				log.Printf("[agent] refresh relay after reconnect failed: %v", err)
+			} else {
+				_ = bind.SendRelayKeepalive()
+			}
+
+			reconcilePeers(rejoined.Peers)
+			if a.onRosterChange != nil && len(rejoined.Members) > 0 {
+				a.onRosterChange(rejoined.Members)
+			}
+			if a.onSignalingState != nil {
+				a.onSignalingState(SignalingState{
+					Connected: true,
+					Attempt:   attempt,
+					Message:   "信令已重连，会话已恢复",
+				})
+			}
+			log.Printf("[agent] signaling reconnected room=%s ip=%s peer_id=%d attempt=%d",
+				rejoined.RoomCode, rejoined.AssignedIP, rejoined.PeerID, attempt)
+			break
+		}
+	}
+}
+
+func (a *Agent) applyRelay(bind *netstack.MagicBind, serverRelay string, token uint64) (string, error) {
+	relayTarget := serverRelay
+	if a.cfg.RelayAddr != "" {
+		relayTarget = a.cfg.RelayAddr
+	}
+	relayUDPAddr, err := net.ResolveUDPAddr("udp", relayTarget)
+	if err != nil {
+		return "", fmt.Errorf("resolve relay addr %q: %w", relayTarget, err)
+	}
+	if err := bind.SetRelay(relayUDPAddr, token); err != nil {
+		return "", fmt.Errorf("register relay session: %w", err)
+	}
+	return relayTarget, nil
+}
+
+func isPermanentJoinError(err error) bool {
+	var rej *signaling.RejectionError
+	if !errors.As(err, &rej) {
+		return false
+	}
+	switch rej.Code {
+	case "unauthorized", "invalid_password", "room_not_found", "invalid_resume_token", "room_full":
+		return true
+	default:
+		return false
+	}
 }
 
 func applyPeer(engine tunnel.Engine, localRole protocol.Role, subnetCIDR string, p protocol.PeerInfo) error {

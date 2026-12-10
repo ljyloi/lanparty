@@ -20,6 +20,7 @@ func main() {
 	flag.StringVar(&cfg.PublicRelay, "public-relay", "", "Public host:port advertised to clients for UDP relay")
 	flag.StringVar(&cfg.GroupSecret, "secret", os.Getenv("LANPARTY_SECRET"), "Shared group secret (optional)")
 	flag.IntVar(&cfg.MaxPlayers, "max-players", cfg.MaxPlayers, "Maximum players per room")
+	flag.DurationVar(&cfg.ReconnectGrace, "reconnect-grace", cfg.ReconnectGrace, "Grace period to retain disconnected members and host rooms before teardown")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

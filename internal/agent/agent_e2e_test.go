@@ -11,6 +11,7 @@ import (
 
 	"github.com/ljyloi/lanparty/internal/agent"
 	"github.com/ljyloi/lanparty/internal/agent/netstack"
+	"github.com/ljyloi/lanparty/internal/agent/signaling"
 	"github.com/ljyloi/lanparty/internal/agent/tunnel"
 	"github.com/ljyloi/lanparty/internal/server"
 	"github.com/ljyloi/lanparty/pkg/protocol"
@@ -509,6 +510,180 @@ func TestPhase3BroadcastAndHostL3Forwarding(t *testing.T) {
 	defer hostLeakCancel()
 	if leaked, err := hostTUN.ReadInbound(hostLeakCtx); err == nil {
 		t.Fatalf("unexpected packet leaked to Host OS TUN: %v -> %v", net.IP(leaked[12:16]), net.IP(leaked[16:20]))
+	}
+
+	cancel()
+}
+
+func TestAgentReconnectKeepsWireGuardTunnelAlive(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	srvCfg := server.DefaultConfig()
+	srvCfg.HTTPAddr = "127.0.0.1:0"
+	srvCfg.UDPAddr = "127.0.0.1:0"
+	srvCfg.GroupSecret = "reconnect-secret"
+	srvCfg.ReconnectGrace = 3 * time.Second
+
+	srv := server.New(srvCfg)
+	httpAddr, _, _, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	wsURL := (&url.URL{Scheme: "ws", Host: httpAddr, Path: "/ws"}).String()
+
+	hostTUN := tunnel.NewMemoryTUN("host-reconn", 1280)
+	defer hostTUN.Close()
+	hostReady := make(chan protocol.RoomJoinedResponse, 1)
+	hostSigCh := make(chan *signaling.Client, 4)
+	hostReconnected := make(chan agent.SignalingState, 4)
+
+	hostCfg := agent.DefaultConfig()
+	hostCfg.ServerURL = wsURL
+	hostCfg.GroupSecret = "reconnect-secret"
+	hostCfg.RoomCode = "reconn-8848"
+	hostCfg.Role = protocol.RoleHost
+	hostCfg.PlayerName = "Alice"
+	hostCfg.AdapterName = "host-reconn"
+	hostCfg.DisableDirect = true
+
+	hostErr := make(chan error, 1)
+	go func() {
+		a := agent.New(hostCfg,
+			agent.WithCustomTUN(hostTUN),
+			agent.WithReconnectBackoff(40*time.Millisecond, 100*time.Millisecond),
+			agent.WithOnReady(func(resp protocol.RoomJoinedResponse) { hostReady <- resp }),
+			agent.WithSignalingObserver(func(c *signaling.Client) {
+				select {
+				case hostSigCh <- c:
+				default:
+				}
+			}),
+			agent.WithOnSignalingState(func(st agent.SignalingState) {
+				if st.Connected && st.Attempt > 0 {
+					select {
+					case hostReconnected <- st:
+					default:
+					}
+				}
+			}),
+		)
+		hostErr <- a.Run(ctx)
+	}()
+
+	select {
+	case <-hostReady:
+	case err := <-hostErr:
+		t.Fatalf("host exited early: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("timeout waiting for host ready")
+	}
+	hostSig1 := <-hostSigCh
+
+	guestTUN := tunnel.NewMemoryTUN("guest-reconn", 1280)
+	defer guestTUN.Close()
+	guestReady := make(chan protocol.RoomJoinedResponse, 1)
+	guestSigCh := make(chan *signaling.Client, 4)
+	guestReconnected := make(chan agent.SignalingState, 4)
+	guestRosterCh := make(chan []protocol.RoomMember, 8)
+
+	guestCfg := agent.DefaultConfig()
+	guestCfg.ServerURL = wsURL
+	guestCfg.GroupSecret = "reconnect-secret"
+	guestCfg.RoomCode = "reconn-8848"
+	guestCfg.Role = protocol.RoleGuest
+	guestCfg.PlayerName = "Bob"
+	guestCfg.AdapterName = "guest-reconn"
+	guestCfg.DisableDirect = true
+
+	guestErr := make(chan error, 1)
+	go func() {
+		a := agent.New(guestCfg,
+			agent.WithCustomTUN(guestTUN),
+			agent.WithReconnectBackoff(40*time.Millisecond, 100*time.Millisecond),
+			agent.WithOnReady(func(resp protocol.RoomJoinedResponse) { guestReady <- resp }),
+			agent.WithSignalingObserver(func(c *signaling.Client) {
+				select {
+				case guestSigCh <- c:
+				default:
+				}
+			}),
+			agent.WithOnRosterChange(func(members []protocol.RoomMember) {
+				select {
+				case guestRosterCh <- members:
+				default:
+				}
+			}),
+			agent.WithOnSignalingState(func(st agent.SignalingState) {
+				if st.Connected && st.Attempt > 0 {
+					select {
+					case guestReconnected <- st:
+					default:
+					}
+				}
+			}),
+		)
+		guestErr <- a.Run(ctx)
+	}()
+
+	select {
+	case resp := <-guestReady:
+		if len(resp.Members) != 2 {
+			t.Fatalf("expected 2 members on guest join, got %+v", resp.Members)
+		}
+	case err := <-guestErr:
+		t.Fatalf("guest exited early: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("timeout waiting for guest ready")
+	}
+	guestSig1 := <-guestSigCh
+
+	// Verify initial tunnel traffic works before dropping signaling.
+	initial := buildIPv4UDPPacket("10.10.0.2", "10.10.0.1", 50010, 62900, []byte("before-drop"))
+	if err := guestTUN.InjectOutbound(initial); err != nil {
+		t.Fatalf("inject initial: %v", err)
+	}
+	if got, err := hostTUN.ReadInbound(ctx); err != nil || !bytes.Equal(got, initial) {
+		t.Fatalf("initial packet failed: err=%v", err)
+	}
+
+	// 1. Force-close Host's signaling WebSocket abruptly (simulating host network blip).
+	_ = hostSig1.Close()
+
+	// Tunnel traffic MUST continue flowing uninterrupted during host's signaling reconnect!
+	duringBlip := buildIPv4UDPPacket("10.10.0.2", "10.10.0.1", 50011, 62900, []byte("during-host-ws-blip"))
+	if err := guestTUN.InjectOutbound(duringBlip); err != nil {
+		t.Fatalf("inject during blip: %v", err)
+	}
+	if got, err := hostTUN.ReadInbound(ctx); err != nil || !bytes.Equal(got, duringBlip) {
+		t.Fatalf("packet during host signaling drop failed: err=%v", err)
+	}
+
+	// Wait for Host to automatically reconnect and reclaim its session.
+	select {
+	case <-hostReconnected:
+	case err := <-hostErr:
+		t.Fatalf("host exited instead of reconnecting: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("timeout waiting for host signaling reconnect")
+	}
+
+	// 2. Force-close Guest's signaling WebSocket abruptly and verify automatic reconnect + traffic.
+	_ = guestSig1.Close()
+	select {
+	case <-guestReconnected:
+	case err := <-guestErr:
+		t.Fatalf("guest exited instead of reconnecting: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("timeout waiting for guest signaling reconnect")
+	}
+
+	afterReconnect := buildIPv4UDPPacket("10.10.0.1", "10.10.0.2", 62900, 50011, []byte("after-both-reconnected"))
+	if err := hostTUN.InjectOutbound(afterReconnect); err != nil {
+		t.Fatalf("inject after reconnect: %v", err)
+	}
+	if got, err := guestTUN.ReadInbound(ctx); err != nil || !bytes.Equal(got, afterReconnect) {
+		t.Fatalf("packet after reconnect failed: err=%v", err)
 	}
 
 	cancel()

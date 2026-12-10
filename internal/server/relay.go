@@ -76,6 +76,23 @@ func (r *RelayServer) RegisterSession(roomCode string, peerID, token uint64) {
 	r.byPeerID[peerID] = sess
 }
 
+// EnsureSession registers a relay session only if not already present,
+// preserving the peer's existing reflexive UDP address across signaling reconnects.
+func (r *RelayServer) EnsureSession(roomCode string, peerID, token uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if existing, ok := r.byPeerID[peerID]; ok && existing.SessionToken == token && existing.RoomCode == roomCode {
+		return
+	}
+	sess := &RelaySession{
+		PeerID:       peerID,
+		SessionToken: token,
+		RoomCode:     roomCode,
+	}
+	r.byToken[token] = sess
+	r.byPeerID[peerID] = sess
+}
+
 // UnregisterSession revokes relay access when a peer disconnects.
 func (r *RelayServer) UnregisterSession(peerID uint64) {
 	r.mu.Lock()
