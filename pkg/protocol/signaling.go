@@ -20,18 +20,19 @@ const (
 type MessageType string
 
 const (
-	MsgJoinRoom   MessageType = "join_room"
-	MsgLeaveRoom  MessageType = "leave_room"
-	MsgRoomJoined MessageType = "room_joined"
-	MsgPeerSync   MessageType = "peer_sync"
-	MsgPeerLeft   MessageType = "peer_left"
-	MsgRoomRoster MessageType = "room_roster"
-	MsgPunchStart MessageType = "punch_start"
-	MsgListRooms  MessageType = "list_rooms"
-	MsgRoomList   MessageType = "room_list"
-	MsgError      MessageType = "error"
-	MsgPing       MessageType = "ping"
-	MsgPong       MessageType = "pong"
+	MsgJoinRoom        MessageType = "join_room"
+	MsgLeaveRoom       MessageType = "leave_room"
+	MsgRoomJoined      MessageType = "room_joined"
+	MsgPeerSync        MessageType = "peer_sync"
+	MsgPeerLeft        MessageType = "peer_left"
+	MsgRoomRoster      MessageType = "room_roster"
+	MsgPunchStart      MessageType = "punch_start"
+	MsgEndpointsUpdate MessageType = "endpoints_update"
+	MsgListRooms       MessageType = "list_rooms"
+	MsgRoomList        MessageType = "room_list"
+	MsgError           MessageType = "error"
+	MsgPing            MessageType = "ping"
+	MsgPong            MessageType = "pong"
 )
 
 // Envelope is the top-level JSON frame exchanged over the signaling WebSocket.
@@ -169,6 +170,12 @@ type PunchStartEvent struct {
 	TargetID   uint64   `json:"target_id"`
 	Candidates []string `json:"candidates"`
 	StartAtMs  int64    `json:"start_at_ms"`
+}
+
+// EndpointsUpdateRequest refreshes a peer's LAN/IPv6/IPv4 candidates mid-session
+// (e.g. after NAT port rebinding or network switch) to re-trigger direct hole punching.
+type EndpointsUpdateRequest struct {
+	Endpoints Endpoints `json:"endpoints"`
 }
 
 // ListRoomsRequest asks the server for the lobby room list. The group secret

@@ -222,6 +222,8 @@ func (s *Server) handleSignalingWS(w http.ResponseWriter, r *http.Request) {
 			s.onJoinRoom(client, env)
 		case protocol.MsgLeaveRoom:
 			s.cleanupClient(client, true)
+		case protocol.MsgEndpointsUpdate:
+			s.onEndpointsUpdate(client, env)
 		case protocol.MsgListRooms:
 			s.onListRooms(client, env)
 		case protocol.MsgPing:
@@ -517,6 +519,101 @@ func memberToPeerInfo(m *Member, relayAddr string) protocol.PeerInfo {
 		WGPubKey:   m.WGPubKey,
 		Candidates: m.Endpoints.CandidateList(),
 		Relay:      relayAddr,
+	}
+}
+
+func (s *Server) onEndpointsUpdate(client *wsClient, env protocol.Envelope) {
+	req, err := protocol.UnmarshalPayload[protocol.EndpointsUpdateRequest](env)
+	if err != nil {
+		client.sendError("bad_payload", err.Error())
+		return
+	}
+
+	client.mu.RLock()
+	roomCode := client.roomCode
+	peerID := client.peerID
+	client.mu.RUnlock()
+	if roomCode == "" || peerID == 0 {
+		return
+	}
+
+	member, peers, ok := s.lobby.UpdateEndpoints(roomCode, peerID, req.Endpoints)
+	if !ok {
+		return
+	}
+
+	relayAddr := s.advertisedRelayAddr()
+	memberInfo := memberToPeerInfo(member, relayAddr)
+	memberCandidates := member.Endpoints.CandidateList()
+	startAtMs := time.Now().Add(100 * time.Millisecond).UnixMilli()
+
+	if member.Role == protocol.RoleGuest {
+		hostClient := s.hub.hostOf(roomCode)
+		if hostClient != nil {
+			hostClient.mu.RLock()
+			hostVirtIP := hostClient.virtIP
+			hostClient.mu.RUnlock()
+			_ = hostClient.send(protocol.MsgPeerSync, protocol.PeerSyncEvent{
+				RoomCode:   roomCode,
+				AssignedIP: hostVirtIP,
+				Peer:       memberInfo,
+			})
+			if len(memberCandidates) > 0 {
+				_ = hostClient.send(protocol.MsgPunchStart, protocol.PunchStartEvent{
+					RoomCode:   roomCode,
+					TargetID:   member.PeerID,
+					Candidates: memberCandidates,
+					StartAtMs:  startAtMs,
+				})
+			}
+		}
+		if len(peers) > 0 {
+			if hostCandidates := peers[0].Endpoints.CandidateList(); len(hostCandidates) > 0 {
+				_ = client.send(protocol.MsgPunchStart, protocol.PunchStartEvent{
+					RoomCode:   roomCode,
+					TargetID:   peers[0].PeerID,
+					Candidates: hostCandidates,
+					StartAtMs:  startAtMs,
+				})
+			}
+		}
+		return
+	}
+
+	// Host updated its endpoints: push fresh host PeerSync & PunchStart to all connected guests.
+	peersByID := make(map[uint64]*Member, len(peers))
+	for _, p := range peers {
+		peersByID[p.PeerID] = p
+	}
+	for _, gClient := range s.hub.membersOf(roomCode, member.PeerID) {
+		gClient.mu.RLock()
+		gPeerID := gClient.peerID
+		gVirtIP := gClient.virtIP
+		gClient.mu.RUnlock()
+
+		_ = gClient.send(protocol.MsgPeerSync, protocol.PeerSyncEvent{
+			RoomCode:   roomCode,
+			AssignedIP: gVirtIP,
+			Peer:       memberInfo,
+		})
+		if len(memberCandidates) > 0 {
+			_ = gClient.send(protocol.MsgPunchStart, protocol.PunchStartEvent{
+				RoomCode:   roomCode,
+				TargetID:   member.PeerID,
+				Candidates: memberCandidates,
+				StartAtMs:  startAtMs,
+			})
+		}
+		if gMember := peersByID[gPeerID]; gMember != nil {
+			if guestCandidates := gMember.Endpoints.CandidateList(); len(guestCandidates) > 0 {
+				_ = client.send(protocol.MsgPunchStart, protocol.PunchStartEvent{
+					RoomCode:   roomCode,
+					TargetID:   gPeerID,
+					Candidates: guestCandidates,
+					StartAtMs:  startAtMs,
+				})
+			}
+		}
 	}
 }
 

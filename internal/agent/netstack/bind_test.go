@@ -99,3 +99,23 @@ func TestMagicBindDirectIPv6PunchAndFallback(t *testing.T) {
 		t.Fatalf("expected fallback to PathRelay after invalidation, got %+v", path)
 	}
 }
+
+func TestSelectBestRelayAddr(t *testing.T) {
+	v4 := &net.UDPAddr{IP: net.ParseIP("203.0.113.10"), Port: 3478}
+	v6 := &net.UDPAddr{IP: net.ParseIP("2001:db8::10"), Port: 3478}
+
+	if got := selectBestRelayAddr(v4, v6, 0, 20*time.Millisecond, false, true); got != v6 {
+		t.Fatalf("v6-only reachable = %v, want %v", got, v6)
+	}
+	if got := selectBestRelayAddr(v4, v6, 20*time.Millisecond, 0, true, false); got != v4 {
+		t.Fatalf("v4-only reachable = %v, want %v", got, v4)
+	}
+	// Both reachable with comparable RTT -> prefer IPv6.
+	if got := selectBestRelayAddr(v4, v6, 25*time.Millisecond, 30*time.Millisecond, true, true); got != v6 {
+		t.Fatalf("comparable RTT = %v, want IPv6 %v", got, v6)
+	}
+	// IPv4 faster by > 15ms -> pick IPv4.
+	if got := selectBestRelayAddr(v4, v6, 15*time.Millisecond, 50*time.Millisecond, true, true); got != v4 {
+		t.Fatalf("much faster IPv4 = %v, want IPv4 %v", got, v4)
+	}
+}
