@@ -218,7 +218,10 @@ func (r *RelayServer) forwardRelay(conn *net.UDPConn, src *net.UDPAddr, path udp
 		TargetPeerID: sender.PeerID,
 		Payload:      frame.Payload,
 	})
-	if _, err := writeUDPPacket(conn, out, targetAddr, targetPath); err == nil {
-		r.forwardedPackets.Add(1)
+	// Count before sending (and roll back on write error) so any receiver
+	// observing the forwarded datagram also observes the updated counter.
+	r.forwardedPackets.Add(1)
+	if _, err := writeUDPPacket(conn, out, targetAddr, targetPath); err != nil {
+		r.forwardedPackets.Add(^uint64(0))
 	}
 }

@@ -83,7 +83,9 @@ func NewApp() *App {
 }
 
 func (a *App) startup(ctx context.Context) {
+	a.mu.Lock()
 	a.ctx = ctx
+	a.mu.Unlock()
 }
 
 func (a *App) shutdown(context.Context) {
@@ -314,7 +316,9 @@ func measurementResult(m netstack.UDPMeasurement) MeasurementResult {
 }
 
 func (a *App) emit(event string, data any) {
+	a.mu.Lock()
 	ctx := a.ctx
+	a.mu.Unlock()
 	if ctx == nil {
 		return
 	}

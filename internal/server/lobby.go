@@ -13,14 +13,14 @@ import (
 )
 
 var (
-	ErrUnauthorized     = errors.New("invalid group secret")
-	ErrInvalidPassword  = errors.New("invalid room password")
-	ErrRoomExists       = errors.New("room already exists")
-	ErrRoomNotFound     = errors.New("room not found")
-	ErrRoomFull         = errors.New("room is full")
-	ErrInvalidRoomCode  = errors.New("room code is required")
-	ErrInvalidRole      = errors.New("invalid role")
-	ErrDuplicatePubKey  = errors.New("wireguard public key already in room")
+	ErrUnauthorized    = errors.New("invalid group secret")
+	ErrInvalidPassword = errors.New("invalid room password")
+	ErrRoomExists      = errors.New("room already exists")
+	ErrRoomNotFound    = errors.New("room not found")
+	ErrRoomFull        = errors.New("room is full")
+	ErrInvalidRoomCode = errors.New("room code is required")
+	ErrInvalidRole     = errors.New("invalid role")
+	ErrDuplicatePubKey = errors.New("wireguard public key already in room")
 )
 
 // Member represents a connected participant inside a room.
