@@ -1,0 +1,46 @@
+# One-click VPS deployment for LANParty signaling (HTTPS/WSS via Caddy) + dual-stack UDP relay.
+# Usage:
+#   LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=myparty docker compose up -d --build
+#
+# host network mode is used so UDP relay preserves native IPv4/IPv6 client addresses (for 4-over-6 Echo)
+# and Caddy can reverse-proxy TLS traffic directly to lanparty-server on 127.0.0.1:8080.
+
+services:
+  lanparty-server:
+    build: .
+    container_name: lanparty-server
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      LANPARTY_SECRET: "${LANPARTY_SECRET:-}"
+    command:
+      - "-http"
+      - "127.0.0.1:8080"
+      - "-udp"
+      - ":3478"
+      - "-public-relay"
+      - "${LANPARTY_DOMAIN:?set LANPARTY_DOMAIN}:3478"
+      - "-reconnect-grace"
+      - "${LANPARTY_RECONNECT_GRACE:-25s}"
+      - "-relay-max-pps"
+      - "${LANPARTY_RELAY_MAX_PPS:-2000}"
+      - "-relay-max-bytes-per-sec"
+      - "${LANPARTY_RELAY_MAX_BYTES_PER_SEC:-4194304}"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: lanparty-caddy
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      LANPARTY_DOMAIN: "${LANPARTY_DOMAIN:?set LANPARTY_DOMAIN}"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - lanparty-server
+
+volumes:
+  caddy_data:
+  caddy_config:

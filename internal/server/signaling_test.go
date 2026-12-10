@@ -330,6 +330,64 @@ func TestSignalingHostAndGuestReconnectWithinGrace(t *testing.T) {
 	}
 }
 
+func TestSignalingEndpointsUpdateTriggersRepunch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := DefaultConfig()
+	cfg.HTTPAddr = "127.0.0.1:0"
+	cfg.UDPAddr = "127.0.0.1:0"
+	srv := New(cfg)
+	httpAddr, _, _, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsURL := (&url.URL{Scheme: "ws", Host: httpAddr, Path: "/ws"}).String()
+
+	hostWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostWS.Close()
+	sendEnvelope(t, hostWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "ep-room", Role: protocol.RoleHost, PlayerName: "Alice", WGPubKey: "h-pk",
+		Endpoints: protocol.Endpoints{V4: "198.51.100.1:50000"},
+	})
+	_ = readUntilType(t, hostWS, protocol.MsgRoomJoined)
+
+	guestWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guestWS.Close()
+	sendEnvelope(t, guestWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "ep-room", Role: protocol.RoleGuest, PlayerName: "Bob", WGPubKey: "g-pk",
+		Endpoints: protocol.Endpoints{V4: "203.0.113.10:50001"},
+	})
+	_ = readUntilType(t, guestWS, protocol.MsgRoomJoined)
+	_ = readUntilType(t, hostWS, protocol.MsgRoomRoster)
+
+	// Guest sends endpoints_update after simulated NAT port rebind.
+	sendEnvelope(t, guestWS, protocol.MsgEndpointsUpdate, protocol.EndpointsUpdateRequest{
+		Endpoints: protocol.Endpoints{V4: "203.0.113.10:59999"},
+	})
+
+	syncEvt, err := protocol.UnmarshalPayload[protocol.PeerSyncEvent](readUntilType(t, hostWS, protocol.MsgPeerSync))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(syncEvt.Peer.Candidates) != 1 || syncEvt.Peer.Candidates[0] != "203.0.113.10:59999" {
+		t.Fatalf("expected refreshed candidate on host peer_sync, got %+v", syncEvt.Peer.Candidates)
+	}
+	punchEvt, err := protocol.UnmarshalPayload[protocol.PunchStartEvent](readUntilType(t, hostWS, protocol.MsgPunchStart))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(punchEvt.Candidates) != 1 || punchEvt.Candidates[0] != "203.0.113.10:59999" {
+		t.Fatalf("expected refreshed candidate on host punch_start, got %+v", punchEvt.Candidates)
+	}
+}
+
 func TestSignalingConcurrentJoinAndHostDisconnect(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

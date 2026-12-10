@@ -173,17 +173,34 @@ func (b *MagicBind) EnsureDispatch() {
 	})
 }
 
+// ProbeResult captures discovered local/reflexive endpoints together with the
+// best reachable relay UDP endpoint (dual-stack IPv4/IPv6 Echo selection).
+type ProbeResult struct {
+	Endpoints protocol.Endpoints
+	BestRelay *net.UDPAddr
+	V4Relay   *net.UDPAddr
+	V6Relay   *net.UDPAddr
+	V4RTT     time.Duration
+	V6RTT     time.Duration
+}
+
 // ProbeEndpoints discovers the agent's local LAN endpoint and public IPv4/IPv6 reflexive
 // endpoints by sending EchoReq packets through the same DualStackMux sockets.
 func (b *MagicBind) ProbeEndpoints(ctx context.Context, probeTarget string) protocol.Endpoints {
+	return b.ProbeEndpointsWithRelay(ctx, probeTarget).Endpoints
+}
+
+// ProbeEndpointsWithRelay discovers local/reflexive endpoints and concurrently measures
+// IPv4 and IPv6 UDP reachability to probeTarget to choose the optimal relay address.
+func (b *MagicBind) ProbeEndpointsWithRelay(ctx context.Context, probeTarget string) ProbeResult {
 	b.EnsureDispatch()
 
-	var eps protocol.Endpoints
+	var result ProbeResult
 	if v4 := b.mux.V4LocalAddr(); v4 != nil {
-		eps.LAN = DiscoverLANAddr(v4.Port)
+		result.Endpoints.LAN = DiscoverLANAddr(v4.Port)
 	}
 	if probeTarget == "" {
-		return eps
+		return result
 	}
 
 	echoCh := make(chan echoResult, 8)
@@ -199,25 +216,35 @@ func (b *MagicBind) ProbeEndpoints(ctx context.Context, probeTarget string) prot
 	}()
 
 	var v4Target, v6Target *net.UDPAddr
-	if a, err := net.ResolveUDPAddr("udp4", probeTarget); err == nil {
+	if a, err := net.ResolveUDPAddr("udp4", probeTarget); err == nil && b.mux.V4LocalAddr() != nil {
 		v4Target = a
+		result.V4Relay = a
 	}
 	if a, err := net.ResolveUDPAddr("udp6", probeTarget); err == nil && b.mux.V6LocalAddr() != nil {
 		v6Target = a
+		result.V6Relay = a
 	}
 
 	wantV4 := v4Target != nil
 	wantV6 := v6Target != nil
 	if !wantV4 && !wantV6 {
-		return eps
+		return result
 	}
 
+	var sentV4, sentV6 time.Time
 	echoPkt := []byte{protocol.CustomMagic, protocol.FrameEchoReq}
 	sendProbes := func() {
-		if wantV4 && eps.V4 == "" {
+		now := time.Now()
+		if wantV4 && result.Endpoints.V4 == "" {
+			if sentV4.IsZero() {
+				sentV4 = now
+			}
 			_ = b.mux.SendTo(v4Target, echoPkt)
 		}
-		if wantV6 && eps.V6 == "" {
+		if wantV6 && result.Endpoints.V6 == "" {
+			if sentV6.IsZero() {
+				sentV6 = now
+			}
 			_ = b.mux.SendTo(v6Target, echoPkt)
 		}
 	}
@@ -229,28 +256,94 @@ func (b *MagicBind) ProbeEndpoints(ctx context.Context, probeTarget string) prot
 	timer := time.NewTimer(750 * time.Millisecond)
 	defer timer.Stop()
 
+	finalize := func() ProbeResult {
+		result.BestRelay = selectBestRelayAddr(
+			v4Target, v6Target,
+			result.V4RTT, result.V6RTT,
+			result.Endpoints.V4 != "", result.Endpoints.V6 != "",
+		)
+		return result
+	}
+
 	for {
-		if (!wantV4 || eps.V4 != "") && (!wantV6 || eps.V6 != "") {
-			return eps
+		if (!wantV4 || result.Endpoints.V4 != "") && (!wantV6 || result.Endpoints.V6 != "") {
+			return finalize()
 		}
 		select {
 		case <-ctx.Done():
-			return eps
+			return finalize()
 		case <-timer.C:
-			return eps
+			return finalize()
 		case <-retryTicker.C:
 			sendProbes()
 		case res := <-echoCh:
+			now := time.Now()
 			if res.fromV6 {
-				if eps.V6 == "" {
-					eps.V6 = res.observed
+				if result.Endpoints.V6 == "" {
+					result.Endpoints.V6 = res.observed
+					if !sentV6.IsZero() {
+						result.V6RTT = now.Sub(sentV6)
+					}
 				}
 			} else {
-				if eps.V4 == "" {
-					eps.V4 = res.observed
+				if result.Endpoints.V4 == "" {
+					result.Endpoints.V4 = res.observed
+					if !sentV4.IsZero() {
+						result.V4RTT = now.Sub(sentV4)
+					}
 				}
 			}
 		}
+	}
+}
+
+// ResolveBestRelay resolves relayTarget across IPv4 and IPv6. When both address families
+// are available, it probes Echo reachability and selects the healthiest family.
+func (b *MagicBind) ResolveBestRelay(ctx context.Context, relayTarget string) (*net.UDPAddr, error) {
+	if relayTarget == "" {
+		return nil, errors.New("empty relay address")
+	}
+	var v4Target, v6Target *net.UDPAddr
+	if a, err := net.ResolveUDPAddr("udp4", relayTarget); err == nil && b.mux.V4LocalAddr() != nil {
+		v4Target = a
+	}
+	if a, err := net.ResolveUDPAddr("udp6", relayTarget); err == nil && b.mux.V6LocalAddr() != nil {
+		v6Target = a
+	}
+	if v4Target != nil && v6Target != nil {
+		res := b.ProbeEndpointsWithRelay(ctx, relayTarget)
+		if res.BestRelay != nil {
+			return res.BestRelay, nil
+		}
+		return v6Target, nil
+	}
+	if v6Target != nil {
+		return v6Target, nil
+	}
+	if v4Target != nil {
+		return v4Target, nil
+	}
+	return net.ResolveUDPAddr("udp", relayTarget)
+}
+
+const ipv6RelayPreferenceBonus = 15 * time.Millisecond
+
+func selectBestRelayAddr(v4Addr, v6Addr *net.UDPAddr, v4RTT, v6RTT time.Duration, hasV4, hasV6 bool) *net.UDPAddr {
+	switch {
+	case hasV6 && !hasV4:
+		return v6Addr
+	case hasV4 && !hasV6:
+		return v4Addr
+	case hasV4 && hasV6:
+		// Prefer IPv6 unless IPv4 is noticeably faster by more than 15ms.
+		if v4RTT > 0 && v6RTT > 0 && v4RTT+ipv6RelayPreferenceBonus < v6RTT {
+			return v4Addr
+		}
+		return v6Addr
+	case v4Addr != nil:
+		return v4Addr
+	default:
+		return v6Addr
 	}
 }
 

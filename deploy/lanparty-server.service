@@ -1,0 +1,25 @@
+[Unit]
+Description=LANParty Signaling and Encrypted UDP Relay Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lanparty
+Group=lanparty
+Environment=LANPARTY_SECRET=change-me
+ExecStart=/usr/local/bin/lanparty-server \
+  -http 127.0.0.1:8080 \
+  -udp :3478 \
+  -public-relay party.example.com:3478 \
+  -reconnect-grace 25s
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -238,6 +238,40 @@ func (l *Lobby) resumeLocked(req protocol.JoinRoomRequest) (*Member, []*Member, 
 	return cloneMember(matched), peers, true, nil
 }
 
+// UpdateEndpoints stores refreshed candidate endpoints for an active room member
+// and returns the updated member snapshot alongside its star-topology peer(s).
+func (l *Lobby) UpdateEndpoints(roomCode string, peerID uint64, eps protocol.Endpoints) (*Member, []*Member, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	room, exists := l.rooms[roomCode]
+	if !exists {
+		return nil, nil, false
+	}
+	member, found := room.Members[peerID]
+	if !found {
+		return nil, nil, false
+	}
+	member.Endpoints = eps
+
+	var peers []*Member
+	if member.Role == protocol.RoleGuest {
+		if room.Host != nil {
+			peers = append(peers, cloneMember(room.Host))
+		}
+	} else {
+		for _, m := range room.Members {
+			if m.PeerID != member.PeerID {
+				peers = append(peers, cloneMember(m))
+			}
+		}
+		sort.Slice(peers, func(i, j int) bool {
+			return memberSortLess(peers[i], peers[j])
+		})
+	}
+	return cloneMember(member), peers, true
+}
+
 // MarkDisconnected marks a room member as temporarily disconnected during the reconnect grace period.
 // The returned generation token prevents stale timers from evicting a member who already reconnected.
 func (l *Lobby) MarkDisconnected(roomCode string, peerID uint64) (gen uint64, ok bool) {
@@ -337,6 +371,17 @@ func (l *Lobby) RoomRoster(roomCode string) []protocol.RoomMember {
 		})
 	}
 	return roster
+}
+
+// Stats returns current active room and participant counts across the lobby.
+func (l *Lobby) Stats() (rooms int, players int) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	rooms = len(l.rooms)
+	for _, r := range l.rooms {
+		players += len(r.Members)
+	}
+	return rooms, players
 }
 
 // Authorize checks a client-supplied group secret against the lobby's secret.

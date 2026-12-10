@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	defaultReconnectInitial = 500 * time.Millisecond
-	defaultReconnectMax     = 5 * time.Second
+	defaultReconnectInitial        = 500 * time.Millisecond
+	defaultReconnectMax            = 5 * time.Second
+	defaultEndpointRefreshCooldown = 10 * time.Second
 )
 
 // SignalingState reports control-plane connection transitions for UI/telemetry.
@@ -31,17 +32,18 @@ type SignalingState struct {
 // Agent coordinates signaling, dual-stack UDP transport, path selection,
 // and the local user-space WireGuard tunnel.
 type Agent struct {
-	cfg              Config
-	customTUN        tun.Device
-	staleTimeout     time.Duration
-	reconnectInitial time.Duration
-	reconnectMax     time.Duration
-	onReady          func(resp protocol.RoomJoinedResponse)
-	onPathChange     func(evt netstack.PathChangeEvent)
-	onRosterChange   func(members []protocol.RoomMember)
-	onSignalingState func(state SignalingState)
-	onBindReady      func(bind *netstack.MagicBind)
-	onSignalingReady func(client *signaling.Client)
+	cfg                     Config
+	customTUN               tun.Device
+	staleTimeout            time.Duration
+	reconnectInitial        time.Duration
+	reconnectMax            time.Duration
+	endpointRefreshCooldown time.Duration
+	onReady                 func(resp protocol.RoomJoinedResponse)
+	onPathChange            func(evt netstack.PathChangeEvent)
+	onRosterChange          func(members []protocol.RoomMember)
+	onSignalingState        func(state SignalingState)
+	onBindReady             func(bind *netstack.MagicBind)
+	onSignalingReady        func(client *signaling.Client)
 }
 
 // Option customizes Agent behavior (primarily for testing or GUI callbacks).
@@ -101,6 +103,16 @@ func WithReconnectBackoff(initial, max time.Duration) Option {
 	}
 }
 
+// WithEndpointRefreshCooldown overrides the minimum interval between automatic endpoint re-probes
+// triggered after a direct path falls back to VPS Relay.
+func WithEndpointRefreshCooldown(d time.Duration) Option {
+	return func(a *Agent) {
+		if d > 0 {
+			a.endpointRefreshCooldown = d
+		}
+	}
+}
+
 // WithBindObserver exposes the active MagicBind instance to tests or UI telemetry.
 func WithBindObserver(fn func(bind *netstack.MagicBind)) Option {
 	return func(a *Agent) {
@@ -153,32 +165,107 @@ func (a *Agent) Run(ctx context.Context) error {
 	if a.staleTimeout > 0 {
 		bind.SetStaleTimeout(a.staleTimeout)
 	}
+	var (
+		sigMu       sync.Mutex
+		activeSig   *signaling.Client
+		refreshMu   sync.Mutex
+		lastRefresh time.Time
+		refreshing  bool
+	)
+	refreshCooldown := a.endpointRefreshCooldown
+	if refreshCooldown <= 0 {
+		refreshCooldown = defaultEndpointRefreshCooldown
+	}
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	var currentRelayTarget string
+	var currentRelayToken uint64
+
+	triggerEndpointRefresh := func(reason string) {
+		if a.cfg.DisableDirect {
+			return
+		}
+		refreshMu.Lock()
+		if refreshing || (!lastRefresh.IsZero() && time.Since(lastRefresh) < refreshCooldown) {
+			refreshMu.Unlock()
+			return
+		}
+		refreshing = true
+		refreshMu.Unlock()
+
+		go func() {
+			defer func() {
+				refreshMu.Lock()
+				lastRefresh = time.Now()
+				refreshing = false
+				refreshMu.Unlock()
+			}()
+
+			refreshMu.Lock()
+			probeTarget := currentRelayTarget
+			relayToken := currentRelayToken
+			refreshMu.Unlock()
+			if probeTarget == "" {
+				probeTarget, _ = resolveProbeTarget(runCtx, a.cfg)
+			}
+			res := bind.ProbeEndpointsWithRelay(runCtx, probeTarget)
+			if res.BestRelay != nil && relayToken != 0 {
+				_ = bind.SetRelay(res.BestRelay, relayToken)
+			}
+
+			sigMu.Lock()
+			sig := activeSig
+			sigMu.Unlock()
+			if sig == nil {
+				return
+			}
+			if err := sig.UpdateEndpoints(res.Endpoints); err != nil {
+				log.Printf("[agent] endpoints refresh (%s) failed: %v", reason, err)
+				return
+			}
+			log.Printf("[agent] refreshed endpoints (%s) lan=%q v6=%q v4=%q",
+				reason, res.Endpoints.LAN, res.Endpoints.V6, res.Endpoints.V4)
+		}()
+	}
+
 	bind.SetOnPathChange(func(evt netstack.PathChangeEvent) {
 		log.Printf("[path] peer=%d %s -> %s (addr=%s rtt=%s)",
 			evt.PeerID, evt.OldKind, evt.NewKind, evt.Addr, evt.RTT.Round(time.Millisecond))
 		if a.onPathChange != nil {
 			a.onPathChange(evt)
 		}
+		if evt.OldKind.IsDirect() && evt.NewKind == netstack.PathRelay {
+			triggerEndpointRefresh("direct_fallback")
+		}
 	})
 	if a.onBindReady != nil {
 		a.onBindReady(bind)
 	}
 
-	// Discover local LAN + reflexive public IPv4/IPv6 endpoints on the exact same UDP sockets
-	// before sending join_room so NAT/firewall pinholes match what we advertise.
-	var endpoints protocol.Endpoints
+	// Discover local LAN + reflexive public IPv4/IPv6 endpoints (and optimal dual-stack relay)
+	// on the exact same UDP sockets before sending join_room so NAT/firewall pinholes match.
+	var probeRes netstack.ProbeResult
+	var probeTarget string
 	if !a.cfg.DisableDirect {
-		probeTarget, _ := resolveProbeTarget(ctx, a.cfg)
-		endpoints = bind.ProbeEndpoints(ctx, probeTarget)
-		log.Printf("[probe] discovered endpoints lan=%q v6=%q v4=%q",
-			endpoints.LAN, endpoints.V6, endpoints.V4)
+		probeTarget, _ = resolveProbeTarget(ctx, a.cfg)
+		probeRes = bind.ProbeEndpointsWithRelay(ctx, probeTarget)
+		log.Printf("[probe] discovered endpoints lan=%q v6=%q v4=%q relay=%v",
+			probeRes.Endpoints.LAN, probeRes.Endpoints.V6, probeRes.Endpoints.V4, probeRes.BestRelay)
 	}
+	endpoints := probeRes.Endpoints
 
 	sigClient, err := signaling.Dial(ctx, a.cfg.ServerURL)
 	if err != nil {
 		return err
 	}
 	defer func() {
+		sigMu.Lock()
+		if activeSig == sigClient {
+			activeSig = nil
+		}
+		sigMu.Unlock()
 		if sigClient != nil {
 			_ = sigClient.Close()
 		}
@@ -205,10 +292,18 @@ func (a *Agent) Run(ctx context.Context) error {
 	resumeToken := joined.ResumeToken
 	bind.SetLocalPeerID(joined.PeerID)
 
-	relayTarget, err := a.applyRelay(bind, joined.RelayAddr, joined.RelayToken)
+	var preferredRelay *net.UDPAddr
+	if probeRes.BestRelay != nil && (a.cfg.RelayAddr == "" || a.cfg.RelayAddr == probeTarget) && (joined.RelayAddr == probeTarget || a.cfg.RelayAddr == probeTarget) {
+		preferredRelay = probeRes.BestRelay
+	}
+	relayTarget, err := a.applyRelay(ctx, bind, joined.RelayAddr, joined.RelayToken, preferredRelay)
 	if err != nil {
 		return err
 	}
+	refreshMu.Lock()
+	currentRelayTarget = relayTarget
+	currentRelayToken = joined.RelayToken
+	refreshMu.Unlock()
 
 	mtu := joined.MTU
 	if mtu <= 0 {
@@ -233,9 +328,6 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	// Re-send relay keepalive right after WireGuard brings the bind up so server mapping is guaranteed fresh.
 	_ = bind.SendRelayKeepalive()
-
-	runCtx, cancelRun := context.WithCancel(ctx)
-	defer cancelRun()
 
 	var peersMu sync.Mutex
 	activePeers := make(map[uint64]string) // peerID -> WGPubKey
@@ -337,10 +429,18 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 
 	for {
+		sigMu.Lock()
+		activeSig = sigClient
+		sigMu.Unlock()
 		if a.onSignalingReady != nil {
 			a.onSignalingReady(sigClient)
 		}
 		loopErr := sigClient.RunLoop(runCtx, handlers)
+		sigMu.Lock()
+		if activeSig == sigClient {
+			activeSig = nil
+		}
+		sigMu.Unlock()
 		_ = sigClient.Close()
 		sigClient = nil
 
@@ -373,9 +473,11 @@ func (a *Agent) Run(ctx context.Context) error {
 				}
 			}
 
+			var reprobe netstack.ProbeResult
 			if !a.cfg.DisableDirect {
-				probeTarget, _ := resolveProbeTarget(runCtx, a.cfg)
-				endpoints = bind.ProbeEndpoints(runCtx, probeTarget)
+				probeTarget, _ = resolveProbeTarget(runCtx, a.cfg)
+				reprobe = bind.ProbeEndpointsWithRelay(runCtx, probeTarget)
+				endpoints = reprobe.Endpoints
 			}
 
 			nextClient, dialErr := signaling.Dial(runCtx, a.cfg.ServerURL)
@@ -402,9 +504,17 @@ func (a *Agent) Run(ctx context.Context) error {
 			if rejoined.ResumeToken != "" {
 				resumeToken = rejoined.ResumeToken
 			}
-			if _, err := a.applyRelay(bind, rejoined.RelayAddr, rejoined.RelayToken); err != nil {
+			var resumedRelay *net.UDPAddr
+			if reprobe.BestRelay != nil && (rejoined.RelayAddr == probeTarget || a.cfg.RelayAddr == probeTarget) {
+				resumedRelay = reprobe.BestRelay
+			}
+			if nextRelay, err := a.applyRelay(runCtx, bind, rejoined.RelayAddr, rejoined.RelayToken, resumedRelay); err != nil {
 				log.Printf("[agent] refresh relay after reconnect failed: %v", err)
 			} else {
+				refreshMu.Lock()
+				currentRelayTarget = nextRelay
+				currentRelayToken = rejoined.RelayToken
+				refreshMu.Unlock()
 				_ = bind.SendRelayKeepalive()
 			}
 
@@ -426,14 +536,18 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 }
 
-func (a *Agent) applyRelay(bind *netstack.MagicBind, serverRelay string, token uint64) (string, error) {
+func (a *Agent) applyRelay(ctx context.Context, bind *netstack.MagicBind, serverRelay string, token uint64, preselected *net.UDPAddr) (string, error) {
 	relayTarget := serverRelay
 	if a.cfg.RelayAddr != "" {
 		relayTarget = a.cfg.RelayAddr
 	}
-	relayUDPAddr, err := net.ResolveUDPAddr("udp", relayTarget)
-	if err != nil {
-		return "", fmt.Errorf("resolve relay addr %q: %w", relayTarget, err)
+	relayUDPAddr := preselected
+	if relayUDPAddr == nil {
+		var err error
+		relayUDPAddr, err = bind.ResolveBestRelay(ctx, relayTarget)
+		if err != nil {
+			return "", fmt.Errorf("resolve relay addr %q: %w", relayTarget, err)
+		}
 	}
 	if err := bind.SetRelay(relayUDPAddr, token); err != nil {
 		return "", fmt.Errorf("register relay session: %w", err)

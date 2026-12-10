@@ -271,6 +271,13 @@ func (c *Client) LeaveRoom() error {
 	return c.send(protocol.MsgLeaveRoom, nil)
 }
 
+// UpdateEndpoints publishes freshly probed LAN/IPv6/IPv4 candidates to re-trigger hole punching.
+func (c *Client) UpdateEndpoints(eps protocol.Endpoints) error {
+	return c.send(protocol.MsgEndpointsUpdate, protocol.EndpointsUpdateRequest{
+		Endpoints: eps,
+	})
+}
+
 // Close closes the WebSocket connection.
 func (c *Client) Close() error {
 	var err error

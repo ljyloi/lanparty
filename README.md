@@ -120,10 +120,31 @@ curl -H "X-LANParty-Secret: myparty" https://party.example.com:8443/api/rooms
 
 已知中继地址时，可以用 `-relay party.example.com:3478 -net-check` 直接测量。输出显示本地端点和中继观察到的端点，两者不同表示途中发生了地址或端口转换。选房主时可优先考虑原生 IPv6 UDP 可达的玩家，其次是 IPv4 UDP 可达的玩家，再考虑经 IPv4 和 IPv6 转换后可达的玩家。同种情况下，比较对应行的 RTT，优先选延迟较低的玩家。结果只反映到该中继的 UDP 路径，NAT 类型和玩家之间的直连能力需要另外验证。
 
+## VPS 一键部署与自动发版
+
+### Docker Compose + Caddy 自动 HTTPS/WSS
+
+仓库内置 [Dockerfile](Dockerfile)、[docker-compose.yml](docker-compose.yml) 与 [deploy/Caddyfile](deploy/Caddyfile)，使用 `host` 网络模式保留原生 IPv4/IPv6 UDP 源地址（完整支持 4-over-6 探测与直连），由 Caddy 自动申请并续签 TLS 证书：
+
+```bash
+# 需提前开放 80/tcp、443/tcp 与 3478/udp
+LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=myparty docker compose up -d --build
+```
+
+裸机 Linux 部署可直接参考 [deploy/lanparty-server.service](deploy/lanparty-server.service)。服务端默认启用单会话 UDP 中继令牌桶限流（`-relay-max-pps 2000`、`-relay-max-bytes-per-sec 4194304`），并提供鉴权运行指标接口：
+
+```bash
+curl -H "X-LANParty-Secret: myparty" https://party.example.com/api/stats
+```
+
+### GitHub 自动发布二进制（Release）
+
+推送 `v*` 格式标签（如 `git tag v0.1.0 && git push origin v0.1.0`）将自动触发 [.github/workflows/release.yml](.github/workflows/release.yml)，在全量 `-race` 测试通过后编译并发布 Linux/Windows 服务端、客户端 CLI、便携 GUI 及 `SHA256SUMS.txt`。
+
 ## 迭代路线图
 
 - [x] **Phase 0（骨架）**：初始化仓库、共享协议与分流器、服务端内存大厅/UDP 中继骨架、客户端网络栈与 TUN 拦截规则。
 - [x] **Phase 1（通网）**：接入 WebSocket 信令与 `wireguard-go` + `wintun`，实现自定义 `RelayBind`（逻辑 Peer Endpoint），跑通 `10.10.0.1 ↔ 10.10.0.2` 端到端加密中继互通。
 - [x] **Phase 2（直连）**：实现同 Socket 公网双栈 Echo 探测（IPv4 NAT + IPv6 RFC 4941 隐私地址）、`punch_start` 同时打洞、`MagicBind` Happy Eyeballs 无缝升级 P2P 裸直连与断线自动回落中继。
 - [x] **Phase 3（游戏适配）**：落地 `InterceptTUN` 广播/组播加密透传（《文明 6》`255.255.255.255` + 《Minecraft》`224.0.2.60`）、房主用户态三层转发（`10.10.0.x -> 10.10.0.y`）、Windows `Private` 专用网络与广播路由自动配置及退出清理。
-- [x] **Phase 4（体验打磨）**：Wails 便携单文件 GUI、游戏大厅列表、「谁最适合当房主」网络体检。
+- [x] **Phase 4（体验打磨）**：Wails 便携单文件 GUI（深色/白天双主题 + 实时星型拓扑 + 房间成员与路径延迟 + 运行环境预检）、游戏大厅列表、「谁最适合当房主」网络体检、信令断线保活重连与房主闪断宽限期、双栈中继择优与动态端点刷新自愈、中继防滥用限流与 Docker/Caddy 一键部署及自动 Release 流水线。
