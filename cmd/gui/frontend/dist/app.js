@@ -22,12 +22,34 @@ function errorText(err) {
 }
 
 let toastTimer = null;
-function toast(message) {
+function toast(message, ok) {
   const el = $('toast');
   el.textContent = message;
+  el.classList.toggle('ok', !!ok);
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(function () { el.hidden = true; }, 6000);
+  toastTimer = setTimeout(function () { el.hidden = true; }, ok ? 2800 : 6000);
+}
+
+async function copyText(text, label) {
+  if (!text) return;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+    toast('已复制 ' + label + '：' + text, true);
+  } catch (err) {
+    toast('复制失败：' + errorText(err));
+  }
 }
 
 function addLog(message) {
@@ -63,6 +85,66 @@ function cell(row, text) {
   td.textContent = text || '-';
   row.appendChild(td);
   return td;
+}
+
+async function refreshPreflight() {
+  try {
+    const res = await backend().Preflight();
+    const banner = $('preflightBanner');
+    const list = $('preflightList');
+    list.textContent = '';
+    if (!res || !res.warnings || res.warnings.length === 0) {
+      banner.hidden = true;
+      return;
+    }
+    res.warnings.forEach(function (w) {
+      const li = document.createElement('li');
+      li.textContent = w;
+      list.appendChild(li);
+    });
+    banner.hidden = false;
+  } catch (_) {}
+}
+
+function renderMembers(members) {
+  const tbody = $('membersBody');
+  tbody.textContent = '';
+  if (!members || members.length === 0) {
+    const empty = document.createElement('tr');
+    const td = cell(empty, '加入或创建房间后显示在线玩家与实时路径');
+    td.colSpan = 6;
+    td.className = 'muted';
+    tbody.appendChild(empty);
+    return;
+  }
+
+  members.forEach(function (m) {
+    const row = document.createElement('tr');
+    const name = m.player_name + (m.is_self ? '（本机）' : '');
+    cell(row, name);
+    cell(row, m.role === 'host' ? '房主' : '玩家');
+    cell(row, m.virtual_ip);
+
+    const statusTd = document.createElement('td');
+    const dot = document.createElement('span');
+    dot.className = 'dot ' + (m.online ? 'online' : 'reconnecting');
+    statusTd.appendChild(dot);
+    statusTd.appendChild(document.createTextNode(m.online ? '在线' : '重连中'));
+    row.appendChild(statusTd);
+
+    const pathTd = document.createElement('td');
+    const pill = document.createElement('span');
+    pill.className = 'pill ' + (m.path_tier || 'relay');
+    pill.textContent = m.path_kind || '-';
+    if (m.path_addr) {
+      pill.title = m.path_addr;
+    }
+    pathTd.appendChild(pill);
+    row.appendChild(pathTd);
+
+    cell(row, m.has_rtt ? (m.rtt_ms.toFixed(1) + ' ms') : '-');
+    tbody.appendChild(row);
+  });
 }
 
 async function refreshRooms() {
@@ -176,16 +258,35 @@ async function randomRoom() {
   }
 }
 
+let currentStatus = {};
 function updateStatus(status) {
   status = status || {};
+  currentStatus = status;
   const running = !!status.running;
-  $('connectionBadge').textContent = running ? '连接中' : '未连接';
-  $('connectionBadge').classList.toggle('running', running);
+  const reconnecting = running && status.signaling_state === 'reconnecting';
+  const badge = $('connectionBadge');
+  badge.textContent = reconnecting ? '信令重连中' : (running ? '已连接' : '未连接');
+  badge.classList.toggle('running', running && !reconnecting);
+  badge.classList.toggle('reconnecting', reconnecting);
+
   $('statusMessage').textContent = status.message || '未连接';
-  $('statusRole').textContent = status.role || '-';
+  $('statusRole').textContent = status.role === 'host' ? '房主 (host)' : (status.role === 'guest' ? '玩家 (guest)' : '-');
   $('statusRoom').textContent = status.room_code || '-';
   $('statusIP').textContent = status.assigned_ip || '-';
+  $('statusHostIP').textContent = running ? (status.host_ip || '10.10.0.1') : '-';
+  if (!running) {
+    $('statusSignaling').textContent = '未连接';
+  } else if (reconnecting) {
+    $('statusSignaling').textContent = '重连中（隧道保活）';
+  } else if (status.signaling_state === 'connected') {
+    $('statusSignaling').textContent = '正常';
+  } else {
+    $('statusSignaling').textContent = '连接中';
+  }
+
   $('stopAgent').disabled = !running;
+  $('copyRoomCode').disabled = !running || !status.room_code;
+  $('copyHostIP').disabled = !running;
   $('startHost').disabled = running;
   $('joinRoom').disabled = running;
   if (status.last_error) {
@@ -215,14 +316,28 @@ function loadForm() {
 
 function init() {
   loadForm();
+  refreshPreflight();
+  $('recheckPreflight').addEventListener('click', refreshPreflight);
   $('refreshRooms').addEventListener('click', refreshRooms);
   $('runNetCheck').addEventListener('click', runNetCheck);
   $('randomRoom').addEventListener('click', randomRoom);
   $('startHost').addEventListener('click', function () { startAgent('host'); });
   $('joinRoom').addEventListener('click', function () { startAgent('guest'); });
   $('stopAgent').addEventListener('click', stopAgent);
+  $('copyRoomCode').addEventListener('click', function () {
+    copyText(currentStatus.room_code || '', '房间号');
+  });
+  $('copyHostIP').addEventListener('click', function () {
+    copyText(currentStatus.host_ip || '10.10.0.1', '房主虚拟 IP');
+  });
 
   window.runtime.EventsOn('agent:state', updateStatus);
+  window.runtime.EventsOn('agent:members', renderMembers);
+  window.runtime.EventsOn('agent:signaling', function (evt) {
+    if (evt && evt.message) {
+      addLog(evt.message);
+    }
+  });
   window.runtime.EventsOn('agent:path', function (evt) {
     addLog('Peer ' + evt.peer_id + ' 路径 ' + evt.old_kind + ' → ' + evt.new_kind + '（' + evt.addr + '，' + evt.rtt_ms.toFixed(1) + ' ms）');
   });
@@ -234,6 +349,7 @@ function init() {
     }
   });
   backend().Status().then(updateStatus).catch(function () {});
+  backend().Members().then(renderMembers).catch(function () {});
 }
 
 function waitForWails() {

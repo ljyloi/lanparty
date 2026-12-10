@@ -16,6 +16,14 @@
   </header>
 
   <main>
+    <section id="preflightBanner" class="card banner-warn" hidden>
+      <div class="section-title">
+        <h2>运行环境提醒</h2>
+        <button id="recheckPreflight" class="secondary">重新检测</button>
+      </div>
+      <ul id="preflightList" class="warn-list"></ul>
+    </section>
+
     <section class="card">
       <h2>连接设置</h2>
       <div class="grid four">
@@ -97,16 +105,31 @@
 
     <section class="card">
       <div class="section-title">
-        <h2>连接状态</h2>
-        <button id="stopAgent" class="danger" disabled>断开连接</button>
+        <h2>连接状态与房间成员</h2>
+        <div class="actions">
+          <button id="copyRoomCode" class="secondary" disabled>复制房间号</button>
+          <button id="copyHostIP" class="secondary" disabled>复制房主 IP</button>
+          <button id="stopAgent" class="danger" disabled>断开连接</button>
+        </div>
       </div>
       <dl class="status-grid">
         <dt>状态</dt><dd id="statusMessage">未连接</dd>
         <dt>角色</dt><dd id="statusRole">-</dd>
         <dt>房间</dt><dd id="statusRoom">-</dd>
-        <dt>虚拟 IP</dt><dd id="statusIP">-</dd>
+        <dt>本机 IP</dt><dd id="statusIP">-</dd>
+        <dt>房主 IP</dt><dd id="statusHostIP">-</dd>
+        <dt>信令</dt><dd id="statusSignaling">未连接</dd>
       </dl>
       <div id="lastError" class="error" hidden></div>
+
+      <h3>房间成员</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>玩家</th><th>角色</th><th>虚拟 IP</th><th>状态</th><th>传输路径</th><th>延迟</th></tr></thead>
+          <tbody id="membersBody"><tr><td colspan="6" class="muted">加入或创建房间后显示在线玩家与实时路径</td></tr></tbody>
+        </table>
+      </div>
+
       <h3>事件</h3>
       <ol id="eventLog" class="event-log"></ol>
     </section>

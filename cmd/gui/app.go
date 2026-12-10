@@ -19,21 +19,55 @@ import (
 )
 
 type App struct {
-	ctx    context.Context
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	done   chan struct{}
-	status SessionStatus
+	ctx         context.Context
+	mu          sync.Mutex
+	cancel      context.CancelFunc
+	done        chan struct{}
+	bind        *netstack.MagicBind
+	localPeerID uint64
+	localRole   protocol.Role
+	roster      []protocol.RoomMember
+	status      SessionStatus
 }
 
 type SessionStatus struct {
-	Running    bool   `json:"running"`
-	Role       string `json:"role,omitempty"`
-	RoomCode   string `json:"room_code,omitempty"`
-	AssignedIP string `json:"assigned_ip,omitempty"`
-	PeerID     string `json:"peer_id,omitempty"`
-	Message    string `json:"message,omitempty"`
-	LastError  string `json:"last_error,omitempty"`
+	Running        bool   `json:"running"`
+	Role           string `json:"role,omitempty"`
+	RoomCode       string `json:"room_code,omitempty"`
+	AssignedIP     string `json:"assigned_ip,omitempty"`
+	HostIP         string `json:"host_ip,omitempty"`
+	PeerID         string `json:"peer_id,omitempty"`
+	SignalingState string `json:"signaling_state,omitempty"`
+	Message        string `json:"message,omitempty"`
+	LastError      string `json:"last_error,omitempty"`
+}
+
+type PreflightStatus struct {
+	Platform    string   `json:"platform"`
+	Ready       bool     `json:"ready"`
+	IsElevated  bool     `json:"is_elevated"`
+	WintunFound bool     `json:"wintun_found"`
+	Warnings    []string `json:"warnings"`
+}
+
+type MemberView struct {
+	PeerID     string  `json:"peer_id"`
+	PlayerName string  `json:"player_name"`
+	Role       string  `json:"role"`
+	VirtualIP  string  `json:"virtual_ip"`
+	Online     bool    `json:"online"`
+	IsSelf     bool    `json:"is_self"`
+	PathKind   string  `json:"path_kind"`
+	PathTier   string  `json:"path_tier"`
+	PathAddr   string  `json:"path_addr,omitempty"`
+	RTTms      float64 `json:"rtt_ms"`
+	HasRTT     bool    `json:"has_rtt"`
+}
+
+type SignalingEvent struct {
+	Connected bool   `json:"connected"`
+	Attempt   int    `json:"attempt"`
+	Message   string `json:"message"`
 }
 
 type ConnectRequest struct {
@@ -107,6 +141,29 @@ func (a *App) Status() SessionStatus {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.status
+}
+
+func (a *App) Preflight() PreflightStatus {
+	status := checkPreflight()
+	if status.Warnings == nil {
+		status.Warnings = []string{}
+	}
+	return status
+}
+
+func (a *App) Members() []MemberView {
+	a.mu.Lock()
+	bind := a.bind
+	localID := a.localPeerID
+	localRole := a.localRole
+	roster := append([]protocol.RoomMember(nil), a.roster...)
+	a.mu.Unlock()
+
+	var paths map[uint64]netstack.Candidate
+	if bind != nil {
+		paths = bind.AllPeerPaths()
+	}
+	return buildMemberViews(roster, localID, localRole, paths)
 }
 
 func (a *App) GenerateRoomCode() (string, error) {
@@ -186,26 +243,54 @@ func (a *App) StartAgent(req ConnectRequest) error {
 	runCtx, cancel := context.WithCancel(parent)
 	a.cancel = cancel
 	a.done = make(chan struct{})
+	a.bind = nil
+	a.localPeerID = 0
+	a.localRole = cfg.Role
+	a.roster = nil
 	done := a.done
 	a.status = SessionStatus{
-		Running:  true,
-		Role:     string(cfg.Role),
-		RoomCode: cfg.RoomCode,
-		Message:  "正在连接",
+		Running:        true,
+		Role:           string(cfg.Role),
+		RoomCode:       cfg.RoomCode,
+		SignalingState: "connecting",
+		Message:        "正在连接",
 	}
 	status := a.status
 	a.mu.Unlock()
 	a.emit("agent:state", status)
+	a.emit("agent:members", []MemberView{})
 
 	agentInstance := agent.New(cfg,
+		agent.WithBindObserver(func(bind *netstack.MagicBind) {
+			a.mu.Lock()
+			a.bind = bind
+			a.mu.Unlock()
+		}),
 		agent.WithOnReady(func(resp protocol.RoomJoinedResponse) {
 			a.mu.Lock()
+			a.localPeerID = resp.PeerID
+			a.localRole = resp.Role
+			if len(resp.Members) > 0 {
+				a.roster = append([]protocol.RoomMember(nil), resp.Members...)
+			}
 			a.status.AssignedIP = resp.AssignedIP
+			a.status.HostIP = hostIPFromRoster(resp.Members, resp.Role, resp.AssignedIP)
 			a.status.PeerID = strconv.FormatUint(resp.PeerID, 10)
+			a.status.SignalingState = "connected"
 			a.status.Message = "已入房，虚拟局域网已启动"
 			status := a.status
 			a.mu.Unlock()
 			a.emit("agent:state", status)
+			a.emit("agent:members", a.Members())
+		}),
+		agent.WithOnRosterChange(func(members []protocol.RoomMember) {
+			a.mu.Lock()
+			a.roster = append([]protocol.RoomMember(nil), members...)
+			if hostIP := hostIPFromRoster(members, a.localRole, a.status.AssignedIP); hostIP != "" {
+				a.status.HostIP = hostIP
+			}
+			a.mu.Unlock()
+			a.emit("agent:members", a.Members())
 		}),
 		agent.WithOnPathChange(func(evt netstack.PathChangeEvent) {
 			a.emit("agent:path", PathEvent{
@@ -215,16 +300,62 @@ func (a *App) StartAgent(req ConnectRequest) error {
 				Addr:    evt.Addr,
 				RTTms:   float64(evt.RTT) / float64(time.Millisecond),
 			})
+			a.emit("agent:members", a.Members())
+		}),
+		agent.WithOnSignalingState(func(sig agent.SignalingState) {
+			a.mu.Lock()
+			if sig.Connected {
+				a.status.SignalingState = "connected"
+				if sig.Attempt > 0 {
+					a.status.Message = "已入房，信令已恢复"
+				}
+			} else {
+				a.status.SignalingState = "reconnecting"
+				a.status.Message = sig.Message
+			}
+			status := a.status
+			a.mu.Unlock()
+			a.emit("agent:state", status)
+			if sig.Attempt > 0 {
+				a.emit("agent:signaling", SignalingEvent{
+					Connected: sig.Connected,
+					Attempt:   sig.Attempt,
+					Message:   sig.Message,
+				})
+			}
 		}),
 	)
 
 	go func() {
 		defer close(done)
+
+		telemetryDone := make(chan struct{})
+		go func() {
+			ticker := time.NewTicker(2 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-telemetryDone:
+					return
+				case <-runCtx.Done():
+					return
+				case <-ticker.C:
+					a.emit("agent:members", a.Members())
+				}
+			}
+		}()
+
 		runErr := agentInstance.Run(runCtx)
+		close(telemetryDone)
+
 		a.mu.Lock()
 		a.cancel = nil
 		a.done = nil
+		a.bind = nil
+		a.localPeerID = 0
+		a.roster = nil
 		a.status.Running = false
+		a.status.SignalingState = "disconnected"
 		if runErr != nil && !errors.Is(runErr, context.Canceled) {
 			a.status.LastError = runErr.Error()
 			a.status.Message = "连接已退出"
@@ -233,6 +364,7 @@ func (a *App) StartAgent(req ConnectRequest) error {
 		}
 		status := a.status
 		a.mu.Unlock()
+		a.emit("agent:members", []MemberView{})
 		a.emit("agent:state", status)
 		exit := ExitEvent{}
 		if runErr != nil && !errors.Is(runErr, context.Canceled) {
@@ -257,6 +389,81 @@ func (a *App) StopAgent() error {
 	cancel()
 	a.emit("agent:state", status)
 	return nil
+}
+
+func buildMemberViews(roster []protocol.RoomMember, localPeerID uint64, localRole protocol.Role, paths map[uint64]netstack.Candidate) []MemberView {
+	views := make([]MemberView, 0, len(roster))
+	for _, m := range roster {
+		name := m.PlayerName
+		if name == "" {
+			name = "Player"
+		}
+		v := MemberView{
+			PeerID:     strconv.FormatUint(m.PeerID, 10),
+			PlayerName: name,
+			Role:       string(m.Role),
+			VirtualIP:  m.VirtualIP,
+			Online:     m.Online,
+			IsSelf:     localPeerID != 0 && m.PeerID == localPeerID,
+		}
+		switch {
+		case v.IsSelf:
+			v.PathKind = "本机"
+			v.PathTier = "self"
+		case paths != nil:
+			if cand, ok := paths[m.PeerID]; ok {
+				v.PathKind, v.PathTier = formatPathBadge(cand.Kind)
+				if cand.Addr != nil {
+					v.PathAddr = cand.Addr.String()
+				}
+				if cand.RTT > 0 {
+					v.RTTms = float64(cand.RTT) / float64(time.Millisecond)
+					v.HasRTT = true
+				}
+			} else if localRole == protocol.RoleGuest && m.Role == protocol.RoleGuest {
+				v.PathKind = "经房主转发"
+				v.PathTier = "hub"
+			} else {
+				v.PathKind = "协商中"
+				v.PathTier = "relay"
+			}
+		case localRole == protocol.RoleGuest && m.Role == protocol.RoleGuest:
+			v.PathKind = "经房主转发"
+			v.PathTier = "hub"
+		default:
+			v.PathKind = "协商中"
+			v.PathTier = "relay"
+		}
+		views = append(views, v)
+	}
+	return views
+}
+
+func formatPathBadge(kind netstack.PathKind) (label, tier string) {
+	switch kind {
+	case netstack.PathLAN:
+		return "LAN 直连", "lan"
+	case netstack.PathIPv6Direct:
+		return "IPv6 直连", "v6"
+	case netstack.PathIPv4Direct:
+		return "IPv4 打洞", "v4"
+	case netstack.PathRelay:
+		return "VPS 中继", "relay"
+	default:
+		return "协商中", "relay"
+	}
+}
+
+func hostIPFromRoster(members []protocol.RoomMember, localRole protocol.Role, assignedIP string) string {
+	for _, m := range members {
+		if m.Role == protocol.RoleHost && m.VirtualIP != "" {
+			return m.VirtualIP
+		}
+	}
+	if localRole == protocol.RoleHost && assignedIP != "" {
+		return assignedIP
+	}
+	return "10.10.0.1"
 }
 
 func connectConfig(req ConnectRequest) (agent.Config, error) {
