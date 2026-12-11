@@ -9,8 +9,8 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    name: Build and Publish Release
+  build-linux-windows:
+    name: Build Linux & Windows Artifacts
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,7 +29,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev zip
 
-      - name: Build release artifacts
+      - name: Build Linux & Windows release artifacts
         run: |
           set -euo pipefail
           mkdir -p dist/work
@@ -68,13 +68,86 @@ jobs:
           (cd dist/work && zip -q ../lanparty-gui-windows-amd64.zip lanparty-gui.exe)
           rm -rf dist/work
 
-          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
           ls -lh dist/
 
-      - name: Publish GitHub Release
+      - name: Upload Linux & Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-windows
+          path: dist/*
+
+  build-macos:
+    name: Build macOS Artifacts (arm64 & amd64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify macOS tests before release
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build macOS release artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist/work
+          SHORT_SHA="${GITHUB_SHA::7}"
+          BASE_LDFLAGS="-s -w -X github.com/ljyloi/lanparty/internal/version.Version=${GITHUB_REF_NAME} -X github.com/ljyloi/lanparty/internal/version.Commit=${SHORT_SHA}"
+
+          for ARCH in arm64 amd64; do
+            CLANG_ARCH="${ARCH}"
+            if [ "${ARCH}" = "amd64" ]; then
+              CLANG_ARCH="x86_64"
+            fi
+
+            CGO_ENABLED=0 GOOS=darwin GOARCH="${ARCH}" go build -trimpath -ldflags "${BASE_LDFLAGS}" -o dist/work/lanparty-server ./cmd/server
+            tar -C dist/work -czf "dist/lanparty-server-darwin-${ARCH}.tar.gz" lanparty-server
+            rm -f dist/work/lanparty-server
+
+            CGO_ENABLED=0 GOOS=darwin GOARCH="${ARCH}" go build -trimpath -ldflags "${BASE_LDFLAGS}" -o dist/work/lanparty-agent ./cmd/agent
+            tar -C dist/work -czf "dist/lanparty-agent-darwin-${ARCH}.tar.gz" lanparty-agent
+            rm -f dist/work/lanparty-agent
+
+            CGO_ENABLED=1 GOOS=darwin GOARCH="${ARCH}" \
+              CGO_CFLAGS="-arch ${CLANG_ARCH} -mmacosx-version-min=12.0" \
+              CGO_LDFLAGS="-arch ${CLANG_ARCH} -mmacosx-version-min=12.0" \
+              go build -tags production -trimpath -ldflags "${BASE_LDFLAGS}" -o dist/work/lanparty-gui ./cmd/gui
+            ./deploy/package-macos-app.sh dist/work/lanparty-gui dist/work/LANParty.app "${GITHUB_REF_NAME}"
+            (cd dist/work && ditto -c -k --sequesterRsrc --keepParent LANParty.app "../lanparty-gui-darwin-${ARCH}.zip")
+            rm -rf dist/work/lanparty-gui dist/work/LANParty.app
+          done
+
+          rm -rf dist/work
+          ls -lh dist/
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-linux-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-all
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and publish Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt \
+          set -euo pipefail
+          (cd dist-all && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
+          ls -lh dist-all/
+          gh release create "${GITHUB_REF_NAME}" dist-all/*.tar.gz dist-all/*.zip dist-all/SHA256SUMS.txt \
             --title "LANParty ${GITHUB_REF_NAME}" \
             --generate-notes

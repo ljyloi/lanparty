@@ -209,10 +209,16 @@ async function refreshPreflight() {
     const tbody = $('preflightTableBody');
     if (tbody && res) {
       tbody.textContent = '';
+      const permHint = res.platform === 'windows'
+        ? '需要以管理员身份运行'
+        : (res.platform === 'darwin' ? '需要 root / sudo 权限创建 utun 网卡并配置路由' : '需要 root 或 CAP_NET_ADMIN');
+      const driverHint = res.platform === 'windows'
+        ? '需同目录放置官方签名 wintun.dll (amd64)'
+        : (res.platform === 'darwin' ? '使用 macOS 内置 utun 驱动（无需额外安装）' : '依赖内核 /dev/net/tun');
       const rows = [
         ['运行平台', res.platform || '-', '虚拟网卡 MTU 1280 · 子网 10.10.0.0/24'],
-        ['网络配置权限', res.is_elevated ? '已就绪' : '缺少权限', res.platform === 'windows' ? '需要以管理员身份运行' : '需要 root 或 CAP_NET_ADMIN'],
-        ['虚拟网卡驱动', res.wintun_found ? '已就绪' : '缺失', res.platform === 'windows' ? '需同目录放置官方签名 wintun.dll (amd64)' : '依赖内核 /dev/net/tun']
+        ['网络配置权限', res.is_elevated ? '已就绪' : '缺少权限', permHint],
+        ['虚拟网卡驱动', res.wintun_found ? '已就绪' : '缺失', driverHint]
       ];
       rows.forEach(function (r) {
         const tr = document.createElement('tr');
