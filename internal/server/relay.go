@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"log"
 	"net"
@@ -11,6 +12,10 @@ import (
 
 	"github.com/ljyloi/lanparty/pkg/protocol"
 )
+
+const relaySocketBufBytes = 4 << 20 // 4 MiB socket buffers for bursty LAN game frames
+
+var errTruncatedUDP = errors.New("truncated UDP datagram")
 
 // RelayStats summarizes live UDP relay throughput and abuse-protection metrics.
 type RelayStats struct {
@@ -27,6 +32,7 @@ type RelaySession struct {
 	RoomCode     string
 	Addr         *net.UDPAddr
 	path         udpPacketPath
+	writeOOB     []byte
 
 	lastRefill time.Time
 	pktTokens  float64
@@ -37,6 +43,16 @@ type udpPacketPath struct {
 	valid   bool
 	ifindex uint32
 	dst     net.IP
+}
+
+func sameUDPPath(a, b udpPacketPath) bool {
+	if a.valid != b.valid {
+		return false
+	}
+	if !a.valid {
+		return true
+	}
+	return a.ifindex == b.ifindex && a.dst.Equal(b.dst)
 }
 
 type echoBucket struct {
@@ -60,6 +76,7 @@ type RelayServer struct {
 	maxBytesPerSec int
 	byToken        map[uint64]*RelaySession
 	byPeerID       map[uint64]*RelaySession
+	byRoom         map[string]map[uint64]*RelaySession
 
 	echoMu           sync.Mutex
 	echoPerIPRate    int
@@ -74,6 +91,7 @@ func NewRelayServer(addr string) *RelayServer {
 		addr:           addr,
 		byToken:        make(map[uint64]*RelaySession),
 		byPeerID:       make(map[uint64]*RelaySession),
+		byRoom:         make(map[string]map[uint64]*RelaySession),
 		echoPerIPRate:  DefaultEchoMaxPPSPerIP,
 		echoGlobalRate: DefaultEchoMaxPPSGlobal,
 		echoIPBuckets:  make(map[string]*echoBucket),
@@ -191,20 +209,49 @@ func (r *RelayServer) Stats() RelayStats {
 	}
 }
 
+func (r *RelayServer) addSessionLocked(sess *RelaySession) {
+	if old, ok := r.byPeerID[sess.PeerID]; ok {
+		r.removeSessionLocked(old)
+	}
+	r.byToken[sess.SessionToken] = sess
+	r.byPeerID[sess.PeerID] = sess
+	room := r.byRoom[sess.RoomCode]
+	if room == nil {
+		room = make(map[uint64]*RelaySession)
+		r.byRoom[sess.RoomCode] = room
+	}
+	room[sess.PeerID] = sess
+}
+
+func (r *RelayServer) removeSessionLocked(sess *RelaySession) {
+	if sess == nil {
+		return
+	}
+	if cur, ok := r.byToken[sess.SessionToken]; ok && cur == sess {
+		delete(r.byToken, sess.SessionToken)
+	}
+	if cur, ok := r.byPeerID[sess.PeerID]; ok && cur == sess {
+		delete(r.byPeerID, sess.PeerID)
+	}
+	if room := r.byRoom[sess.RoomCode]; room != nil {
+		if cur, ok := room[sess.PeerID]; ok && cur == sess {
+			delete(room, sess.PeerID)
+		}
+		if len(room) == 0 {
+			delete(r.byRoom, sess.RoomCode)
+		}
+	}
+}
+
 // RegisterSession authorizes a room member to use the UDP relay.
 func (r *RelayServer) RegisterSession(roomCode string, peerID, token uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if old, ok := r.byPeerID[peerID]; ok && old.SessionToken != token {
-		delete(r.byToken, old.SessionToken)
-	}
-	sess := &RelaySession{
+	r.addSessionLocked(&RelaySession{
 		PeerID:       peerID,
 		SessionToken: token,
 		RoomCode:     roomCode,
-	}
-	r.byToken[token] = sess
-	r.byPeerID[peerID] = sess
+	})
 }
 
 // EnsureSession registers a relay session only if not already present,
@@ -212,29 +259,21 @@ func (r *RelayServer) RegisterSession(roomCode string, peerID, token uint64) {
 func (r *RelayServer) EnsureSession(roomCode string, peerID, token uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if existing, ok := r.byPeerID[peerID]; ok {
-		if existing.SessionToken == token && existing.RoomCode == roomCode {
-			return
-		}
-		delete(r.byToken, existing.SessionToken)
+	if existing, ok := r.byPeerID[peerID]; ok && existing.SessionToken == token && existing.RoomCode == roomCode {
+		return
 	}
-	sess := &RelaySession{
+	r.addSessionLocked(&RelaySession{
 		PeerID:       peerID,
 		SessionToken: token,
 		RoomCode:     roomCode,
-	}
-	r.byToken[token] = sess
-	r.byPeerID[peerID] = sess
+	})
 }
 
 // UnregisterSession revokes relay access when a peer disconnects.
 func (r *RelayServer) UnregisterSession(peerID uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if sess, ok := r.byPeerID[peerID]; ok {
-		delete(r.byToken, sess.SessionToken)
-		delete(r.byPeerID, peerID)
-	}
+	r.removeSessionLocked(r.byPeerID[peerID])
 }
 
 // UnregisterPeers revokes relay access only for the specified peer IDs, preventing
@@ -246,10 +285,7 @@ func (r *RelayServer) UnregisterPeers(peerIDs []uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, peerID := range peerIDs {
-		if sess, ok := r.byPeerID[peerID]; ok {
-			delete(r.byToken, sess.SessionToken)
-			delete(r.byPeerID, peerID)
-		}
+		r.removeSessionLocked(r.byPeerID[peerID])
 	}
 }
 
@@ -257,12 +293,17 @@ func (r *RelayServer) UnregisterPeers(peerIDs []uint64) {
 func (r *RelayServer) UnregisterRoom(roomCode string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for peerID, sess := range r.byPeerID {
-		if sess.RoomCode == roomCode {
-			delete(r.byToken, sess.SessionToken)
-			delete(r.byPeerID, peerID)
+	room := r.byRoom[roomCode]
+	if len(room) == 0 {
+		return
+	}
+	for _, sess := range room {
+		delete(r.byToken, sess.SessionToken)
+		if cur, ok := r.byPeerID[sess.PeerID]; ok && cur == sess {
+			delete(r.byPeerID, sess.PeerID)
 		}
 	}
+	delete(r.byRoom, roomCode)
 }
 
 // Listen binds the UDP socket without blocking so callers can inspect BoundAddr
@@ -276,6 +317,10 @@ func (r *RelayServer) Listen() (*net.UDPConn, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Best-effort larger kernel socket buffers reduce drops during game bursts.
+	_ = conn.SetReadBuffer(relaySocketBufBytes)
+	_ = conn.SetWriteBuffer(relaySocketBufBytes)
+
 	r.mu.Lock()
 	r.bound = conn.LocalAddr().String()
 	r.mu.Unlock()
@@ -297,7 +342,7 @@ func (r *RelayServer) Serve(ctx context.Context, conn *net.UDPConn) error {
 	if !pathInfo {
 		log.Printf("[relay] exact reply source addresses are unavailable on this platform")
 	}
-	buf := make([]byte, 2048)
+	buf := make([]byte, 4096)
 	oob := make([]byte, 256)
 	for {
 		var n int
@@ -312,6 +357,9 @@ func (r *RelayServer) Serve(ctx context.Context, conn *net.UDPConn) error {
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
+			}
+			if errors.Is(err, errTruncatedUDP) {
+				continue
 			}
 			log.Printf("[relay] read error: %v", err)
 			continue
@@ -341,11 +389,7 @@ func (r *RelayServer) handlePacket(conn *net.UDPConn, src *net.UDPAddr, path udp
 		_, _ = writeUDPPacket(conn, resp, src, path)
 
 	case protocol.PacketRelayData:
-		frame, err := protocol.DecodeRelayFrame(pkt)
-		if err != nil {
-			return
-		}
-		r.forwardRelay(conn, src, path, frame)
+		r.forwardRelay(conn, src, path, pkt)
 
 	default:
 		// Drop unrecognized or unauthenticated traffic silently.
@@ -408,36 +452,48 @@ func (r *RelayServer) allowLocked(sess *RelaySession, payloadBytes int, now time
 	return true
 }
 
-func (r *RelayServer) forwardRelay(conn *net.UDPConn, src *net.UDPAddr, path udpPacketPath, frame protocol.RelayFrame) {
+func (r *RelayServer) forwardRelay(conn *net.UDPConn, src *net.UDPAddr, path udpPacketPath, pkt []byte) {
+	if len(pkt) < protocol.RelayHeaderSize || pkt[0] != protocol.CustomMagic || pkt[1] != protocol.FrameRelayData {
+		return
+	}
+	sessionToken := binary.BigEndian.Uint64(pkt[2:10])
+	targetPeerID := binary.BigEndian.Uint64(pkt[10:18])
+	payloadLen := len(pkt) - protocol.RelayHeaderSize
+
 	now := time.Now()
 	r.mu.Lock()
-	sender, ok := r.byToken[frame.SessionToken]
+	sender, ok := r.byToken[sessionToken]
 	if !ok {
 		r.mu.Unlock()
 		return
 	}
-	// Always refresh sender's reflexive UDP address (handles initial bind & NAT rebinding).
+	// Refresh sender's reflexive UDP address and cached OOB control message when changed.
+	pathChanged := !sameUDPPath(sender.path, path) || sender.Addr == nil || !sender.Addr.IP.Equal(src.IP)
 	sender.Addr = src
-	sender.path = path
+	if pathChanged {
+		sender.path = path
+		sender.writeOOB = udpPathControlMessage(src, path)
+	}
 
 	// Empty payload with TargetPeerID == 0 acts as a relay address-registration / keepalive packet.
-	if frame.TargetPeerID == 0 || frame.TargetPeerID == sender.PeerID || len(frame.Payload) == 0 {
+	if targetPeerID == 0 || targetPeerID == sender.PeerID || payloadLen == 0 {
 		r.mu.Unlock()
 		return
 	}
 
-	if !r.allowLocked(sender, len(frame.Payload), now) {
+	if !r.allowLocked(sender, payloadLen, now) {
 		r.mu.Unlock()
 		r.droppedRateLimit.Add(1)
 		return
 	}
 
-	target, targetOK := r.byPeerID[frame.TargetPeerID]
+	senderPeerID := sender.PeerID
+	target, targetOK := r.byPeerID[targetPeerID]
 	var targetAddr *net.UDPAddr
-	var targetPath udpPacketPath
+	var targetOOB []byte
 	if targetOK && target.RoomCode == sender.RoomCode {
 		targetAddr = target.Addr
-		targetPath = target.path
+		targetOOB = target.writeOOB
 	}
 	r.mu.Unlock()
 
@@ -445,20 +501,18 @@ func (r *RelayServer) forwardRelay(conn *net.UDPConn, src *net.UDPAddr, path udp
 		return
 	}
 
-	// Forward opaque WireGuard ciphertext encapsulated with sender's PeerID
-	// so receiver knows which logical peer it came from.
-	out := protocol.EncodeRelayFrame(protocol.RelayFrame{
-		SessionToken: 0,
-		TargetPeerID: sender.PeerID,
-		Payload:      frame.Payload,
-	})
-	payloadLen := uint64(len(frame.Payload))
+	// Rewrite the 18-byte relay header in place (zero-copy): clear sender's secret SessionToken
+	// and stamp sender's PeerID so the receiver knows which logical WireGuard peer sent it.
+	binary.BigEndian.PutUint64(pkt[2:10], 0)
+	binary.BigEndian.PutUint64(pkt[10:18], senderPeerID)
+
+	payloadBytes := uint64(payloadLen)
 	// Count before sending (and roll back on write error) so any receiver
 	// observing the forwarded datagram also observes the updated counter.
 	r.forwardedPackets.Add(1)
-	r.forwardedBytes.Add(payloadLen)
-	if _, err := writeUDPPacket(conn, out, targetAddr, targetPath); err != nil {
+	r.forwardedBytes.Add(payloadBytes)
+	if _, err := writeUDPPacketOOB(conn, pkt, targetAddr, targetOOB); err != nil {
 		r.forwardedPackets.Add(^uint64(0))
-		r.forwardedBytes.Add(^uint64(payloadLen - 1))
+		r.forwardedBytes.Add(^uint64(payloadBytes - 1))
 	}
 }

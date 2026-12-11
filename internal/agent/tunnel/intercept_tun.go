@@ -14,7 +14,29 @@ import (
 	"golang.zx2c4.com/wireguard/tun"
 )
 
-const interceptTunnelOffset = 16
+const (
+	interceptTunnelOffset = 16
+	interceptBatchSize    = 32
+	tunPoolBufSize        = 2048
+)
+
+var tunPacketPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, tunPoolBufSize)
+		return &b
+	},
+}
+
+type tunPacket struct {
+	data    []byte
+	poolBuf *[]byte
+}
+
+func (p tunPacket) release() {
+	if p.poolBuf != nil {
+		tunPacketPool.Put(p.poolBuf)
+	}
+}
 
 // PingResult summarizes an in-tunnel encrypted virtual-LAN ICMP ping test.
 type PingResult struct {
@@ -46,7 +68,7 @@ type InterceptTUN struct {
 	subnet  *net.IPNet
 	isHost  bool
 
-	toWG   chan []byte
+	toWG   chan tunPacket
 	closed chan struct{}
 	once   sync.Once
 
@@ -72,7 +94,7 @@ func NewInterceptTUN(inner tun.Device, virtualIP, subnetCIDR string, isHost bool
 		localIP:     localIP,
 		subnet:      subnet,
 		isHost:      isHost,
-		toWG:        make(chan []byte, 512),
+		toWG:        make(chan tunPacket, 512),
 		closed:      make(chan struct{}),
 		peerIPs:     make(map[string]net.IP),
 		pingWaiters: make(map[uint16]chan time.Time),
@@ -245,9 +267,7 @@ func (it *InterceptTUN) pumpInner() {
 			if sz <= 0 {
 				continue
 			}
-			pkt := make([]byte, sz)
-			copy(pkt, bufs[i][interceptTunnelOffset:interceptTunnelOffset+sz])
-			it.handleOutbound(pkt)
+			it.handleOutbound(bufs[i][interceptTunnelOffset : interceptTunnelOffset+sz])
 		}
 		if err != nil {
 			if errors.Is(err, tun.ErrTooManySegments) {
@@ -264,17 +284,26 @@ func (it *InterceptTUN) pumpInner() {
 	}
 }
 
-func (it *InterceptTUN) handleOutbound(pkt []byte) {
-	action := ClassifyOutbound(pkt, it.localIP, it.subnet)
+func (it *InterceptTUN) handleOutbound(raw []byte) {
+	action := ClassifyOutbound(raw, it.localIP, it.subnet)
 	if action == ActionBroadcastFanout {
 		// Only fan out UDP broadcast/multicast game discovery packets (proto 17)
 		// to avoid flooding OS IGMP/ICMP control noise over the tunnel.
-		if len(pkt) >= 28 && pkt[9] == 17 {
-			it.fanoutBroadcast(pkt)
+		if len(raw) >= 28 && raw[9] == 17 {
+			it.fanoutBroadcast(raw)
 		}
 		return
 	}
-	it.enqueueToWG(pkt)
+	if len(raw) <= tunPoolBufSize {
+		bp := tunPacketPool.Get().(*[]byte)
+		dst := (*bp)[:len(raw)]
+		copy(dst, raw)
+		it.enqueuePacket(tunPacket{data: dst, poolBuf: bp})
+		return
+	}
+	pkt := make([]byte, len(raw))
+	copy(pkt, raw)
+	it.enqueuePacket(tunPacket{data: pkt})
 }
 
 func (it *InterceptTUN) fanoutBroadcast(rawBroadcast []byte) {
@@ -311,51 +340,94 @@ func (it *InterceptTUN) wrapAndSendBroadcast(innerBroadcast []byte, excludeIP ne
 }
 
 func (it *InterceptTUN) enqueueToWG(pkt []byte) {
+	it.enqueuePacket(tunPacket{data: pkt})
+}
+
+func (it *InterceptTUN) enqueuePacket(pkt tunPacket) {
 	select {
 	case <-it.closed:
+		pkt.release()
 	case it.toWG <- pkt:
 	default:
 		// Drop if queue is temporarily full to avoid head-of-line blocking real-time game traffic.
+		pkt.release()
 	}
 }
 
 func (it *InterceptTUN) File() *os.File { return it.inner.File() }
 
 // Read delivers normal outbound OS packets, encapsulated broadcast fan-out packets,
-// and Host user-space L3 forwarded packets to wireguard-go.
+// and Host user-space L3 forwarded packets to wireguard-go in batches up to BatchSize().
 func (it *InterceptTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	if len(bufs) == 0 || len(sizes) == 0 {
+		return 0, errors.New("intercept tun read buffer too small")
+	}
+	maxBatch := len(bufs)
+	if len(sizes) < maxBatch {
+		maxBatch = len(sizes)
+	}
+	if maxBatch > interceptBatchSize {
+		maxBatch = interceptBatchSize
+	}
+
 	select {
 	case <-it.closed:
 		return 0, os.ErrClosed
 	case pkt := <-it.toWG:
-		if len(bufs) == 0 || len(bufs[0]) < offset+len(pkt) {
+		if len(bufs[0]) < offset+len(pkt.data) {
+			pkt.release()
 			return 0, errors.New("intercept tun read buffer too small")
 		}
-		n := copy(bufs[0][offset:], pkt)
-		sizes[0] = n
-		return 1, nil
+		sizes[0] = copy(bufs[0][offset:], pkt.data)
+		pkt.release()
 	}
+
+	count := 1
+	for count < maxBatch {
+		select {
+		case pkt := <-it.toWG:
+			if len(bufs[count]) < offset+len(pkt.data) {
+				pkt.release()
+				return count, nil
+			}
+			sizes[count] = copy(bufs[count][offset:], pkt.data)
+			pkt.release()
+			count++
+		default:
+			return count, nil
+		}
+	}
+	return count, nil
 }
 
 // Write intercepts decrypted packets arriving from wireguard-go:
 //   - Unwraps encapsulated broadcast/multicast frames and injects them into the OS TUN.
 //   - On the Host Hub, re-fans out validated Guest-originated broadcasts to other Guests.
 //   - On the Host Hub, forwards Guest A -> Guest B unicast packets back into wireguard-go.
-//   - Passes all other packets directly to the local OS TUN adapter.
+//   - Passes all other packets directly to the local OS TUN adapter without extra copies.
 func (it *InterceptTUN) Write(bufs [][]byte, offset int) (int, error) {
-	deliver := make([][]byte, 0, len(bufs))
+	var deliver [][]byte
 	handled := 0
 
-	for _, buf := range bufs {
+	ensureDeliver := func(prefixIdx int) {
+		if deliver == nil {
+			deliver = make([][]byte, 0, len(bufs))
+			deliver = append(deliver, bufs[:prefixIdx]...)
+		}
+	}
+
+	for idx, buf := range bufs {
 		if len(buf) <= offset {
+			ensureDeliver(idx)
 			continue
 		}
 		pkt := buf[offset:]
 
 		// 1. Check for encapsulated LAN broadcast/multicast frame destined to this agent.
 		if innerBcast, ok := UnwrapBroadcastPacketWithSubnet(pkt, it.localIP, it.subnet); ok {
-			out := make([]byte, interceptTunnelOffset+len(innerBcast))
-			copy(out[interceptTunnelOffset:], innerBcast)
+			ensureDeliver(idx)
+			out := make([]byte, offset+len(innerBcast))
+			copy(out[offset:], innerBcast)
 			deliver = append(deliver, out)
 			it.broadcastInjected.Add(1)
 			// In star topology, Guests only have a WireGuard tunnel to the Host Hub;
@@ -370,6 +442,7 @@ func (it *InterceptTUN) Write(bufs [][]byte, offset int) (int, error) {
 
 		// 2. Host Hub user-space L3 forwarding (e.g. 10.10.0.2 -> 10.10.0.3).
 		if ClassifyInbound(pkt, it.localIP, it.subnet, it.isHost) == ActionHostL3Forward {
+			ensureDeliver(idx)
 			if fwd, ok := DecrementIPv4TTL(pkt); ok {
 				it.enqueueToWG(fwd)
 				it.hostL3ForwardedCnt.Add(1)
@@ -382,6 +455,7 @@ func (it *InterceptTUN) Write(bufs [][]byte, offset int) (int, error) {
 		// connectivity checks work even when Windows Firewall blocks inbound ICMP.
 		if icmpType, _, dstIP, id, seq, ok := ParseICMPEcho(pkt); ok && id == lanpartyPingID && it.localIP != nil && dstIP.Equal(it.localIP) {
 			if icmpType == 8 {
+				ensureDeliver(idx)
 				if reply, ok := BuildICMPEchoReply(pkt); ok {
 					it.enqueueToWG(reply)
 				}
@@ -393,6 +467,7 @@ func (it *InterceptTUN) Write(bufs [][]byte, offset int) (int, error) {
 				ch := it.pingWaiters[seq]
 				it.pingMu.Unlock()
 				if ch != nil {
+					ensureDeliver(idx)
 					select {
 					case ch <- time.Now():
 					default:
@@ -404,15 +479,18 @@ func (it *InterceptTUN) Write(bufs [][]byte, offset int) (int, error) {
 		}
 
 		// 4. Normal packet destined to local OS.
-		out := make([]byte, interceptTunnelOffset+len(pkt))
-		copy(out[interceptTunnelOffset:], pkt)
-		deliver = append(deliver, out)
+		if deliver != nil {
+			deliver = append(deliver, buf)
+		}
 	}
 
+	if deliver == nil {
+		return it.inner.Write(bufs, offset)
+	}
 	if len(deliver) == 0 {
 		return handled, nil
 	}
-	n, err := it.inner.Write(deliver, interceptTunnelOffset)
+	n, err := it.inner.Write(deliver, offset)
 	return handled + n, err
 }
 
@@ -422,7 +500,7 @@ func (it *InterceptTUN) Name() (string, error) { return it.inner.Name() }
 
 func (it *InterceptTUN) Events() <-chan tun.Event { return it.inner.Events() }
 
-func (it *InterceptTUN) BatchSize() int { return 1 }
+func (it *InterceptTUN) BatchSize() int { return interceptBatchSize }
 
 func (it *InterceptTUN) Close() error {
 	it.closeInternal()

@@ -31,15 +31,21 @@ func enableUDPPathInfo(conn *net.UDPConn) error {
 }
 
 func readUDPPacket(conn *net.UDPConn, b, oob []byte) (int, *net.UDPAddr, udpPacketPath, error) {
-	n, oobn, _, src, err := conn.ReadMsgUDP(b, oob)
+	n, oobn, flags, src, err := conn.ReadMsgUDP(b, oob)
 	if err != nil {
 		return n, src, udpPacketPath{}, err
+	}
+	if flags&unix.MSG_TRUNC != 0 {
+		return 0, nil, udpPacketPath{}, errTruncatedUDP
 	}
 	return n, src, parseUDPPathInfo(oob[:oobn], src), nil
 }
 
 func writeUDPPacket(conn *net.UDPConn, b []byte, dst *net.UDPAddr, path udpPacketPath) (int, error) {
-	oob := udpPathControlMessage(dst, path)
+	return writeUDPPacketOOB(conn, b, dst, udpPathControlMessage(dst, path))
+}
+
+func writeUDPPacketOOB(conn *net.UDPConn, b []byte, dst *net.UDPAddr, oob []byte) (int, error) {
 	if len(oob) == 0 {
 		return conn.WriteToUDP(b, dst)
 	}

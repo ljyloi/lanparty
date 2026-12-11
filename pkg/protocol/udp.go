@@ -75,9 +75,11 @@ func ClassifyPacket(b []byte) PacketKind {
 		}
 	}
 
-	// 2. RFC 5389 STUN frames: top 2 bits of byte 0 are 00, length >= 20, magic cookie matches.
-	if len(b) >= 20 && (b[0]&0xC0) == 0x00 {
-		if binary.BigEndian.Uint32(b[4:8]) == STUNMagicCookie {
+	// 2. RFC 5389 STUN frames: top 2 bits of byte 0 are 00, length >= 20, magic cookie matches,
+	// and the 16-bit STUN body length is 4-byte aligned and matches len(b)-20.
+	if len(b) >= 20 && (b[0]&0xC0) == 0x00 && binary.BigEndian.Uint32(b[4:8]) == STUNMagicCookie {
+		stunLen := int(binary.BigEndian.Uint16(b[2:4]))
+		if stunLen%4 == 0 && 20+stunLen == len(b) {
 			return PacketSTUN
 		}
 	}

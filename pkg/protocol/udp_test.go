@@ -32,6 +32,24 @@ func TestClassifyPacket(t *testing.T) {
 	ping := EncodePunchFrame(PunchFrame{IsPong: false, Nonce: 42})
 	pong := EncodePunchFrame(PunchFrame{IsPong: true, Nonce: 42})
 
+	// STUN with 8-byte attribute body (28 bytes total, 4-byte aligned)
+	stunWithAttr := make([]byte, 28)
+	stunWithAttr[0], stunWithAttr[1] = 0x00, 0x01
+	binary.BigEndian.PutUint16(stunWithAttr[2:4], 8)
+	binary.BigEndian.PutUint32(stunWithAttr[4:8], STUNMagicCookie)
+
+	// Invalid STUN: mismatched body length (claims 8 bytes but total is 20)
+	stunBadLen := make([]byte, 20)
+	stunBadLen[0], stunBadLen[1] = 0x00, 0x01
+	binary.BigEndian.PutUint16(stunBadLen[2:4], 8)
+	binary.BigEndian.PutUint32(stunBadLen[4:8], STUNMagicCookie)
+
+	// Invalid STUN: non-4-byte aligned body length
+	stunUnaligned := make([]byte, 22)
+	stunUnaligned[0], stunUnaligned[1] = 0x00, 0x01
+	binary.BigEndian.PutUint16(stunUnaligned[2:4], 2)
+	binary.BigEndian.PutUint32(stunUnaligned[4:8], STUNMagicCookie)
+
 	cases := []struct {
 		name string
 		data []byte
@@ -39,6 +57,9 @@ func TestClassifyPacket(t *testing.T) {
 	}{
 		{"stun_request", stunReq, PacketSTUN},
 		{"stun_response_disambiguation", stunResp, PacketSTUN},
+		{"stun_with_attributes", stunWithAttr, PacketSTUN},
+		{"stun_bad_length", stunBadLen, PacketUnknown},
+		{"stun_unaligned_length", stunUnaligned, PacketUnknown},
 		{"wireguard_initiation", wgInit, PacketWireGuard},
 		{"wireguard_transport", wgData, PacketWireGuard},
 		{"relay_data", relay, PacketRelayData},

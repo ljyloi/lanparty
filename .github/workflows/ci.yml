@@ -121,11 +121,14 @@ jobs:
         shell: pwsh
         run: |
           go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Windows portable zips and Setup installer
         shell: pwsh
         run: |
           .\deploy\windows\package-windows.ps1 -Version "v0.0.0-ci" -Commit "$($env:GITHUB_SHA.Substring(0,7))" -OutDir "dist"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path "dist\LANParty-Setup-windows-amd64.exe")) { throw "Setup installer missing" }
           if (-not (Test-Path "dist\lanparty-gui-windows-amd64.zip")) { throw "Portable GUI zip missing" }

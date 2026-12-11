@@ -104,6 +104,9 @@ func main() {
 		return
 	}
 
+	if gamePort > 65535 {
+		log.Fatalf("invalid -game-port %d: must be between 0 and 65535", gamePort)
+	}
 	cfg.Role = protocol.Role(role)
 	cfg.GamePort = uint16(gamePort)
 

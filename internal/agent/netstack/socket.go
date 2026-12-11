@@ -26,7 +26,10 @@ type ttlUDPConn interface {
 	WriteToUDPWithTTL(b []byte, addr *net.UDPAddr, ttl int) (int, error)
 }
 
+const clientUDPSocketBufBytes = 4 << 20 // 4 MiB socket buffers for bursty LAN game traffic
+
 // PacketHandler receives classified non-WireGuard or WireGuard packets from the socket mux.
+// Implementations must not retain payload after returning, as the underlying buffer is reused.
 type PacketHandler func(kind protocol.PacketKind, src *net.UDPAddr, payload []byte)
 
 // DualStackMux maintains one dedicated udp4 socket and one dedicated udp6 socket.
@@ -51,6 +54,8 @@ func ListenDualStack(v4Addr, v6Addr string) (*DualStackMux, error) {
 		if err != nil {
 			return nil, fmt.Errorf("listen udp4 %q: %w", v4Addr, err)
 		}
+		_ = conn.SetReadBuffer(clientUDPSocketBufBytes)
+		_ = conn.SetWriteBuffer(clientUDPSocketBufBytes)
 		mux.v4Conn = conn
 	}
 
@@ -62,6 +67,8 @@ func ListenDualStack(v4Addr, v6Addr string) (*DualStackMux, error) {
 		}
 		// IPv6 is best-effort: hosts without IPv6 stack still work via IPv4 / Relay.
 		if conn, err := net.ListenUDP("udp6", addr); err == nil {
+			_ = conn.SetReadBuffer(clientUDPSocketBufBytes)
+			_ = conn.SetWriteBuffer(clientUDPSocketBufBytes)
 			mux.v6Conn = conn
 		}
 	}
@@ -178,7 +185,7 @@ func (m *DualStackMux) RunDispatch(ctx context.Context, handler PacketHandler) {
 }
 
 func dispatchLoop(ctx context.Context, conn udpConn, handler PacketHandler) {
-	buf := make([]byte, 2048)
+	buf := make([]byte, 4096)
 	for {
 		n, src, err := conn.ReadFromUDP(buf)
 		if err != nil {
@@ -187,9 +194,8 @@ func dispatchLoop(ctx context.Context, conn udpConn, handler PacketHandler) {
 			}
 			continue
 		}
-		pkt := make([]byte, n)
-		copy(pkt, buf[:n])
-		if handler != nil {
+		if handler != nil && n > 0 {
+			pkt := buf[:n]
 			handler(protocol.ClassifyPacket(pkt), src, pkt)
 		}
 	}
