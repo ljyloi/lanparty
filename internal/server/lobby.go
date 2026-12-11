@@ -29,6 +29,8 @@ var (
 // Member represents a connected participant inside a room.
 type Member struct {
 	PeerID         uint64
+	RoomID         uint64
+	ConnID         uint64
 	PlayerName     string
 	Role           protocol.Role
 	VirtualIP      string
@@ -52,6 +54,7 @@ func cloneMember(m *Member) *Member {
 
 // Room holds the live star-topology state for a game session.
 type Room struct {
+	ID         uint64
 	Code       string
 	Game       string
 	Title      string
@@ -71,6 +74,8 @@ type Lobby struct {
 	mu          sync.RWMutex
 	groupSecret string
 	maxPlayers  int
+	nextRoomID  uint64
+	nextConnID  uint64
 	rooms       map[string]*Room
 }
 
@@ -114,8 +119,14 @@ func (l *Lobby) JoinOrResume(req protocol.JoinRoomRequest) (*Member, []*Member, 
 		if _, exists := l.rooms[req.RoomCode]; exists {
 			return nil, nil, false, ErrRoomExists
 		}
+		l.nextRoomID++
+		roomID := l.nextRoomID
+		l.nextConnID++
+		connID := l.nextConnID
 		member := &Member{
 			PeerID:      randomUint64(),
+			RoomID:      roomID,
+			ConnID:      connID,
 			PlayerName:  req.PlayerName,
 			Role:        protocol.RoleHost,
 			VirtualIP:   DefaultHostIP,
@@ -126,6 +137,7 @@ func (l *Lobby) JoinOrResume(req protocol.JoinRoomRequest) (*Member, []*Member, 
 			JoinedAt:    time.Now(),
 		}
 		room := &Room{
+			ID:         roomID,
 			Code:       req.RoomCode,
 			Game:       req.Game,
 			Title:      req.Title,
@@ -163,8 +175,11 @@ func (l *Lobby) JoinOrResume(req protocol.JoinRoomRequest) (*Member, []*Member, 
 		}
 		room.UsedIPs[octet] = true
 
+		l.nextConnID++
 		member := &Member{
 			PeerID:      randomUint64(),
+			RoomID:      room.ID,
+			ConnID:      l.nextConnID,
 			PlayerName:  req.PlayerName,
 			Role:        protocol.RoleGuest,
 			VirtualIP:   fmt.Sprintf("10.10.0.%d", octet),
@@ -212,6 +227,9 @@ func (l *Lobby) resumeLocked(req protocol.JoinRoomRequest) (*Member, []*Member, 
 		return nil, nil, false, ErrInvalidResumeToken
 	}
 
+	l.nextConnID++
+	matched.ConnID = l.nextConnID
+	matched.RoomID = room.ID
 	matched.Disconnected = false
 	matched.DisconnectedAt = time.Time{}
 	matched.DisconnectGen++
@@ -275,6 +293,12 @@ func (l *Lobby) UpdateEndpoints(roomCode string, peerID uint64, eps protocol.End
 // MarkDisconnected marks a room member as temporarily disconnected during the reconnect grace period.
 // The returned generation token prevents stale timers from evicting a member who already reconnected.
 func (l *Lobby) MarkDisconnected(roomCode string, peerID uint64) (gen uint64, ok bool) {
+	return l.MarkDisconnectedForConn(roomCode, peerID, 0)
+}
+
+// MarkDisconnectedForConn marks a member disconnected only when connID is 0 or matches the
+// member's current active ConnID, preventing a stale WebSocket teardown from evicting a resumed peer.
+func (l *Lobby) MarkDisconnectedForConn(roomCode string, peerID, connID uint64) (gen uint64, ok bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -286,6 +310,9 @@ func (l *Lobby) MarkDisconnected(roomCode string, peerID uint64) (gen uint64, ok
 	if !found {
 		return 0, false
 	}
+	if connID != 0 && member.ConnID != connID {
+		return 0, false
+	}
 	member.Disconnected = true
 	member.DisconnectedAt = time.Now()
 	member.DisconnectGen++
@@ -294,16 +321,23 @@ func (l *Lobby) MarkDisconnected(roomCode string, peerID uint64) (gen uint64, ok
 
 // ExpireDisconnected removes a member only if they are still disconnected with the matching generation.
 func (l *Lobby) ExpireDisconnected(roomCode string, peerID uint64, expectedGen uint64) (left *Member, roomClosed bool) {
+	left, _, roomClosed = l.ExpireDisconnectedDetailed(roomCode, peerID, expectedGen)
+	return left, roomClosed
+}
+
+// ExpireDisconnectedDetailed removes a timed-out disconnected member and returns the exact
+// peer IDs evicted (all members of that RoomID when roomClosed is true).
+func (l *Lobby) ExpireDisconnectedDetailed(roomCode string, peerID uint64, expectedGen uint64) (left *Member, evictedPeerIDs []uint64, roomClosed bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	room, exists := l.rooms[roomCode]
 	if !exists {
-		return nil, false
+		return nil, nil, false
 	}
 	member, ok := room.Members[peerID]
 	if !ok || !member.Disconnected || member.DisconnectGen != expectedGen {
-		return nil, false
+		return nil, nil, false
 	}
 	return l.removeMemberLocked(roomCode, room, member)
 }
@@ -311,25 +345,39 @@ func (l *Lobby) ExpireDisconnected(roomCode string, peerID uint64, expectedGen u
 // Leave removes a member from a room. If the leaving member is the host,
 // the entire room is destroyed and roomClosed is returned as true.
 func (l *Lobby) Leave(roomCode string, peerID uint64) (left *Member, roomClosed bool) {
+	left, _, roomClosed = l.LeaveForConn(roomCode, peerID, 0)
+	return left, roomClosed
+}
+
+// LeaveForConn removes a member only when connID is 0 or matches the member's current active ConnID,
+// returning the exact peer IDs evicted so teardown cannot touch a newly recreated room.
+func (l *Lobby) LeaveForConn(roomCode string, peerID, connID uint64) (left *Member, evictedPeerIDs []uint64, roomClosed bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	room, exists := l.rooms[roomCode]
 	if !exists {
-		return nil, false
+		return nil, nil, false
 	}
 	member, ok := room.Members[peerID]
 	if !ok {
-		return nil, false
+		return nil, nil, false
+	}
+	if connID != 0 && member.ConnID != connID {
+		return nil, nil, false
 	}
 	return l.removeMemberLocked(roomCode, room, member)
 }
 
-func (l *Lobby) removeMemberLocked(roomCode string, room *Room, member *Member) (left *Member, roomClosed bool) {
+func (l *Lobby) removeMemberLocked(roomCode string, room *Room, member *Member) (left *Member, evictedPeerIDs []uint64, roomClosed bool) {
 	snapshot := cloneMember(member)
 	if member.Role == protocol.RoleHost {
+		evictedPeerIDs = make([]uint64, 0, len(room.Members))
+		for pid := range room.Members {
+			evictedPeerIDs = append(evictedPeerIDs, pid)
+		}
 		delete(l.rooms, roomCode)
-		return snapshot, true
+		return snapshot, evictedPeerIDs, true
 	}
 
 	delete(room.Members, member.PeerID)
@@ -338,9 +386,9 @@ func (l *Lobby) removeMemberLocked(roomCode string, room *Room, member *Member) 
 	}
 	if len(room.Members) == 0 {
 		delete(l.rooms, roomCode)
-		return snapshot, true
+		return snapshot, []uint64{member.PeerID}, true
 	}
-	return snapshot, false
+	return snapshot, []uint64{member.PeerID}, false
 }
 
 // RoomRoster returns a deterministic snapshot of all participants in the specified room.

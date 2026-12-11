@@ -91,16 +91,29 @@ func parseDarwinIPv4Destination(dest string) (netip.Prefix, bool) {
 // subnet (excluding default routes and OpenVPN-style /1 split-default routes).
 func checkDarwinRouteTableConflicts(netstatOutput string, subnet netip.Prefix, ownIface string) error {
 	subnet = subnet.Masked()
+	netifCol := 3 // macOS 13+ default: Destination Gateway Flags Netif
 	for _, rawLine := range strings.Split(netstatOutput, "\n") {
 		fields := strings.Fields(rawLine)
 		if len(fields) < 4 {
 			continue
 		}
 		dest := fields[0]
-		if dest == "Destination" || dest == "Routing" || dest == "Internet:" || dest == "Internet6:" {
+		if dest == "Destination" {
+			for i, col := range fields {
+				if col == "Netif" {
+					netifCol = i
+					break
+				}
+			}
 			continue
 		}
-		iface := fields[3]
+		if dest == "Routing" || dest == "Internet:" || dest == "Internet6:" {
+			continue
+		}
+		if len(fields) <= netifCol {
+			continue
+		}
+		iface := fields[netifCol]
 		if ownIface != "" && iface == ownIface {
 			continue
 		}

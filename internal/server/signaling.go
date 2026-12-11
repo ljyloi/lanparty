@@ -31,6 +31,8 @@ type wsClient struct {
 	writeMu  sync.Mutex
 	mu       sync.RWMutex
 	roomCode string
+	roomID   uint64
+	connID   uint64
 	peerID   uint64
 	role     protocol.Role
 	virtIP   string
@@ -60,33 +62,39 @@ func (c *wsClient) sendError(code, msg string) {
 }
 
 type signalingHub struct {
-	mu      sync.RWMutex
-	clients map[uint64]*wsClient            // peerID -> client
-	rooms   map[string]map[uint64]*wsClient // roomCode -> peerID -> client
-	hosts   map[string]*wsClient            // roomCode -> host client
+	mu          sync.RWMutex
+	clients     map[uint64]*wsClient            // peerID -> client
+	peerRoomID  map[uint64]uint64               // peerID -> RoomID
+	rooms       map[string]map[uint64]*wsClient // roomCode -> peerID -> client
+	hosts       map[string]*wsClient            // roomCode -> host client
+	hostRoomIDs map[string]uint64               // roomCode -> host's RoomID
 }
 
 func newSignalingHub() *signalingHub {
 	return &signalingHub{
-		clients: make(map[uint64]*wsClient),
-		rooms:   make(map[string]map[uint64]*wsClient),
-		hosts:   make(map[string]*wsClient),
+		clients:     make(map[uint64]*wsClient),
+		peerRoomID:  make(map[uint64]uint64),
+		rooms:       make(map[string]map[uint64]*wsClient),
+		hosts:       make(map[string]*wsClient),
+		hostRoomIDs: make(map[string]uint64),
 	}
 }
 
-func (h *signalingHub) register(roomCode string, peerID uint64, role protocol.Role, c *wsClient) (replaced *wsClient) {
+func (h *signalingHub) register(roomCode string, roomID, peerID uint64, role protocol.Role, c *wsClient) (replaced *wsClient) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if prev, ok := h.clients[peerID]; ok && prev != c {
 		replaced = prev
 	}
 	h.clients[peerID] = c
+	h.peerRoomID[peerID] = roomID
 	if h.rooms[roomCode] == nil {
 		h.rooms[roomCode] = make(map[uint64]*wsClient)
 	}
 	h.rooms[roomCode][peerID] = c
 	if role == protocol.RoleHost {
 		h.hosts[roomCode] = c
+		h.hostRoomIDs[roomCode] = roomID
 	}
 	return replaced
 }
@@ -96,6 +104,7 @@ func (h *signalingHub) detachClient(roomCode string, peerID uint64, c *wsClient)
 	defer h.mu.Unlock()
 	if h.clients[peerID] == c {
 		delete(h.clients, peerID)
+		delete(h.peerRoomID, peerID)
 	}
 	if members := h.rooms[roomCode]; members != nil && members[peerID] == c {
 		delete(members, peerID)
@@ -105,33 +114,55 @@ func (h *signalingHub) detachClient(roomCode string, peerID uint64, c *wsClient)
 	}
 	if h.hosts[roomCode] == c {
 		delete(h.hosts, roomCode)
+		delete(h.hostRoomIDs, roomCode)
 	}
 }
 
-func (h *signalingHub) unregister(roomCode string, peerID uint64, roomClosed bool) (host *wsClient, others []*wsClient) {
+func (h *signalingHub) unregisterPeers(roomCode string, roomID, leavingPeerID uint64, evictedPeerIDs []uint64, roomClosed bool) (host *wsClient, others []*wsClient) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	delete(h.clients, peerID)
+	evictSet := make(map[uint64]struct{}, len(evictedPeerIDs)+1)
+	for _, pid := range evictedPeerIDs {
+		evictSet[pid] = struct{}{}
+	}
+	evictSet[leavingPeerID] = struct{}{}
+
 	members := h.rooms[roomCode]
-	if members != nil {
-		delete(members, peerID)
+	for pid := range evictSet {
+		if rid, ok := h.peerRoomID[pid]; ok && roomID != 0 && rid != roomID {
+			continue
+		}
+		if cl, ok := h.clients[pid]; ok {
+			if roomClosed && pid != leavingPeerID {
+				others = append(others, cl)
+			}
+			delete(h.clients, pid)
+			delete(h.peerRoomID, pid)
+		}
+		if members != nil {
+			delete(members, pid)
+		}
+	}
+
+	if members != nil && len(members) == 0 {
+		delete(h.rooms, roomCode)
 	}
 
 	if roomClosed {
-		for pid, cl := range members {
-			others = append(others, cl)
-			delete(h.clients, pid)
+		if h.hostRoomIDs[roomCode] == roomID || roomID == 0 {
+			delete(h.hosts, roomCode)
+			delete(h.hostRoomIDs, roomCode)
 		}
-		delete(h.rooms, roomCode)
-		delete(h.hosts, roomCode)
 		return nil, others
 	}
 
-	host = h.hosts[roomCode]
-	if len(members) == 0 {
-		delete(h.rooms, roomCode)
-		delete(h.hosts, roomCode)
+	if h.hostRoomIDs[roomCode] == roomID || roomID == 0 {
+		host = h.hosts[roomCode]
+		if len(h.rooms[roomCode]) == 0 {
+			delete(h.hosts, roomCode)
+			delete(h.hostRoomIDs, roomCode)
+		}
 	}
 	return host, nil
 }
@@ -260,6 +291,8 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 
 	client.mu.Lock()
 	client.roomCode = req.RoomCode
+	client.roomID = member.RoomID
+	client.connID = member.ConnID
 	client.peerID = member.PeerID
 	client.role = member.Role
 	client.virtIP = member.VirtualIP
@@ -313,7 +346,7 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 	// Register into hub and send room_joined under client.writeMu so no concurrent
 	// room_roster / peer_sync broadcast can overtake room_joined on the wire.
 	client.writeMu.Lock()
-	replaced := s.hub.register(req.RoomCode, member.PeerID, member.Role, client)
+	replaced := s.hub.register(req.RoomCode, member.RoomID, member.PeerID, member.Role, client)
 	sendErr := client.writeRawLocked(joinedFrame)
 	client.writeMu.Unlock()
 
@@ -321,6 +354,8 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 		replaced.mu.Lock()
 		if replaced.roomCode == req.RoomCode && replaced.peerID == member.PeerID {
 			replaced.roomCode = ""
+			replaced.roomID = 0
+			replaced.connID = 0
 			replaced.peerID = 0
 		}
 		replaced.mu.Unlock()
@@ -376,10 +411,14 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 func (s *Server) cleanupClient(client *wsClient, immediate bool) {
 	client.mu.Lock()
 	roomCode := client.roomCode
+	roomID := client.roomID
+	connID := client.connID
 	peerID := client.peerID
 	virtIP := client.virtIP
 	wgPubKey := client.wgPubKey
 	client.roomCode = ""
+	client.roomID = 0
+	client.connID = 0
 	client.peerID = 0
 	client.mu.Unlock()
 
@@ -388,12 +427,12 @@ func (s *Server) cleanupClient(client *wsClient, immediate bool) {
 	}
 
 	if immediate || s.cfg.ReconnectGrace <= 0 {
-		s.finalizeLeave(roomCode, peerID, virtIP, wgPubKey, false, 0)
+		s.finalizeLeave(roomCode, roomID, connID, peerID, virtIP, wgPubKey, false, 0)
 		return
 	}
 
 	s.hub.detachClient(roomCode, peerID, client)
-	gen, ok := s.lobby.MarkDisconnected(roomCode, peerID)
+	gen, ok := s.lobby.MarkDisconnectedForConn(roomCode, peerID, connID)
 	if !ok {
 		return
 	}
@@ -404,31 +443,35 @@ func (s *Server) cleanupClient(client *wsClient, immediate bool) {
 		grace, roomCode, peerID, virtIP)
 
 	time.AfterFunc(grace, func() {
-		s.finalizeLeave(roomCode, peerID, virtIP, wgPubKey, true, gen)
+		s.finalizeLeave(roomCode, roomID, connID, peerID, virtIP, wgPubKey, true, gen)
 	})
 }
 
-func (s *Server) finalizeLeave(roomCode string, peerID uint64, virtIP, wgPubKey string, fromGrace bool, expectedGen uint64) {
+func (s *Server) finalizeLeave(roomCode string, roomID, connID, peerID uint64, virtIP, wgPubKey string, fromGrace bool, expectedGen uint64) {
 	var (
-		left       *Member
-		roomClosed bool
+		left           *Member
+		evictedPeerIDs []uint64
+		roomClosed     bool
 	)
 	if fromGrace {
-		left, roomClosed = s.lobby.ExpireDisconnected(roomCode, peerID, expectedGen)
+		left, evictedPeerIDs, roomClosed = s.lobby.ExpireDisconnectedDetailed(roomCode, peerID, expectedGen)
 	} else {
-		left, roomClosed = s.lobby.Leave(roomCode, peerID)
+		left, evictedPeerIDs, roomClosed = s.lobby.LeaveForConn(roomCode, peerID, connID)
 	}
 	if left == nil {
 		return
 	}
+	if left.RoomID != 0 {
+		roomID = left.RoomID
+	}
 
 	if roomClosed {
-		s.relay.UnregisterRoom(roomCode)
+		s.relay.UnregisterPeers(evictedPeerIDs)
 	} else {
 		s.relay.UnregisterSession(peerID)
 	}
 
-	host, others := s.hub.unregister(roomCode, peerID, roomClosed)
+	host, others := s.hub.unregisterPeers(roomCode, roomID, peerID, evictedPeerIDs, roomClosed)
 
 	leftEvt := protocol.PeerLeftEvent{
 		RoomCode:   roomCode,
@@ -441,8 +484,10 @@ func (s *Server) finalizeLeave(roomCode string, peerID uint64, virtIP, wgPubKey 
 	if roomClosed {
 		for _, cl := range others {
 			cl.mu.Lock()
-			if cl.roomCode == roomCode {
+			if cl.roomCode == roomCode && (roomID == 0 || cl.roomID == roomID) {
 				cl.roomCode = ""
+				cl.roomID = 0
+				cl.connID = 0
 				cl.peerID = 0
 			}
 			cl.mu.Unlock()

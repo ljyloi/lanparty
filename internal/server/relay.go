@@ -106,6 +106,9 @@ func (r *RelayServer) Stats() RelayStats {
 func (r *RelayServer) RegisterSession(roomCode string, peerID, token uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if old, ok := r.byPeerID[peerID]; ok && old.SessionToken != token {
+		delete(r.byToken, old.SessionToken)
+	}
 	sess := &RelaySession{
 		PeerID:       peerID,
 		SessionToken: token,
@@ -120,8 +123,11 @@ func (r *RelayServer) RegisterSession(roomCode string, peerID, token uint64) {
 func (r *RelayServer) EnsureSession(roomCode string, peerID, token uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if existing, ok := r.byPeerID[peerID]; ok && existing.SessionToken == token && existing.RoomCode == roomCode {
-		return
+	if existing, ok := r.byPeerID[peerID]; ok {
+		if existing.SessionToken == token && existing.RoomCode == roomCode {
+			return
+		}
+		delete(r.byToken, existing.SessionToken)
 	}
 	sess := &RelaySession{
 		PeerID:       peerID,
@@ -139,6 +145,22 @@ func (r *RelayServer) UnregisterSession(peerID uint64) {
 	if sess, ok := r.byPeerID[peerID]; ok {
 		delete(r.byToken, sess.SessionToken)
 		delete(r.byPeerID, peerID)
+	}
+}
+
+// UnregisterPeers revokes relay access only for the specified peer IDs, preventing
+// a closing room teardown from wiping sessions belonging to a newly recreated room.
+func (r *RelayServer) UnregisterPeers(peerIDs []uint64) {
+	if len(peerIDs) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, peerID := range peerIDs {
+		if sess, ok := r.byPeerID[peerID]; ok {
+			delete(r.byToken, sess.SessionToken)
+			delete(r.byPeerID, peerID)
+		}
 	}
 }
 

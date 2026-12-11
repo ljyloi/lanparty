@@ -97,17 +97,29 @@ func WrapBroadcastPacket(srcIP, dstIP net.IP, innerBroadcast []byte) ([]byte, bo
 // UnwrapBroadcastPacket checks whether an inbound WireGuard packet is an encapsulated
 // LANParty broadcast frame destined for localIP and extracts the original IPv4 broadcast/multicast packet.
 func UnwrapBroadcastPacket(pkt []byte, localIP net.IP) ([]byte, bool) {
-	if len(pkt) < 20+8+broadcastMagicSize+20 || (pkt[0]>>4) != 4 {
+	return UnwrapBroadcastPacketWithSubnet(pkt, localIP, nil)
+}
+
+// UnwrapBroadcastPacketWithSubnet validates and extracts an encapsulated LANParty broadcast/multicast
+// UDP IPv4 frame, verifying that the inner packet is non-fragmented UDP, matches the cryptographically
+// authenticated outer source IP, and targets a broadcast or multicast destination.
+func UnwrapBroadcastPacketWithSubnet(pkt []byte, localIP net.IP, subnet *net.IPNet) ([]byte, bool) {
+	if len(pkt) < 20+8+broadcastMagicSize+28 || (pkt[0]>>4) != 4 {
+		return nil, false
+	}
+	// Reject fragmented outer IPv4 packets.
+	if pkt[6]&0x3f != 0 || pkt[7] != 0 {
 		return nil, false
 	}
 	ihl := int(pkt[0]&0x0f) * 4
-	if ihl < 20 || len(pkt) < ihl+8+broadcastMagicSize+20 {
+	if ihl < 20 || len(pkt) < ihl+8+broadcastMagicSize+28 {
 		return nil, false
 	}
 	// Must be UDP destined to localIP:BroadcastTunnelPort.
 	if pkt[9] != 17 {
 		return nil, false
 	}
+	outerSrc := net.IP(pkt[12:16])
 	if localIP != nil && !net.IP(pkt[16:20]).Equal(localIP.To4()) {
 		return nil, false
 	}
@@ -117,7 +129,7 @@ func UnwrapBroadcastPacket(pkt []byte, localIP net.IP) ([]byte, bool) {
 	}
 
 	udpLen := int(binary.BigEndian.Uint16(pkt[ihl+4 : ihl+6]))
-	if udpLen < 8+broadcastMagicSize+20 || ihl+udpLen > len(pkt) {
+	if udpLen < 8+broadcastMagicSize+28 || ihl+udpLen > len(pkt) {
 		return nil, false
 	}
 
@@ -129,7 +141,32 @@ func UnwrapBroadcastPacket(pkt []byte, localIP net.IP) ([]byte, bool) {
 
 	inner := make([]byte, len(payload)-broadcastMagicSize)
 	copy(inner, payload[broadcastMagicSize:])
-	if len(inner) < 20 || (inner[0]>>4) != 4 {
+	if len(inner) < 28 || (inner[0]>>4) != 4 {
+		return nil, false
+	}
+	// Reject fragmented inner IPv4 packets and mismatched total length.
+	if inner[6]&0x3f != 0 || inner[7] != 0 {
+		return nil, false
+	}
+	innerIHL := int(inner[0]&0x0f) * 4
+	innerTotalLen := int(binary.BigEndian.Uint16(inner[2:4]))
+	if innerIHL < 20 || innerTotalLen != len(inner) || innerTotalLen < innerIHL+8 {
+		return nil, false
+	}
+	// Inner packet must be UDP (proto 17) targeting broadcast/multicast.
+	if inner[9] != 17 {
+		return nil, false
+	}
+	innerSrc := net.IP(inner[12:16])
+	innerDst := net.IP(inner[16:20])
+	// Prevent WireGuard AllowedIPs spoofing: inner source must match authenticated outer source.
+	if !innerSrc.Equal(outerSrc) {
+		return nil, false
+	}
+	if localIP != nil && innerSrc.Equal(localIP.To4()) {
+		return nil, false
+	}
+	if !isBroadcastOrMulticast(innerDst, subnet) {
 		return nil, false
 	}
 	return inner, true
