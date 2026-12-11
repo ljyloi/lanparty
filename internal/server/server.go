@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ljyloi/lanparty/pkg/protocol"
@@ -24,18 +26,34 @@ type Server struct {
 	relay     *RelayServer
 	echo2     *RelayServer // optional secondary UDP Echo port for dual-port symmetric NAT detection
 	hub       *signalingHub
+
+	activeWS atomic.Int64
+
+	timersMu    sync.Mutex
+	nextTimerID uint64
+	graceTimers map[uint64]*time.Timer
+	stopping    bool
 }
 
 // New creates a configured Server instance.
 func New(cfg Config) *Server {
+	if cfg.MaxRooms <= 0 {
+		cfg.MaxRooms = DefaultMaxRooms
+	}
+	if cfg.MaxWSConns <= 0 {
+		cfg.MaxWSConns = DefaultMaxWSConns
+	}
 	relay := NewRelayServer(cfg.UDPAddr)
 	relay.SetLimits(cfg.RelayMaxPPS, cfg.RelayMaxBytesPerSec)
+	lobby := NewLobby(cfg.GroupSecret, cfg.MaxPlayers)
+	lobby.SetMaxRooms(cfg.MaxRooms)
 	return &Server{
-		cfg:       cfg,
-		startedAt: time.Now(),
-		lobby:     NewLobby(cfg.GroupSecret, cfg.MaxPlayers),
-		relay:     relay,
-		hub:       newSignalingHub(),
+		cfg:         cfg,
+		startedAt:   time.Now(),
+		lobby:       lobby,
+		relay:       relay,
+		hub:         newSignalingHub(),
+		graceTimers: make(map[uint64]*time.Timer),
 	}
 }
 
@@ -72,6 +90,8 @@ func (s *Server) Start(ctx context.Context) (httpAddr, udpAddr string, done <-ch
 	httpSrv := &http.Server{
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 	useTLS := s.cfg.TLSCertFile != "" || s.cfg.TLSKeyFile != ""
 	if useTLS {
@@ -121,23 +141,31 @@ func (s *Server) Start(ctx context.Context) (httpAddr, udpAddr string, done <-ch
 		}
 	}
 
+	runCtx, cancelRun := context.WithCancel(ctx)
 	errCh := make(chan error, 2)
 	doneCh := make(chan error, 1)
+	var wg sync.WaitGroup
 
+	wg.Add(1)
 	go func() {
-		errCh <- s.relay.Serve(ctx, udpConn)
+		defer wg.Done()
+		errCh <- s.relay.Serve(runCtx, udpConn)
 	}()
 
 	if echo2Conn != nil {
 		echo2Srv := s.echo2
+		wg.Add(1)
 		go func() {
-			if err := echo2Srv.Serve(ctx, echo2Conn); err != nil {
+			defer wg.Done()
+			if err := echo2Srv.Serve(runCtx, echo2Conn); err != nil {
 				log.Printf("[echo2] stopped: %v", err)
 			}
 		}()
 	}
 
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		var err error
 		if useTLS {
 			log.Printf("[signaling] listening on HTTPS %s", httpLn.Addr())
@@ -153,18 +181,55 @@ func (s *Server) Start(ctx context.Context) (httpAddr, udpAddr string, done <-ch
 	}()
 
 	go func() {
+		var retErr error
 		select {
 		case <-ctx.Done():
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = httpSrv.Shutdown(shutdownCtx)
-			doneCh <- nil
-		case err := <-errCh:
-			doneCh <- err
+		case retErr = <-errCh:
 		}
+		cancelRun()
+		s.stopGraceTimers()
+		s.hub.closeAll()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutdownCtx)
+		wg.Wait()
+		doneCh <- retErr
 	}()
 
 	return httpLn.Addr().String(), udpConn.LocalAddr().String(), doneCh, nil
+}
+
+func (s *Server) scheduleGraceTimer(d time.Duration, fn func()) {
+	s.timersMu.Lock()
+	if s.stopping {
+		s.timersMu.Unlock()
+		return
+	}
+	s.nextTimerID++
+	id := s.nextTimerID
+	var t *time.Timer
+	t = time.AfterFunc(d, func() {
+		s.timersMu.Lock()
+		delete(s.graceTimers, id)
+		stopping := s.stopping
+		s.timersMu.Unlock()
+		if stopping {
+			return
+		}
+		fn()
+	})
+	s.graceTimers[id] = t
+	s.timersMu.Unlock()
+}
+
+func (s *Server) stopGraceTimers() {
+	s.timersMu.Lock()
+	s.stopping = true
+	for id, t := range s.graceTimers {
+		t.Stop()
+		delete(s.graceTimers, id)
+	}
+	s.timersMu.Unlock()
 }
 
 // deriveEcho2Addr resolves the secondary UDP Echo listen address.

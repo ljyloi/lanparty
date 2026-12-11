@@ -134,6 +134,34 @@ func (p *PeerPathState) UpdateCandidate(kind PathKind, addr *net.UDPAddr, rtt ti
 	return &cp
 }
 
+// TouchCandidate refreshes a direct candidate's liveness timestamp on incoming data
+// packets without feeding synthetic duplicate RTT samples into the jitter estimator.
+func (p *PeerPathState) TouchCandidate(kind PathKind, addr *net.UDPAddr, now time.Time) *Candidate {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if c, ok := p.Candidates[kind]; ok && c != nil {
+		if addr != nil {
+			c.Addr = addr
+		}
+		c.LastSeen = now
+		c.Jitter = p.jitter
+	} else {
+		p.Candidates[kind] = &Candidate{
+			Kind:     kind,
+			Addr:     addr,
+			Jitter:   p.jitter,
+			LastSeen: now,
+		}
+	}
+	p.Active = p.selectBestLocked(now)
+	if p.Active == nil {
+		return nil
+	}
+	cp := *p.Active
+	return &cp
+}
+
 // SetRelayFallback registers a persistent VPS relay address that never expires on its own.
 func (p *PeerPathState) SetRelayFallback(addr *net.UDPAddr, now time.Time) *Candidate {
 	return p.UpdateCandidate(PathRelay, addr, 0, now)

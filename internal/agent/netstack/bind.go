@@ -93,14 +93,17 @@ type echoResult struct {
 }
 
 type peerEntry struct {
-	peerID       uint64
-	state        *PeerPathState
-	candidates   []*net.UDPAddr
-	lastNotified PathKind
-	lastStrategy protocol.PunchStrategy
-	directConn   udpConn
-	directRemote *net.UDPAddr
-	directCancel context.CancelFunc
+	peerID         uint64
+	state          *PeerPathState
+	candidates     []*net.UDPAddr
+	lastNotified   PathKind
+	lastStrategy   protocol.PunchStrategy
+	directConn     udpConn
+	directRemote   *net.UDPAddr
+	directCancel   context.CancelFunc
+	punchCancel    context.CancelFunc
+	punchSeq       uint64
+	symmetricPunch atomic.Bool
 
 	txBytes         atomic.Uint64
 	rxBytes         atomic.Uint64
@@ -148,8 +151,9 @@ type MagicBind struct {
 	recvCh       chan incomingWG
 	closedCh     chan struct{}
 
-	echoMu sync.Mutex
-	echoCh chan echoResult
+	probeMu sync.Mutex
+	echoMu  sync.Mutex
+	echoCh  chan echoResult
 
 	punchNonceMu sync.Mutex
 	punchNonces  map[punchNonceKey]time.Time
@@ -164,6 +168,7 @@ const (
 	punchNonceTTL       = 20 * time.Second
 	punchNoncePruneHigh = 2048
 	punchNonceHardCap   = 4096
+	maxPeerCandidates   = 16
 )
 
 // NewMagicBind creates a wireguard-go conn.Bind backed by DualStackMux.
@@ -332,6 +337,12 @@ func (b *MagicBind) ProbeEndpoints(ctx context.Context, probeTarget string) prot
 // ProbeEndpointsWithRelay discovers local/reflexive endpoints and concurrently measures
 // IPv4 and IPv6 UDP reachability to probeTarget to choose the optimal relay address.
 func (b *MagicBind) ProbeEndpointsWithRelay(ctx context.Context, probeTarget string) ProbeResult {
+	b.probeMu.Lock()
+	defer b.probeMu.Unlock()
+	return b.probeEndpointsWithRelayLocked(ctx, probeTarget)
+}
+
+func (b *MagicBind) probeEndpointsWithRelayLocked(ctx context.Context, probeTarget string) ProbeResult {
 	b.EnsureDispatch()
 
 	var result ProbeResult
@@ -428,6 +439,9 @@ func (b *MagicBind) ProbeEndpointsWithRelay(ctx context.Context, probeTarget str
 		case res := <-echoCh:
 			now := time.Now()
 			if res.fromV6 {
+				if v6Target == nil || !sameUDPAddr(res.src, v6Target) {
+					continue
+				}
 				if result.Endpoints.V6 == "" {
 					result.Endpoints.V6 = res.observed
 					if !sentV6.IsZero() {
@@ -435,6 +449,9 @@ func (b *MagicBind) ProbeEndpointsWithRelay(ctx context.Context, probeTarget str
 					}
 				}
 			} else {
+				if v4Target == nil || !sameUDPAddr(res.src, v4Target) {
+					continue
+				}
 				if result.Endpoints.V4 == "" {
 					result.Endpoints.V4 = res.observed
 					if !sentV4.IsZero() {
@@ -451,7 +468,10 @@ func (b *MagicBind) ProbeEndpointsWithRelay(ctx context.Context, probeTarget str
 // the exact same udp4 socket to echo2Target to classify IPv4 NAT behavior (Public vs
 // Cone vs Symmetric-Seq with stride vs Symmetric-Rand) and refresh Endpoints.V4 to the latest port.
 func (b *MagicBind) ProbeEndpointsWithEcho2(ctx context.Context, relayTarget, echo2Target string) ProbeResult {
-	result := b.ProbeEndpointsWithRelay(ctx, relayTarget)
+	b.probeMu.Lock()
+	defer b.probeMu.Unlock()
+
+	result := b.probeEndpointsWithRelayLocked(ctx, relayTarget)
 	v4Local := b.mux.V4LocalAddr()
 	if result.Endpoints.V4 == "" || v4Local == nil {
 		return result
@@ -506,7 +526,7 @@ func (b *MagicBind) ProbeEndpointsWithEcho2(ctx context.Context, relayTarget, ec
 		case <-retryTicker.C:
 			_ = b.mux.SendTo(echo2Addr, echoPkt)
 		case res := <-echoCh:
-			if res.fromV6 || res.src == nil || res.src.Port != echo2Addr.Port {
+			if res.fromV6 || !sameUDPAddr(res.src, echo2Addr) {
 				continue
 			}
 			p2Addr, err := ParseUDPAddr(res.observed)
@@ -609,10 +629,17 @@ func (b *MagicBind) RegisterPeer(peerID uint64, wgPubKey string, candidates []st
 		pe.state.SetRelayFallback(b.relayAddr, now)
 	}
 	if len(parsed) > 0 {
-		pe.candidates = mergeUDPAddrs(pe.candidates, parsed)
-		for _, addr := range parsed {
-			b.addrToPeer[addr.String()] = peerID
+		// Replace stale server-advertised candidates while preserving any currently
+		// active direct path or promoted Birthday socket so live traffic stays intact.
+		var keep []*net.UDPAddr
+		if active := pe.state.CurrentPathAt(now); active != nil && active.Kind.IsDirect() && active.Addr != nil {
+			keep = append(keep, active.Addr)
 		}
+		if pe.directRemote != nil {
+			keep = append(keep, pe.directRemote)
+		}
+		pe.candidates = appendCappedUDPAddrs(keep, parsed, maxPeerCandidates)
+		b.syncPeerAddrIndexLocked(peerID, pe.candidates)
 	}
 	b.mu.Unlock()
 }
@@ -622,15 +649,19 @@ func (b *MagicBind) RemovePeer(peerID uint64) {
 	b.mu.Lock()
 	pe := b.peers[peerID]
 	var (
-		dc     udpConn
-		cancel context.CancelFunc
+		dc          udpConn
+		cancel      context.CancelFunc
+		punchCancel context.CancelFunc
 	)
 	if pe != nil {
 		dc = pe.directConn
 		cancel = pe.directCancel
+		punchCancel = pe.punchCancel
 		pe.directConn = nil
 		pe.directRemote = nil
 		pe.directCancel = nil
+		pe.punchCancel = nil
+		pe.symmetricPunch.Store(false)
 	}
 	delete(b.peers, peerID)
 	for k, v := range b.addrToPeer {
@@ -640,6 +671,9 @@ func (b *MagicBind) RemovePeer(peerID uint64) {
 	}
 	b.mu.Unlock()
 
+	if punchCancel != nil {
+		punchCancel()
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -889,8 +923,8 @@ func (b *MagicBind) handlePunchPing(src *net.UDPAddr, payload []byte) {
 	pe, ok := b.peers[frame.SenderID]
 	needReciprocalPing := false
 	if ok {
-		b.addrToPeer[src.String()] = frame.SenderID
-		pe.candidates = mergeUDPAddrs(pe.candidates, []*net.UDPAddr{src})
+		pe.candidates = appendCappedUDPAddrs(pe.candidates, []*net.UDPAddr{cloneUDPAddr(src)}, maxPeerCandidates)
+		b.syncPeerAddrIndexLocked(frame.SenderID, pe.candidates)
 		active := pe.state.CurrentPath()
 		needReciprocalPing = active == nil || active.Kind == PathRelay
 	}
@@ -943,8 +977,8 @@ func (b *MagicBind) handlePunchPong(src *net.UDPAddr, payload []byte) {
 	b.mu.Lock()
 	pe, ok := b.peers[frame.SenderID]
 	if ok {
-		b.addrToPeer[src.String()] = frame.SenderID
-		pe.candidates = mergeUDPAddrs(pe.candidates, []*net.UDPAddr{src})
+		pe.candidates = appendCappedUDPAddrs(pe.candidates, []*net.UDPAddr{cloneUDPAddr(src)}, maxPeerCandidates)
+		b.syncPeerAddrIndexLocked(frame.SenderID, pe.candidates)
 	}
 	b.mu.Unlock()
 
@@ -970,13 +1004,10 @@ func (b *MagicBind) handleDirectWireGuard(src *net.UDPAddr, payload []byte) {
 		return
 	}
 
-	// Refresh direct path liveness whenever real WireGuard data arrives directly.
+	// Refresh direct path liveness whenever real WireGuard data arrives directly
+	// without feeding synthetic duplicate RTT samples into the jitter estimator.
 	if kind := ClassifyDirectAddr(src); kind.IsDirect() {
-		var prevRTT time.Duration
-		if cur := pe.state.CurrentPath(); cur != nil && cur.Kind == kind {
-			prevRTT = cur.RTT
-		}
-		active := pe.state.UpdateCandidate(kind, src, prevRTT, time.Now())
+		active := pe.state.TouchCandidate(kind, src, time.Now())
 		b.maybeNotifyPathChange(pe, active)
 	}
 
@@ -1052,8 +1083,8 @@ func (b *MagicBind) promoteDirectConn(peerID uint64, uc udpConn, remote *net.UDP
 	pe.directConn = uc
 	pe.directRemote = cloneUDPAddr(remote)
 	pe.directCancel = dCancel
-	b.addrToPeer[remote.String()] = peerID
-	pe.candidates = mergeUDPAddrs(pe.candidates, []*net.UDPAddr{cloneUDPAddr(remote)})
+	pe.candidates = appendCappedUDPAddrs(pe.candidates, []*net.UDPAddr{cloneUDPAddr(remote)}, maxPeerCandidates)
+	b.syncPeerAddrIndexLocked(peerID, pe.candidates)
 	b.mu.Unlock()
 
 	if oldCancel != nil {
@@ -1151,11 +1182,17 @@ func (b *MagicBind) probeAllPeers() {
 		return
 	}
 	for _, pid := range peerIDs {
-		b.sendPunchBurst(pid)
-
 		b.mu.RLock()
 		pe := b.peers[pid]
+		symActive := pe != nil && pe.symmetricPunch.Load()
 		b.mu.RUnlock()
+
+		// Avoid sending stray IPv4 probe packets while a symmetric NAT punch
+		// (Port-Predict / Birthday / Anti-Diagonal) is actively coordinating port steps.
+		if !symActive {
+			b.sendPunchBurst(pid)
+		}
+
 		if pe != nil {
 			active := pe.state.CurrentPath()
 			b.maybeNotifyPathChange(pe, active)
@@ -1221,6 +1258,11 @@ func (b *MagicBind) Close() error {
 	)
 	for _, pe := range b.peers {
 		hadDirect := pe.directConn != nil || pe.directCancel != nil
+		if pe.punchCancel != nil {
+			directCancels = append(directCancels, pe.punchCancel)
+			pe.punchCancel = nil
+		}
+		pe.symmetricPunch.Store(false)
 		if pe.directCancel != nil {
 			directCancels = append(directCancels, pe.directCancel)
 			pe.directCancel = nil
@@ -1357,12 +1399,37 @@ func (b *MagicBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	return nil
 }
 
+func (b *MagicBind) syncPeerAddrIndexLocked(peerID uint64, cands []*net.UDPAddr) {
+	for k, v := range b.addrToPeer {
+		if v == peerID {
+			delete(b.addrToPeer, k)
+		}
+	}
+	for _, addr := range cands {
+		if addr != nil {
+			b.addrToPeer[addr.String()] = peerID
+		}
+	}
+}
+
 func parseCandidates(raw []string) []*net.UDPAddr {
 	out := make([]*net.UDPAddr, 0, len(raw))
 	for _, s := range raw {
 		if addr, err := ParseUDPAddr(s); err == nil {
 			out = append(out, addr)
 		}
+	}
+	return out
+}
+
+func sameUDPAddr(a, b *net.UDPAddr) bool {
+	return a != nil && b != nil && a.Port == b.Port && a.IP.Equal(b.IP)
+}
+
+func appendCappedUDPAddrs(existing, added []*net.UDPAddr, maxLen int) []*net.UDPAddr {
+	out := mergeUDPAddrs(existing, added)
+	if maxLen > 0 && len(out) > maxLen {
+		out = append([]*net.UDPAddr(nil), out[len(out)-maxLen:]...)
 	}
 	return out
 }

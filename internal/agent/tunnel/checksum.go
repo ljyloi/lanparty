@@ -159,9 +159,13 @@ func UnwrapBroadcastPacketWithSubnet(pkt []byte, localIP net.IP, subnet *net.IPN
 	}
 	innerSrc := net.IP(inner[12:16])
 	innerDst := net.IP(inner[16:20])
-	// Prevent WireGuard AllowedIPs spoofing: inner source must match authenticated outer source.
+	// Prevent WireGuard AllowedIPs spoofing: inner source must match authenticated outer source,
+	// except when the Host Hub (first host IP in subnet) relays a validated Guest-originated
+	// broadcast from another unicast peer inside the same virtual LAN subnet.
 	if !innerSrc.Equal(outerSrc) {
-		return nil, false
+		if !isHostRelayedSubnetBroadcast(outerSrc, innerSrc, localIP, subnet) {
+			return nil, false
+		}
 	}
 	if localIP != nil && innerSrc.Equal(localIP.To4()) {
 		return nil, false
@@ -170,6 +174,45 @@ func UnwrapBroadcastPacketWithSubnet(pkt []byte, localIP net.IP, subnet *net.IPN
 		return nil, false
 	}
 	return inner, true
+}
+
+func isHostRelayedSubnetBroadcast(outerSrc, innerSrc, localIP net.IP, subnet *net.IPNet) bool {
+	if subnet == nil {
+		return false
+	}
+	hostIP := firstHostIPv4(subnet)
+	if hostIP == nil || !outerSrc.Equal(hostIP) {
+		return false
+	}
+	// Host itself never receives a "host-relayed" packet from itself.
+	if localIP != nil && localIP.To4().Equal(hostIP) {
+		return false
+	}
+	inner4 := innerSrc.To4()
+	if inner4 == nil || !subnet.Contains(inner4) {
+		return false
+	}
+	if inner4.Equal(subnet.IP.To4()) || isBroadcastOrMulticast(inner4, subnet) {
+		return false
+	}
+	return true
+}
+
+func firstHostIPv4(subnet *net.IPNet) net.IP {
+	if subnet == nil {
+		return nil
+	}
+	netIP := subnet.IP.To4()
+	if netIP == nil {
+		return nil
+	}
+	host := make(net.IP, 4)
+	copy(host, netIP)
+	host[3]++
+	if !subnet.Contains(host) {
+		return nil
+	}
+	return host
 }
 
 // DecrementIPv4TTL clones an IPv4 packet, decrements its TTL by 1, and recomputes

@@ -2,11 +2,14 @@ package signaling
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/ljyloi/lanparty/internal/server"
 	"github.com/ljyloi/lanparty/pkg/protocol"
 )
@@ -83,5 +86,41 @@ func TestClientListRooms(t *testing.T) {
 	}
 	if len(rooms) != 1 || rooms[0] != want {
 		t.Fatalf("rooms = %+v, want [%+v]", rooms, want)
+	}
+}
+
+func TestAwaitReplyCancelsPromptlyOnContextCancel(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// Intentionally stay silent until client disconnects.
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	client, err := Dial(context.Background(), wsURL)
+	if err != nil {
+		t.Fatalf("dial silent server: %v", err)
+	}
+	defer client.Close()
+
+	reqCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	if _, err := client.ListRooms(reqCtx, ""); err == nil {
+		t.Fatal("expected error when context is canceled while awaiting reply")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("awaitReply did not unblock promptly on ctx cancel: elapsed=%s", elapsed)
 	}
 }

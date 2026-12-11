@@ -13,9 +13,13 @@ const (
 	DefaultHostIP              = "10.10.0.1"
 	DefaultMTU                 = 1280
 	DefaultMaxPlayers          = 16
+	DefaultMaxRooms            = 256
+	DefaultMaxWSConns          = 1024
 	DefaultReconnectGrace      = 25 * time.Second
 	DefaultRelayMaxPPS         = 2000
 	DefaultRelayMaxBytesPerSec = 4 * 1024 * 1024 // 4 MiB/s (~32 Mbps) per peer
+	DefaultEchoMaxPPSPerIP     = 40
+	DefaultEchoMaxPPSGlobal    = 600
 )
 
 // Config holds runtime settings for the public signaling and relay server.
@@ -31,6 +35,8 @@ type Config struct {
 	SubnetCIDR          string
 	MTU                 int
 	MaxPlayers          int
+	MaxRooms            int
+	MaxWSConns          int
 	ReconnectGrace      time.Duration
 	RelayMaxPPS         int
 	RelayMaxBytesPerSec int
@@ -44,6 +50,8 @@ func DefaultConfig() Config {
 		SubnetCIDR:          DefaultSubnetCIDR,
 		MTU:                 DefaultMTU,
 		MaxPlayers:          DefaultMaxPlayers,
+		MaxRooms:            DefaultMaxRooms,
+		MaxWSConns:          DefaultMaxWSConns,
 		ReconnectGrace:      DefaultReconnectGrace,
 		RelayMaxPPS:         DefaultRelayMaxPPS,
 		RelayMaxBytesPerSec: DefaultRelayMaxBytesPerSec,

@@ -14,29 +14,51 @@ import (
 )
 
 const (
-	wsWriteTimeout = 5 * time.Second
-	wsPongWait     = 45 * time.Second
-	wsPingPeriod   = 20 * time.Second
+	wsWriteTimeout              = 5 * time.Second
+	wsPongWait                  = 45 * time.Second
+	wsPingPeriod                = 20 * time.Second
+	wsSendQueueSize             = 64
+	wsEndpointUpdateMinInterval = 250 * time.Millisecond
 )
 
 var wsUpgrader = websocket.Upgrader{
 	ReadBufferSize:  4096,
 	WriteBufferSize: 4096,
-	CheckOrigin:     func(_ *http.Request) bool { return true },
+	// Native CLI/GUI clients do not send a browser Origin header; reject browser
+	// cross-origin WebSocket upgrades to mitigate CSWSH against localhost/LAN servers.
+	CheckOrigin: func(r *http.Request) bool { return r.Header.Get("Origin") == "" },
 }
 
 type wsClient struct {
-	conn *websocket.Conn
+	conn      *websocket.Conn
+	sendCh    chan []byte
+	doneCh    chan struct{}
+	closeOnce sync.Once
 
-	writeMu  sync.Mutex
-	mu       sync.RWMutex
-	roomCode string
-	roomID   uint64
-	connID   uint64
-	peerID   uint64
-	role     protocol.Role
-	virtIP   string
-	wgPubKey string
+	mu                 sync.RWMutex
+	roomCode           string
+	roomID             uint64
+	connID             uint64
+	peerID             uint64
+	role               protocol.Role
+	virtIP             string
+	wgPubKey           string
+	lastEndpointUpdate time.Time
+}
+
+func newWSClient(conn *websocket.Conn) *wsClient {
+	return &wsClient{
+		conn:   conn,
+		sendCh: make(chan []byte, wsSendQueueSize),
+		doneCh: make(chan struct{}),
+	}
+}
+
+func (c *wsClient) close() {
+	c.closeOnce.Do(func() {
+		close(c.doneCh)
+		_ = c.conn.Close()
+	})
 }
 
 func (c *wsClient) send(msgType protocol.MessageType, payload any) error {
@@ -44,14 +66,50 @@ func (c *wsClient) send(msgType protocol.MessageType, payload any) error {
 	if err != nil {
 		return err
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	return c.writeRawLocked(data)
+	return c.sendRaw(data)
 }
 
-func (c *wsClient) writeRawLocked(data []byte) error {
-	_ = c.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
-	return c.conn.WriteMessage(websocket.TextMessage, data)
+func (c *wsClient) sendRaw(data []byte) error {
+	select {
+	case <-c.doneCh:
+		return errors.New("websocket client closed")
+	default:
+	}
+	select {
+	case <-c.doneCh:
+		return errors.New("websocket client closed")
+	case c.sendCh <- data:
+		return nil
+	default:
+		// Drop slow consumers so a stalled socket can never block room broadcasts.
+		c.close()
+		return errors.New("websocket send queue full")
+	}
+}
+
+func (c *wsClient) writePump() {
+	ticker := time.NewTicker(wsPingPeriod)
+	defer func() {
+		ticker.Stop()
+		c.close()
+	}()
+
+	for {
+		select {
+		case <-c.doneCh:
+			return
+		case data := <-c.sendCh:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
+			if err := c.conn.WriteMessage(websocket.TextMessage, data); err != nil {
+				return
+			}
+		case <-ticker.C:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
+			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+		}
+	}
 }
 
 func (c *wsClient) sendError(code, msg string) {
@@ -63,6 +121,7 @@ func (c *wsClient) sendError(code, msg string) {
 
 type signalingHub struct {
 	mu          sync.RWMutex
+	all         map[*wsClient]struct{}          // all active WS connections (for graceful shutdown)
 	clients     map[uint64]*wsClient            // peerID -> client
 	peerRoomID  map[uint64]uint64               // peerID -> RoomID
 	rooms       map[string]map[uint64]*wsClient // roomCode -> peerID -> client
@@ -72,11 +131,36 @@ type signalingHub struct {
 
 func newSignalingHub() *signalingHub {
 	return &signalingHub{
+		all:         make(map[*wsClient]struct{}),
 		clients:     make(map[uint64]*wsClient),
 		peerRoomID:  make(map[uint64]uint64),
 		rooms:       make(map[string]map[uint64]*wsClient),
 		hosts:       make(map[string]*wsClient),
 		hostRoomIDs: make(map[string]uint64),
+	}
+}
+
+func (h *signalingHub) track(c *wsClient) {
+	h.mu.Lock()
+	h.all[c] = struct{}{}
+	h.mu.Unlock()
+}
+
+func (h *signalingHub) untrack(c *wsClient) {
+	h.mu.Lock()
+	delete(h.all, c)
+	h.mu.Unlock()
+}
+
+func (h *signalingHub) closeAll() {
+	h.mu.Lock()
+	conns := make([]*wsClient, 0, len(h.all))
+	for c := range h.all {
+		conns = append(conns, c)
+	}
+	h.mu.Unlock()
+	for _, c := range conns {
+		c.close()
 	}
 }
 
@@ -191,16 +275,27 @@ func (h *signalingHub) membersOf(roomCode string, excludePeerID uint64) []*wsCli
 }
 
 func (s *Server) handleSignalingWS(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.MaxWSConns > 0 {
+		if cur := s.activeWS.Add(1); int(cur) > s.cfg.MaxWSConns {
+			s.activeWS.Add(-1)
+			http.Error(w, "too many websocket connections", http.StatusServiceUnavailable)
+			return
+		}
+		defer s.activeWS.Add(-1)
+	}
+
 	conn, err := wsUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("[signaling] upgrade failed: %v", err)
 		return
 	}
 
-	client := &wsClient{conn: conn}
+	client := newWSClient(conn)
+	s.hub.track(client)
 	defer func() {
+		s.hub.untrack(client)
 		s.cleanupClient(client, false)
-		_ = conn.Close()
+		client.close()
 	}()
 
 	conn.SetReadLimit(64 * 1024)
@@ -209,29 +304,7 @@ func (s *Server) handleSignalingWS(w http.ResponseWriter, r *http.Request) {
 		return conn.SetReadDeadline(time.Now().Add(wsPongWait))
 	})
 
-	done := make(chan struct{})
-	defer close(done)
-
-	// Periodic WebSocket ping to detect dead clients quickly and clean up zombie rooms.
-	go func() {
-		ticker := time.NewTicker(wsPingPeriod)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-				client.writeMu.Lock()
-				_ = conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
-				err := conn.WriteMessage(websocket.PingMessage, nil)
-				client.writeMu.Unlock()
-				if err != nil {
-					_ = conn.Close()
-					return
-				}
-			}
-		}
-	}()
+	go client.writePump()
 
 	for {
 		_, raw, err := conn.ReadMessage()
@@ -343,12 +416,14 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 		return
 	}
 
-	// Register into hub and send room_joined under client.writeMu so no concurrent
+	// Enqueue room_joined before registering into the hub so no concurrent
 	// room_roster / peer_sync broadcast can overtake room_joined on the wire.
-	client.writeMu.Lock()
+	if sendErr := client.sendRaw(joinedFrame); sendErr != nil {
+		log.Printf("[signaling] failed to send room_joined: %v", sendErr)
+		s.cleanupClient(client, !resumed)
+		return
+	}
 	replaced := s.hub.register(req.RoomCode, member.RoomID, member.PeerID, member.Role, client)
-	sendErr := client.writeRawLocked(joinedFrame)
-	client.writeMu.Unlock()
 
 	if replaced != nil {
 		replaced.mu.Lock()
@@ -359,13 +434,7 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 			replaced.peerID = 0
 		}
 		replaced.mu.Unlock()
-		_ = replaced.conn.Close()
-	}
-
-	if sendErr != nil {
-		log.Printf("[signaling] failed to send room_joined: %v", sendErr)
-		s.cleanupClient(client, !resumed)
-		return
+		replaced.close()
 	}
 
 	// Coordinate simultaneous UDP hole punching (LAN / IPv6 4-over-6 / IPv4 NAT + Symmetric NAT strategies)
@@ -442,7 +511,7 @@ func (s *Server) cleanupClient(client *wsClient, immediate bool) {
 	log.Printf("[signaling] peer disconnected (grace=%s) room=%s peer_id=%d ip=%s",
 		grace, roomCode, peerID, virtIP)
 
-	time.AfterFunc(grace, func() {
+	s.scheduleGraceTimer(grace, func() {
 		s.finalizeLeave(roomCode, roomID, connID, peerID, virtIP, wgPubKey, true, gen)
 	})
 }
@@ -632,11 +701,16 @@ func (s *Server) onEndpointsUpdate(client *wsClient, env protocol.Envelope) {
 		return
 	}
 
-	client.mu.RLock()
+	now := time.Now()
+	client.mu.Lock()
 	roomCode := client.roomCode
 	peerID := client.peerID
-	client.mu.RUnlock()
-	if roomCode == "" || peerID == 0 {
+	tooSoon := !client.lastEndpointUpdate.IsZero() && now.Sub(client.lastEndpointUpdate) < wsEndpointUpdateMinInterval
+	if roomCode != "" && peerID != 0 && !tooSoon {
+		client.lastEndpointUpdate = now
+	}
+	client.mu.Unlock()
+	if roomCode == "" || peerID == 0 || tooSoon {
 		return
 	}
 
@@ -716,8 +790,12 @@ func errorCodeFor(err error) string {
 		return "room_not_found"
 	case errors.Is(err, ErrRoomFull):
 		return "room_full"
+	case errors.Is(err, ErrTooManyRooms):
+		return "too_many_rooms"
 	case errors.Is(err, ErrInvalidRoomCode):
 		return "invalid_room_code"
+	case errors.Is(err, ErrInvalidInput):
+		return "invalid_input"
 	case errors.Is(err, ErrDuplicatePubKey):
 		return "duplicate_pubkey"
 	case errors.Is(err, ErrInvalidResumeToken):
