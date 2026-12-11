@@ -7,7 +7,9 @@ Wants=network-online.target
 Type=simple
 User=lanparty
 Group=lanparty
-Environment=LANPARTY_SECRET=change-me
+# Store secrets in /etc/lanparty/server.env (owned by root:lanparty, mode 0640):
+#   LANPARTY_SECRET=your-strong-secret
+EnvironmentFile=-/etc/lanparty/server.env
 ExecStart=/usr/local/bin/lanparty-server \
   -http 127.0.0.1:8080 \
   -udp :3478 \

@@ -19,3 +19,11 @@ func readUDPPacket(conn *net.UDPConn, b, _ []byte) (int, *net.UDPAddr, udpPacket
 func writeUDPPacket(conn *net.UDPConn, b []byte, dst *net.UDPAddr, _ udpPacketPath) (int, error) {
 	return conn.WriteToUDP(b, dst)
 }
+
+func writeUDPPacketOOB(conn *net.UDPConn, b []byte, dst *net.UDPAddr, _ []byte) (int, error) {
+	return conn.WriteToUDP(b, dst)
+}
+
+func udpPathControlMessage(_ *net.UDPAddr, _ udpPacketPath) []byte {
+	return nil
+}

@@ -81,9 +81,28 @@ type PathChangeEvent struct {
 	RTT     time.Duration
 }
 
+const (
+	bindBatchSize = 32
+	wgPoolBufSize = 2048
+)
+
+var wgPacketPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, wgPoolBufSize)
+		return &b
+	},
+}
+
 type incomingWG struct {
-	ep   conn.Endpoint
-	data []byte
+	ep      conn.Endpoint
+	data    []byte
+	poolBuf *[]byte
+}
+
+func (p incomingWG) release() {
+	if p.poolBuf != nil {
+		wgPacketPool.Put(p.poolBuf)
+	}
 }
 
 type echoResult struct {
@@ -96,7 +115,7 @@ type peerEntry struct {
 	peerID         uint64
 	state          *PeerPathState
 	candidates     []*net.UDPAddr
-	lastNotified   PathKind
+	lastNotified   atomic.Uint32
 	lastStrategy   protocol.PunchStrategy
 	directConn     udpConn
 	directRemote   *net.UDPAddr
@@ -857,15 +876,42 @@ func (b *MagicBind) Open(_ uint16) ([]conn.ReceiveFunc, uint16, error) {
 	}
 
 	fn := func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+		if len(packets) == 0 {
+			return 0, nil
+		}
+		maxBatch := len(packets)
+		if len(sizes) < maxBatch {
+			maxBatch = len(sizes)
+		}
+		if len(eps) < maxBatch {
+			maxBatch = len(eps)
+		}
+		if maxBatch > bindBatchSize {
+			maxBatch = bindBatchSize
+		}
+
 		select {
 		case <-closedCh:
 			return 0, net.ErrClosed
 		case item := <-recvCh:
-			n := copy(packets[0], item.data)
-			sizes[0] = n
+			sizes[0] = copy(packets[0], item.data)
 			eps[0] = item.ep
-			return 1, nil
+			item.release()
 		}
+
+		count := 1
+		for count < maxBatch {
+			select {
+			case item := <-recvCh:
+				sizes[count] = copy(packets[count], item.data)
+				eps[count] = item.ep
+				item.release()
+				count++
+			default:
+				return count, nil
+			}
+		}
+		return count, nil
 	}
 	return []conn.ReceiveFunc{fn}, port, nil
 }
@@ -1037,9 +1083,6 @@ func (b *MagicBind) handleRelayedWireGuard(payload []byte) {
 }
 
 func (b *MagicBind) deliverWG(peerID uint64, wgBytes []byte) {
-	cp := make([]byte, len(wgBytes))
-	copy(cp, wgBytes)
-
 	b.mu.RLock()
 	opened := b.opened
 	recvCh := b.recvCh
@@ -1048,13 +1091,26 @@ func (b *MagicBind) deliverWG(peerID uint64, wgBytes []byte) {
 	if !opened || recvCh == nil {
 		return
 	}
+
+	var item incomingWG
+	item.ep = &LogicalEndpoint{PeerID: peerID}
+	if len(wgBytes) <= wgPoolBufSize {
+		bp := wgPacketPool.Get().(*[]byte)
+		dst := (*bp)[:len(wgBytes)]
+		copy(dst, wgBytes)
+		item.data = dst
+		item.poolBuf = bp
+	} else {
+		cp := make([]byte, len(wgBytes))
+		copy(cp, wgBytes)
+		item.data = cp
+	}
+
 	select {
-	case recvCh <- incomingWG{
-		ep:   &LogicalEndpoint{PeerID: peerID},
-		data: cp,
-	}:
+	case recvCh <- item:
 	default:
 		// Drop if receive queue is saturated; WireGuard/game protocols handle UDP loss.
+		item.release()
 	}
 }
 
@@ -1204,17 +1260,20 @@ func (b *MagicBind) maybeNotifyPathChange(pe *peerEntry, active *Candidate) {
 	if pe == nil || active == nil {
 		return
 	}
+	if PathKind(pe.lastNotified.Load()) == active.Kind {
+		return
+	}
 	var (
 		oldConn   udpConn
 		oldCancel context.CancelFunc
 	)
 	b.mu.Lock()
-	oldKind := pe.lastNotified
+	oldKind := PathKind(pe.lastNotified.Load())
 	if oldKind == active.Kind {
 		b.mu.Unlock()
 		return
 	}
-	pe.lastNotified = active.Kind
+	pe.lastNotified.Store(uint32(active.Kind))
 	if oldKind == PathIPv4Direct && active.Kind != PathIPv4Direct && pe.directConn != nil {
 		oldConn = pe.directConn
 		oldCancel = pe.directCancel
@@ -1319,7 +1378,7 @@ func (b *MagicBind) Close() error {
 
 func (b *MagicBind) SetMark(_ uint32) error { return nil }
 
-func (b *MagicBind) BatchSize() int { return 1 }
+func (b *MagicBind) BatchSize() int { return bindBatchSize }
 
 // ParseEndpoint parses logical "peer:<uint64>" endpoint strings used in UAPI config.
 func (b *MagicBind) ParseEndpoint(s string) (conn.Endpoint, error) {
@@ -1382,12 +1441,28 @@ func (b *MagicBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	}
 
 	for _, buf := range remaining {
-		frame := protocol.EncodeRelayFrame(protocol.RelayFrame{
-			SessionToken: token,
-			TargetPeerID: lep.PeerID,
-			Payload:      buf,
-		})
-		if err := b.mux.SendTo(relayAddr, frame); err != nil {
+		totalLen := protocol.RelayHeaderSize + len(buf)
+		var (
+			frame   []byte
+			poolBuf *[]byte
+		)
+		if totalLen <= wgPoolBufSize {
+			poolBuf = wgPacketPool.Get().(*[]byte)
+			frame = (*poolBuf)[:totalLen]
+		} else {
+			frame = make([]byte, totalLen)
+		}
+		frame[0] = protocol.CustomMagic
+		frame[1] = protocol.FrameRelayData
+		binary.BigEndian.PutUint64(frame[2:10], token)
+		binary.BigEndian.PutUint64(frame[10:18], lep.PeerID)
+		copy(frame[protocol.RelayHeaderSize:], buf)
+
+		err := b.mux.SendTo(relayAddr, frame)
+		if poolBuf != nil {
+			wgPacketPool.Put(poolBuf)
+		}
+		if err != nil {
 			return err
 		}
 		if pe != nil {

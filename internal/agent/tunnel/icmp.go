@@ -45,8 +45,13 @@ func ParseICMPEcho(pkt []byte) (icmpType uint8, srcIP, dstIP net.IP, id, seq uin
 	if len(pkt) < 28 || (pkt[0]>>4) != 4 {
 		return 0, nil, nil, 0, 0, false
 	}
+	// Reject fragmented IPv4 packets.
+	if pkt[6]&0x3f != 0 || pkt[7] != 0 {
+		return 0, nil, nil, 0, 0, false
+	}
 	ihl := int(pkt[0]&0x0f) * 4
-	if ihl < 20 || len(pkt) < ihl+8 || pkt[9] != 1 {
+	totalLen := int(binary.BigEndian.Uint16(pkt[2:4]))
+	if ihl < 20 || totalLen < ihl+8 || totalLen > len(pkt) || pkt[9] != 1 {
 		return 0, nil, nil, 0, 0, false
 	}
 	t := pkt[ihl]
@@ -66,8 +71,13 @@ func BuildICMPEchoReply(req []byte) ([]byte, bool) {
 	if len(req) < 28 || (req[0]>>4) != 4 {
 		return nil, false
 	}
+	// Reject fragmented IPv4 packets.
+	if req[6]&0x3f != 0 || req[7] != 0 {
+		return nil, false
+	}
 	ihl := int(req[0]&0x0f) * 4
-	if ihl < 20 || len(req) < ihl+8 {
+	totalLen := int(binary.BigEndian.Uint16(req[2:4]))
+	if ihl < 20 || totalLen < ihl+8 || totalLen > len(req) {
 		return nil, false
 	}
 	// Protocol 1 = ICMP
@@ -79,8 +89,8 @@ func BuildICMPEchoReply(req []byte) ([]byte, bool) {
 		return nil, false
 	}
 
-	reply := make([]byte, len(req))
-	copy(reply, req)
+	reply := make([]byte, totalLen)
+	copy(reply, req[:totalLen])
 
 	// Swap IPv4 src and dst addresses, reset TTL=64.
 	copy(reply[12:16], req[16:20])

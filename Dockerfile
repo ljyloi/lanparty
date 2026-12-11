@@ -16,7 +16,7 @@ RUN apk add --no-cache ca-certificates tzdata && \
 COPY --from=builder /out/lanparty-server /usr/local/bin/lanparty-server
 
 USER lanparty
-EXPOSE 8080/tcp 3478/udp
+EXPOSE 8080/tcp 3478/udp 3479/udp
 
 ENTRYPOINT ["/usr/local/bin/lanparty-server"]
 CMD ["-http", "127.0.0.1:8080", "-udp", ":3478"]
