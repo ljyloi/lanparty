@@ -1,0 +1,455 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>使用手册 — LANParty 虚拟局域网联机工具</title>
+  <meta name="description" content="LANParty 完整使用手册：Windows/macOS/Linux 安装配置、房间邀请口令开黑、热门游戏局域网联机步骤、网络体检与链路遥测解读、VPS 自托管部署与排障指南。">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="brand-link" href="index.html">
+        <span class="brand-icon" aria-hidden="true">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <circle cx="12" cy="4" r="1.8"></circle>
+            <circle cx="19.5" cy="16.5" r="1.8"></circle>
+            <circle cx="4.5" cy="16.5" r="1.8"></circle>
+            <line x1="12" y1="9" x2="12" y2="5.8"></line>
+            <line x1="14.6" y1="13.5" x2="18" y2="15.5"></line>
+            <line x1="9.4" y1="13.5" x2="6" y2="15.5"></line>
+          </svg>
+        </span>
+        <span>LANParty</span>
+        <span class="brand-tag">MANUAL</span>
+      </a>
+
+      <nav class="site-nav" aria-label="主导航">
+        <a href="index.html">首页</a>
+        <a href="guide.html" class="active">使用手册</a>
+        <a href="how-it-works.html">穿透原理 Lab</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="themeToggle" class="btn btn-ghost btn-sm" type="button">白天模式</button>
+        <a class="btn btn-sm" href="https://github.com/ljyloi/lanparty/blob/main/docs/user-guide.md" target="_blank" rel="noopener">Markdown 版</a>
+        <a class="btn btn-primary btn-sm" href="https://github.com/ljyloi/lanparty/releases/latest" target="_blank" rel="noopener">下载</a>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-shell">
+    <aside class="docs-sidebar" aria-label="手册目录">
+      <input id="guideSearch" class="docs-search" type="search" placeholder="搜索手册内容或报错关键字...">
+
+      <div class="toc-group">
+        <div class="toc-title">玩家指南</div>
+        <ul class="toc-list">
+          <li><a href="#install">1. 下载与安装</a></li>
+          <li><a href="#session">2. 建房与一键加入</a></li>
+          <li><a href="#games">3. 热门游戏联机实操</a></li>
+          <li><a href="#telemetry">4. 读懂网络体检与遥测</a></li>
+        </ul>
+      </div>
+
+      <div class="toc-group">
+        <div class="toc-title">部署与进阶</div>
+        <ul class="toc-list">
+          <li><a href="#vps">5. 自托管 VPS 部署</a></li>
+          <li><a href="#cli">6. 命令行参数速查</a></li>
+          <li><a href="#faq">7. 常见问题排障 FAQ</a></li>
+        </ul>
+      </div>
+    </aside>
+
+    <article class="docs-article">
+      <h1>LANParty 使用手册</h1>
+      <p class="lead">
+        从零上手三端客户端、一分钟联机开黑、读懂 NAT 与路径指标，以及部署属于自己朋友圈的轻量级自托管服务器。
+      </p>
+
+      <div id="guideSearchEmpty" class="callout warn" hidden>
+        <strong>没有找到匹配的章节</strong>
+        <p>请尝试更换关键字（例如：wintun、macOS、端口、防火墙、对称 NAT、Docker）。</p>
+      </div>
+
+      <!-- 1. Install -->
+      <section id="install" class="docs-section">
+        <h2>1. 下载与安装</h2>
+        <p>
+          前往 <a href="https://github.com/ljyloi/lanparty/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> 下载对应平台的压缩包（GUI 前端资源已全部内嵌在单个二进制中，无需安装 Node.js 或其他运行时）。
+        </p>
+
+        <h3>Windows（amd64）</h3>
+        <ol>
+          <li>下载并解压 <code>lanparty-gui-windows-amd64.zip</code>，得到 <code>lanparty-gui.exe</code>。</li>
+          <li>访问 <a href="https://www.wintun.net/" target="_blank" rel="noopener">wintun.net</a> 下载官方签名的 Wintun 压缩包，将其中的 <code>bin/amd64/wintun.dll</code> 复制到 <code>lanparty-gui.exe</code> 同级目录。</li>
+          <li>确认系统已安装 WebView2 Runtime（Windows 10/11 通常已预装）。</li>
+          <li>右键 <code>lanparty-gui.exe</code> →「<strong>以管理员身份运行</strong>」。程序启动后可在「节点设置 → 本机运行环境自检」看到管理员权限与 Wintun 均显示「已就绪」。</li>
+        </ol>
+        <div class="callout ok">
+          <strong>退出零残留</strong>
+          <p>LANParty 仅在连接房间期间创建 Wintun 虚拟网卡并自动设为「专用网络 (Private)」、MTU 1280、跃点数 1；断开连接或关闭程序时会自动删除临时广播路由并销毁虚拟网卡。</p>
+        </div>
+
+        <h3>macOS（Apple Silicon M1–M4 与 Intel）</h3>
+        <p>macOS 直接复用内核自带 <code>utun</code> 驱动，不需要额外安装驱动软件：</p>
+        <ul>
+          <li><strong>Apple Silicon（M 系列芯片）</strong>：下载 <code>lanparty-gui-darwin-arm64.zip</code>。</li>
+          <li><strong>Intel 芯片</strong>：下载 <code>lanparty-gui-darwin-amd64.zip</code>。</li>
+        </ul>
+        <p>解压得到 <code>LANParty.app</code> 后，在「终端 (Terminal)」中执行：</p>
+        <div class="code-block">
+          <div class="code-block-head">
+            <span>macOS Terminal</span>
+            <button class="copy-btn" type="button" data-copy-target="guideMac">复制</button>
+          </div>
+          <pre><code id="guideMac"># 1. 首次运行移除下载隔离属性（因开源二进制未付费做 Apple 公证）
+xattr -dr com.apple.quarantine ./LANParty.app
+
+# 2. 以管理员权限启动（用于创建 utunN 网卡并配置 10.10.0.0/24 路由）
+sudo ./LANParty.app/Contents/MacOS/lanparty-gui</code></pre>
+        </div>
+
+        <h3>Linux（amd64）</h3>
+        <p>确保系统存在 <code>/dev/net/tun</code> 设备。推荐为二进制授予 <code>CAP_NET_ADMIN</code> 能力，之后直接以普通桌面用户启动，无需每次 <code>sudo</code>：</p>
+        <div class="code-block">
+          <div class="code-block-head">
+            <span>Linux Shell</span>
+            <button class="copy-btn" type="button" data-copy-target="guideLinux">复制</button>
+          </div>
+          <pre><code id="guideLinux">tar -xzf lanparty-gui-linux-amd64.tar.gz
+sudo setcap cap_net_admin=ep ./lanparty-gui
+./lanparty-gui</code></pre>
+        </div>
+      </section>
+
+      <!-- 2. Session -->
+      <section id="session" class="docs-section">
+        <h2>2. 建房与一键加入</h2>
+
+        <h3>第一步：先在「节点设置」填入服务器（仅房主首次需要）</h3>
+        <p>
+          打开左侧「<strong>节点设置</strong>」，填入你们自己的信令服务器地址（例如 <code>wss://party.example.com/ws</code>）、群密钥（若服务端启用了 <code>-secret</code>）和你的玩家昵称。配置会自动保存在本地。
+        </p>
+        <div class="callout">
+          <strong>朋友不用手动填服务器！</strong>
+          <p>只要房主建好房间后复制 <code>LP1-...</code> 邀请口令发给朋友，朋友直接粘贴口令就会自动带入信令地址、群密钥、房间号和房间密码。</p>
+        </div>
+
+        <h3>第二步：房主创建房间（Host Hub）</h3>
+        <ol>
+          <li>如果朋友间不确定谁网络最好，大家可先到「<strong>网络体检</strong>」各点一次「开始双栈探测」，优先选<strong>原生 IPv6 可达</strong>或<strong>公网 IPv4 / Cone NAT</strong> 的玩家当房主。</li>
+          <li>在「联机工作台」选择「<strong>创建房间 · Host Hub</strong>」，点一下上方的游戏预设（如「文明 6 62900」或「Minecraft 25565」）。</li>
+          <li>点击「随机」生成 4 位房间号（可选填房间密码），点击「<strong>创建并启动虚拟局域网</strong>」。</li>
+          <li>建房成功后，房主固定获得虚拟 IP <code>10.10.0.1</code>。点击顶部房间指标卡上的高亮按钮「<strong>复制口令</strong>」，发到开黑群里即可。</li>
+        </ol>
+
+        <h3>第三步：朋友加入房间（Guest Spoke）</h3>
+        <ol>
+          <li>在「联机工作台」切到「<strong>加入房间 · Guest Spoke</strong>」。</li>
+          <li>在顶部虚线「邀请口令」框中粘贴房主发来的 <code>LP1-...</code> 口令。</li>
+          <li>点「<strong>一键加入</strong>」（或先点「解析填入」检查信息再加入）。朋友会自动分配到 <code>10.10.0.2</code>、<code>10.10.0.3</code>……</li>
+          <li>也可以切到左侧「<strong>游戏大厅</strong>」，点击「刷新列表」浏览同群在线房间并一键填入。</li>
+        </ol>
+
+        <h3>断线重连保护</h3>
+        <p>
+          若 Wi-Fi 或运营商线路短时闪断，客户端会保持现有 WireGuard 隧道不断开，并在服务端 <strong>25 秒宽限期</strong>内自动指数退避重连，恢复原来的虚拟 IP 与房间成员关系，不会打断正在进行的游戏对局。
+        </p>
+      </section>
+
+      <!-- 3. Games -->
+      <section id="games" class="docs-section">
+        <h2>3. 热门游戏联机实操</h2>
+        <p>
+          确认 LANParty 工作台显示「隧道已就绪」，并且点击房主行或房主卡片上的「<strong>测速</strong>」能看到 4/4 成功回包后，即可按对应游戏进入联机：
+        </p>
+
+        <div class="game-cards-grid">
+          <div class="game-guide-card">
+            <div class="game-guide-head">
+              <h3>文明 6 (Civilization VI)</h3>
+              <span class="tag ok">UDP 62900</span>
+            </div>
+            <p><strong>房主：</strong>多人游戏 → 局域网 → 创建游戏。</p>
+            <p><strong>朋友：</strong>多人游戏 → 局域网 → 等待 2–3 秒即可自动刷出房主房间，直接加入。LANParty 会自动捕获并单播透传 <code>255.255.255.255</code> 发现广播。</p>
+          </div>
+
+          <div class="game-guide-card">
+            <div class="game-guide-head">
+              <h3>Minecraft (Java 版)</h3>
+              <span class="tag v6">TCP/UDP 25565</span>
+            </div>
+            <p><strong>房主：</strong>进入单人世界 → 按 ESC → 对局域网开放（记住聊天栏提示的随机端口号）；或直接开独立服务端（默认 25565）。</p>
+            <p><strong>朋友：</strong>多人游戏列表底部会自动发现「局域网世界」（LANParty 透传 <code>224.0.2.60</code> 组播）；若未刷出，点「直接连接」输入 <code>10.10.0.1:端口号</code>。</p>
+          </div>
+
+          <div class="game-guide-card">
+            <div class="game-guide-head">
+              <h3>幻兽帕鲁 (Palworld)</h3>
+              <span class="tag v4">UDP 8211</span>
+            </div>
+            <p><strong>房主：</strong>启动 Palworld Dedicated Server（默认监听 UDP 8211）。</p>
+            <p><strong>朋友：</strong>加入多人游戏（专用服务器）→ 在底部地址栏输入 <code>10.10.0.1:8211</code> → 点击连接。</p>
+          </div>
+
+          <div class="game-guide-card">
+            <div class="game-guide-head">
+              <h3>星露谷物语 (Stardew Valley)</h3>
+              <span class="tag v4">UDP 24642</span>
+            </div>
+            <p><strong>房主：</strong>合作 → 主持（新建或加载联机农场，确保建有联机小屋）。</p>
+            <p><strong>朋友：</strong>合作 → 加入 → 点击「加入局域网游戏」→ 输入 <code>10.10.0.1</code> 确定即可。</p>
+          </div>
+
+          <div class="game-guide-card">
+            <div class="game-guide-head">
+              <h3>泰拉瑞亚 (Terraria)</h3>
+              <span class="tag v4">TCP 7777</span>
+            </div>
+            <p><strong>房主：</strong>多人模式 → 主持并开始游戏（或运行 <code>TerrariaServer</code>，默认端口 7777）。</p>
+            <p><strong>朋友：</strong>多人模式 → 通过 IP 加入 → 服务器 IP 填 <code>10.10.0.1</code>，端口填 <code>7777</code>。</p>
+          </div>
+
+          <div class="game-guide-card">
+            <div class="game-guide-head">
+              <h3>饥荒联机版 (DST)</h3>
+              <span class="tag ok">UDP 10999</span>
+            </div>
+            <p><strong>房主：</strong>创建世界时把「隐私」选为「仅限本地局域网 (LAN)」，或启动独立服务端。</p>
+            <p><strong>朋友：</strong>在「浏览游戏」勾选局域网查看，或按 <code>~</code> 打开控制台执行 <code>c_connect("10.10.0.1", 10999)</code>。</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. Telemetry -->
+      <section id="telemetry" class="docs-section">
+        <h2>4. 读懂网络体检与遥测指标</h2>
+
+        <h3>网络类型徽章（谁最适合当房主？）</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>徽章</th>
+                <th>含义</th>
+                <th>是否推荐担任房主</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="tag ok">IPv6 · 公网 IPv4</span></td>
+                <td>同时具备原生公网 IPv6 与公网 IPv4（无 NAT 转换）</td>
+                <td><strong>最佳房主</strong>：所有朋友都能极速直连</td>
+              </tr>
+              <tr>
+                <td><span class="tag v6">IPv6 · Cone</span></td>
+                <td>原生 IPv6 可达，IPv4 处于圆锥型 NAT 后</td>
+                <td><strong>强烈推荐</strong>：双栈朋友直连 IPv6，纯 IPv4 朋友容易打洞</td>
+              </tr>
+              <tr>
+                <td><span class="tag v6">IPv4 · Cone</span></td>
+                <td>纯 IPv4 圆锥型 NAT（映射端口固定）</td>
+                <td><strong>推荐</strong>：与绝大多数网络均可成功打洞直连</td>
+              </tr>
+              <tr>
+                <td><span class="tag warn">IPv4 · 对称 +N</span></td>
+                <td>对称型 NAT，但端口按固定步长 <code>+N</code> 线性递增</td>
+                <td>一般：LANParty 会自动启用「端口预测」或「双端反对角」尝试穿透</td>
+              </tr>
+              <tr>
+                <td><span class="tag hard">IPv4 · 随机对称</span></td>
+                <td>对称型 NAT 且出口端口完全随机（常见于手机热点/严格企业网）</td>
+                <td><strong>不建议做房主</strong>：若双方皆随机对称，会自动回落到 VPS 加密中继</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>传输路径优先级与打洞策略后缀</h3>
+        <p>LANParty 始终通过 Happy Eyeballs 探测并无缝切换到最优路径（切换过程不断游戏）：</p>
+        <ol>
+          <li><span class="tag ok">LAN 直连</span>：同路由器/同宿舍局域网直通，通常 &lt; 2 ms。</li>
+          <li><span class="tag v6">IPv6 直连</span>：4-over-6 原生公网 IPv6 直连，绕开多层 IPv4 NAT。</li>
+          <li><span class="tag v4">IPv4 打洞</span>：可能附带对称穿透策略后缀，如 <code>· 端口预测</code>、<code>· 生日悖论</code>、<code>· 反对角</code>（原理详解见 <a href="how-it-works.html">穿透原理 Lab</a>）。</li>
+          <li><span class="tag warn">VPS 中继</span>：P2P 暂未通时由 VPS 转发 WireGuard 密文兜底，同时后台持续探测直连，打通后自动升级。</li>
+        </ol>
+
+        <h3>延迟 / 抖动、速率与隧道内「测速」</h3>
+        <ul>
+          <li><strong>延迟 / 抖动</strong>：格式为 <code>16.4 ms ±1.1</code>，前者为探测 RTT，后者为 RFC 3550 平滑抖动（抖动越低，动作/RTS 游戏越丝滑）。</li>
+          <li><strong>实时流量与直连占比</strong>：鼠标悬停在每行速率（如 <code>↑36.8 KB/s ↓22.9 KB/s</code>）上，可查看该节点累计收发字节数与<strong>直连包占比 %</strong>。</li>
+          <li><strong>隧道内「测速」按钮</strong>：发送 4 个内置加密 ICMP 探测包（ID <code>0x4C50</code>），即使对方开了 Windows 防火墙拦截系统 ping 也能准确测出端到端隧道延迟、抖动与丢包，结果打印在底部「事件流」。</li>
+        </ul>
+      </section>
+
+      <!-- 5. VPS -->
+      <section id="vps" class="docs-section">
+        <h2>5. 自托管 VPS 部署</h2>
+        <p>
+          LANParty 服务端非常轻量（内存占用通常 &lt; 30 MB，1 核 512 MB 的入门 VPS 即可轻松带几十人开黑）。推荐优先选择<strong>同时具备公网 IPv4 和 IPv6</strong> 的机器，以开启完整的 4-over-6 探测能力。
+        </p>
+
+        <h3>防火墙必须放行的端口</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>端口</th>
+                <th>协议</th>
+                <th>用途</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td class="mono">80 / 443</td><td class="mono">TCP</td><td>Caddy 自动申请/续签 Let's Encrypt TLS 证书与 HTTPS / WSS 信令</td></tr>
+              <tr><td class="mono">3478</td><td class="mono">UDP</td><td>主 UDP 加密中继与公网地址探测（Echo 端口 1）</td></tr>
+              <tr><td class="mono">3479</td><td class="mono">UDP</td><td><strong>推荐放行</strong>：第二 Echo 端口（默认主端口 +1），用于双端口对称 NAT 精确分类</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>方式 A：Docker Compose + Caddy 自动 HTTPS（推荐）</h3>
+        <p>将域名（例如 <code>party.example.com</code>）的 <code>A</code> 和 <code>AAAA</code> 记录解析到你的 VPS 后执行：</p>
+        <div class="code-block">
+          <div class="code-block-head">
+            <span>VPS Shell · Docker Compose</span>
+            <button class="copy-btn" type="button" data-copy-target="guideDocker">复制</button>
+          </div>
+          <pre><code id="guideDocker">git clone https://github.com/ljyloi/lanparty.git
+cd lanparty
+LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=换一把你自己的群密钥 docker compose up -d --build</code></pre>
+        </div>
+        <p>查看服务端实时状态（活跃房间数、在线玩家数、中继转发包数与限流丢包数）：</p>
+        <div class="code-block">
+          <div class="code-block-head">
+            <span>状态查询 API</span>
+            <button class="copy-btn" type="button" data-copy-target="guideStats">复制</button>
+          </div>
+          <pre><code id="guideStats">curl -H "X-LANParty-Secret: 换一把你自己的群密钥" https://party.example.com/api/stats</code></pre>
+        </div>
+
+        <h3>方式 B：裸机 Linux + systemd 直接运行</h3>
+        <p>从 Releases 下载 <code>lanparty-server-linux-amd64.tar.gz</code>（或 <code>arm64</code>），参考仓库中的 <a href="https://github.com/ljyloi/lanparty/blob/main/deploy/lanparty-server.service" target="_blank" rel="noopener">deploy/lanparty-server.service</a> 与 <a href="https://github.com/ljyloi/lanparty/blob/main/deploy/Caddyfile" target="_blank" rel="noopener">deploy/Caddyfile</a> 配置开机自启。</p>
+      </section>
+
+      <!-- 6. CLI -->
+      <section id="cli" class="docs-section">
+        <h2>6. 命令行（CLI）参数速查</h2>
+
+        <h3>服务端 <code>lanparty-server</code></h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>参数</th><th>默认值</th><th>说明</th></tr>
+            </thead>
+            <tbody>
+              <tr><td class="mono">-http</td><td class="mono">127.0.0.1:8080</td><td>HTTP / WebSocket 信令监听地址（非回环监听需配置 TLS）</td></tr>
+              <tr><td class="mono">-tls-cert / -tls-key</td><td class="mono">-</td><td>PEM 证书链与私钥路径（直接暴露公网 WSS 时使用）</td></tr>
+              <tr><td class="mono">-udp</td><td class="mono">:3478</td><td>主 UDP 加密中继与 Echo 监听地址</td></tr>
+              <tr><td class="mono">-udp-echo2</td><td class="mono">主端口 +1</td><td>第二 Echo 端口（用于对称 NAT 探测；填 <code>off</code> 关闭）</td></tr>
+              <tr><td class="mono">-public-relay</td><td class="mono">-</td><td>向客户端下发的公网中继地址（如 <code>party.example.com:3478</code>）</td></tr>
+              <tr><td class="mono">-secret</td><td class="mono">$LANPARTY_SECRET</td><td>群共享密钥（留空则不校验）</td></tr>
+              <tr><td class="mono">-max-players</td><td class="mono">16</td><td>单房间最大人数上限</td></tr>
+              <tr><td class="mono">-reconnect-grace</td><td class="mono">25s</td><td>断线重连宽限期（期间保留虚拟 IP 与房主房间）</td></tr>
+              <tr><td class="mono">-relay-max-pps</td><td class="mono">2000</td><td>单节点中继发包速率上限（包/秒，0 为不限）</td></tr>
+              <tr><td class="mono">-relay-max-bytes-per-sec</td><td class="mono">4194304</td><td>单节点中继带宽上限（默认 4 MB/s，0 为不限）</td></tr>
+              <tr><td class="mono">-version</td><td class="mono">false</td><td>打印构建版本号并退出</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>客户端 <code>lanparty-agent</code></h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>参数</th><th>默认值</th><th>说明</th></tr>
+            </thead>
+            <tbody>
+              <tr><td class="mono">-invite</td><td class="mono">-</td><td>一键房间邀请口令（<code>LP1-...</code>），自动填入服务器、密钥、房间与密码</td></tr>
+              <tr><td class="mono">-server</td><td class="mono">ws://127.0.0.1:8080/ws</td><td>信令 WebSocket URL（公网使用 <code>wss://</code>）</td></tr>
+              <tr><td class="mono">-secret</td><td class="mono">$LANPARTY_SECRET</td><td>群密钥</td></tr>
+              <tr><td class="mono">-room / -password</td><td class="mono">-</td><td>房间号与可选房间密码</td></tr>
+              <tr><td class="mono">-role</td><td class="mono">guest</td><td>角色：<code>host</code>（房主 10.10.0.1）或 <code>guest</code>（玩家）</td></tr>
+              <tr><td class="mono">-name</td><td class="mono">Player</td><td>玩家显示昵称</td></tr>
+              <tr><td class="mono">-game / -title / -game-port</td><td class="mono">-</td><td>房主展示在大厅的游戏名、标题和端口</td></tr>
+              <tr><td class="mono">-relay-only</td><td class="mono">false</td><td>禁用 P2P 打洞，强制走 VPS 中继（排障用）</td></tr>
+              <tr><td class="mono">-list</td><td class="mono">false</td><td>拉取并打印当前大厅房间列表后退出</td></tr>
+              <tr><td class="mono">-net-check</td><td class="mono">false</td><td>执行双栈 UDP Echo 与 NAT 类型体检后退出（无需管理员权限）</td></tr>
+              <tr><td class="mono">-version</td><td class="mono">false</td><td>打印构建版本号并退出</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 7. FAQ -->
+      <section id="faq" class="docs-section">
+        <h2>7. 常见问题排障 FAQ</h2>
+
+        <details class="faq-item" open>
+          <summary>隧道内「测速」通了，但游戏里搜不到房间或连不上房主？</summary>
+          <div class="faq-body">
+            <p>如果点「测速」能收到 4/4 回包，说明 LANParty 虚拟局域网本身已经 100% 互通。此时请排查游戏侧：</p>
+            <p>1. <strong>Windows 防火墙拦了游戏进程</strong>：检查房主电脑的 Windows Defender 防火墙是否放行了该游戏的「专用网络」入站规则（部分游戏首次启动弹窗点错了「取消」会被拦截）。</p>
+            <p>2. <strong>游戏本身绑定了错误的网卡</strong>：部分老游戏若本机有多个虚拟网卡（如 VPN/虚拟机），可能未绑定 <code>10.10.0.1</code>。临时关闭冲突的代理软件或直接用游戏内「按 IP 直连 <code>10.10.0.1:端口</code>」即可绕过局域网发现。</p>
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary>Windows 启动提示「缺少管理员权限」或「未找到 wintun.dll」？</summary>
+          <div class="faq-body">
+            <p>请确认从 <a href="https://www.wintun.net/" target="_blank" rel="noopener">wintun.net</a> 下载的是 <strong>amd64</strong> 架构的 <code>wintun.dll</code>（不要拿错 x86 或 arm64），直接放到 <code>lanparty-gui.exe</code> 同级目录，然后右键选择「以管理员身份运行」。</p>
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary>macOS 提示「无法验证开发者 / 已损坏」或创建 utun 失败？</summary>
+          <div class="faq-body">
+            <p>由于开源软件未购买 Apple 开发者公证，浏览器下载的 <code>LANParty.app</code> 会被系统打上 Quarantine 标记。请先在终端执行 <code>xattr -dr com.apple.quarantine ./LANParty.app</code>，再使用 <code>sudo ./LANParty.app/Contents/MacOS/lanparty-gui</code> 启动。</p>
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary>为什么某位玩家一直显示「VPS 中继」没有升到直连？</summary>
+          <div class="faq-body">
+            <p>1. 先看成员表里的<strong>网络类型</strong>：如果房主和该玩家都没有 IPv6，且双方至少一方是「IPv4 · 随机对称」（如 4G/5G 手机热点或严格公司防火墙），P2P 打洞概率会较低，LANParty 会自动由 VPS 加密中继保证流畅联机。</p>
+            <p>2. 建议检查 VPS 是否同时开放了 <code>3479/udp</code>（第二 Echo 端口）；未开放时服务端无法分类对称 NAT，也就无法启用端口预测/反对角进阶打洞策略。</p>
+            <p>3. 优先让显示「IPv6」或「Cone」的朋友担任房主，直连成功率会大幅提升。</p>
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary>提示「virtual subnet 10.10.0.0/24 overlaps existing route」怎么处理？</summary>
+          <div class="faq-body">
+            <p>说明你的电脑上另一个 VPN、公司内网或 Docker 虚拟网卡已经占用了 <code>10.10.0.0/24</code> 网段。为了避免打断你现有的网络连接，LANParty 主动拒绝覆盖路由。请先断开冲突的 VPN 连接后再加入 LANParty 房间。</p>
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary>服务端中继会看到我们的游戏数据或密码吗？</summary>
+          <div class="faq-body">
+            <p>不会。所有进入虚拟网卡的游戏流量都在客户端本地用 <strong>WireGuard（Noise_IKpsk2 + ChaCha20-Poly1305）</strong> 加密，私钥从未离开过你的电脑。VPS 中继只能看到外层加密 UDP 载荷和目标 PeerID，无法解密任何游戏内容。</p>
+          </div>
+        </details>
+      </section>
+    </article>
+  </div>
+
+  <footer class="site-footer">
+    <div class="site-footer-inner">
+      <span>LANParty 使用手册 · 文档随仓库同步更新</span>
+      <div class="footer-links">
+        <a href="index.html">返回首页</a>
+        <a href="how-it-works.html">穿透原理 Lab</a>
+        <a href="https://github.com/ljyloi/lanparty/issues" target="_blank" rel="noopener">反馈问题</a>
+        <a href="https://github.com/ljyloi/lanparty" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="site.js"></script>
+</body>
+</html>
