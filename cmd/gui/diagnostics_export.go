@@ -3,11 +3,17 @@ package main
 import (
 	"fmt"
 	"net/url"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
 
 	"github.com/ljyloi/lanparty/internal/version"
+)
+
+var (
+	diagInviteTokenRe = regexp.MustCompile(`LP1-[A-Za-z0-9_-]+`)
+	diagURLTokenRe    = regexp.MustCompile(`(?:https?|wss?)://[^\s\)\]]+`)
 )
 
 // ExportDiagnostics builds a secret-redacted troubleshooting snapshot containing
@@ -44,13 +50,13 @@ func (a *App) ExportDiagnostics(serverURL string, clientLogs []string) string {
 			emptyDash(status.Role), emptyDash(status.RoomCode), emptyDash(status.AssignedIP),
 			emptyDash(status.HostIP), emptyDash(status.SignalingState))
 		if status.Message != "" {
-			fmt.Fprintf(&b, "提示: %s\n", status.Message)
+			fmt.Fprintf(&b, "提示: %s\n", redactDiagnosticText(status.Message))
 		}
 	} else {
 		b.WriteString("状态: 未连接\n")
 	}
 	if status.LastError != "" {
-		fmt.Fprintf(&b, "最近错误: %s\n", status.LastError)
+		fmt.Fprintf(&b, "最近错误: %s\n", redactDiagnosticText(status.LastError))
 	}
 
 	b.WriteString("\n[最近网络体检]\n")
@@ -65,7 +71,7 @@ func (a *App) ExportDiagnostics(serverURL string, clientLogs []string) string {
 			netCheck.IPv4.Reachable, netCheck.IPv4.RTTms, emptyDash(netCheck.IPv4.Local),
 			emptyDash(netCheck.IPv4.Observed), emptyDash(netCheck.IPv4.Result))
 		if netCheck.IPv4.Error != "" {
-			fmt.Fprintf(&b, " (%s)", netCheck.IPv4.Error)
+			fmt.Fprintf(&b, " (%s)", redactDiagnosticText(netCheck.IPv4.Error))
 		}
 		b.WriteByte('\n')
 
@@ -73,7 +79,7 @@ func (a *App) ExportDiagnostics(serverURL string, clientLogs []string) string {
 			netCheck.IPv6.Reachable, netCheck.IPv6.RTTms, emptyDash(netCheck.IPv6.Local),
 			emptyDash(netCheck.IPv6.Observed), emptyDash(netCheck.IPv6.Result))
 		if netCheck.IPv6.Error != "" {
-			fmt.Fprintf(&b, " (%s)", netCheck.IPv6.Error)
+			fmt.Fprintf(&b, " (%s)", redactDiagnosticText(netCheck.IPv6.Error))
 		}
 		b.WriteByte('\n')
 		fmt.Fprintf(&b, "判定建议: %s\n", emptyDash(netCheck.Preference))
@@ -116,12 +122,18 @@ func (a *App) ExportDiagnostics(serverURL string, clientLogs []string) string {
 			if line == "" {
 				continue
 			}
-			b.WriteString(line)
+			b.WriteString(redactDiagnosticText(line))
 			b.WriteByte('\n')
 		}
 	}
 
 	return strings.TrimRight(b.String(), "\n") + "\n"
+}
+
+func redactDiagnosticText(s string) string {
+	s = diagInviteTokenRe.ReplaceAllString(s, "LP1-[REDACTED]")
+	s = diagURLTokenRe.ReplaceAllStringFunc(s, sanitizeServerURL)
+	return s
 }
 
 func sanitizeServerURL(raw string) string {

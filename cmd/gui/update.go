@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -14,7 +17,10 @@ import (
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const defaultReleasePageURL = "https://github.com/ljyloi/lanparty/releases/latest"
+const (
+	defaultReleasePageURL = "https://github.com/ljyloi/lanparty/releases/latest"
+	maxReleaseBodyBytes   = 1 << 20 // 1 MiB
+)
 
 var (
 	latestReleaseAPIURL = "https://api.github.com/repos/ljyloi/lanparty/releases/latest"
@@ -66,7 +72,7 @@ func checkUpdateWith(ctx context.Context, apiURL, current string) (UpdateInfo, e
 	}
 
 	var payload githubReleasePayload
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxReleaseBodyBytes)).Decode(&payload); err != nil {
 		return UpdateInfo{}, err
 	}
 	if payload.TagName == "" {
@@ -108,8 +114,22 @@ func (a *App) OpenReleaseURL(rawURL string) error {
 }
 
 func isAllowedExternalURL(raw string) bool {
-	return strings.HasPrefix(raw, "https://github.com/ljyloi/lanparty/") ||
-		strings.HasPrefix(raw, "https://ljyloi.github.io/lanparty/")
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n\\") {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" || u.Port() != "" {
+		return false
+	}
+	cleaned := path.Clean(u.Path)
+	switch strings.ToLower(u.Hostname()) {
+	case "github.com":
+		return cleaned == "/ljyloi/lanparty" || strings.HasPrefix(cleaned, "/ljyloi/lanparty/")
+	case "ljyloi.github.io":
+		return cleaned == "/lanparty" || strings.HasPrefix(cleaned, "/lanparty/")
+	default:
+		return false
+	}
 }
 
 func summarizeReleaseBody(body string) string {

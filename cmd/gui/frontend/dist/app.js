@@ -221,14 +221,23 @@ function renderPreflightTable(res) {
   let verTier = 'self';
   let verHint = '点击右上角「检查更新」获取最新正式版';
   if (latestUpdateInfo) {
+    const curVer = latestUpdateInfo.current_version || '';
     if (latestUpdateInfo.has_update) {
       verStatus = '发现 ' + latestUpdateInfo.latest_version;
       verTier = 'v6';
-      verHint = '当前 ' + (currentVersionLabel || latestUpdateInfo.current_version) + ' · 点击顶部更新徽章前往下载';
+      verHint = '当前 ' + (currentVersionLabel || curVer) + ' · 点击顶部更新徽章前往下载';
     } else if (latestUpdateInfo.latest_version) {
-      verStatus = currentVersionLabel || latestUpdateInfo.current_version || 'dev';
-      verTier = 'lan';
-      verHint = '最新正式版：' + latestUpdateInfo.latest_version + (verStatus === latestUpdateInfo.latest_version ? '（已是最新）' : '');
+      verStatus = currentVersionLabel || curVer || 'dev';
+      const isDev = !curVer || curVer === 'dev';
+      const isLatest = !isDev && curVer === latestUpdateInfo.latest_version;
+      verTier = isLatest ? 'lan' : 'self';
+      if (isLatest) {
+        verHint = '最新正式版：' + latestUpdateInfo.latest_version + '（已是最新）';
+      } else if (isDev) {
+        verHint = '当前为开发版 · 最新正式版：' + latestUpdateInfo.latest_version;
+      } else {
+        verHint = '最新正式版：' + latestUpdateInfo.latest_version;
+      }
     }
   }
 
@@ -901,7 +910,12 @@ async function checkForUpdates(manual) {
       if (info && info.has_update) {
         toast('发现新版本 ' + info.latest_version + '，可点击顶部徽章前往下载', true);
       } else if (info && info.latest_version) {
-        toast('当前已是最新版本（最新正式版 ' + info.latest_version + '）', true);
+        const isDev = !info.current_version || info.current_version === 'dev';
+        if (isDev) {
+          toast('当前为开发版（dev），最新正式版为 ' + info.latest_version, true);
+        } else {
+          toast('当前已是最新版本（' + info.latest_version + '）', true);
+        }
       }
     }
   } catch (err) {
@@ -960,9 +974,10 @@ function renderServerProfiles() {
   }
   const curUrl = value('serverUrl');
   const curRelay = value('relayAddr');
+  const curSecret = rawValue('groupSecret');
   profiles.forEach(function (p, idx) {
     const chip = document.createElement('span');
-    const isActive = p.server_url === curUrl && (p.relay_addr || '') === curRelay;
+    const isActive = p.server_url === curUrl && (p.relay_addr || '') === curRelay && (p.group_secret || '') === curSecret;
     chip.className = 'profile-chip' + (isActive ? ' active' : '');
 
     const useBtn = document.createElement('button');
@@ -1032,6 +1047,12 @@ function showCloseGuard(evt) {
   const modal = $('closeGuardModal');
   const desc = $('closeGuardDesc');
   if (!modal) return;
+  const quitBtn = $('closeGuardQuit');
+  const minBtn = $('closeGuardMinimise');
+  const cancelBtn = $('closeGuardCancel');
+  if (quitBtn) { quitBtn.disabled = false; quitBtn.textContent = '断开并退出'; }
+  if (minBtn) minBtn.disabled = false;
+  if (cancelBtn) cancelBtn.disabled = false;
   const room = evt && evt.room_code ? ('#' + evt.room_code) : '当前房间';
   const roleLabel = evt && evt.role === 'host' ? '房主 HUB（退出会导致房内全员断开）' : '玩家 SPOKE';
   if (desc) {
@@ -1062,7 +1083,7 @@ function loadForm() {
   document.querySelectorAll('input').forEach(function (input) {
     input.addEventListener('change', function () {
       saveForm();
-      if (input.id === 'serverUrl' || input.id === 'relayAddr') {
+      if (input.id === 'serverUrl' || input.id === 'relayAddr' || input.id === 'groupSecret') {
         renderServerProfiles();
       }
     });
@@ -1149,7 +1170,12 @@ function init() {
     }
   });
   $('closeGuardQuit').addEventListener('click', function () {
-    hideCloseGuard();
+    const quitBtn = $('closeGuardQuit');
+    const minBtn = $('closeGuardMinimise');
+    const cancelBtn = $('closeGuardCancel');
+    if (quitBtn) { quitBtn.disabled = true; quitBtn.textContent = '正在断开...'; }
+    if (minBtn) minBtn.disabled = true;
+    if (cancelBtn) cancelBtn.disabled = true;
     if (typeof backend().ForceQuit === 'function') {
       backend().ForceQuit();
     }

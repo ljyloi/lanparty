@@ -93,11 +93,25 @@ func TestCheckUpdateRejectsUntrustedURLAndPrerelease(t *testing.T) {
 	if info.ReleaseURL != defaultReleasePageURL {
 		t.Fatalf("untrusted URL should fall back to %q, got %q", defaultReleasePageURL, info.ReleaseURL)
 	}
-	if isAllowedExternalURL("https://evil.example.com/x") || isAllowedExternalURL("javascript:alert(1)") {
-		t.Fatal("isAllowedExternalURL accepted untrusted URL")
+	for _, bad := range []string{
+		"https://evil.example.com/x",
+		"javascript:alert(1)",
+		"https://github.com/ljyloi/lanparty/../../evil/repo",
+		"https://github.com/ljyloi/lanparty-evil/releases",
+		"https://user:pass@github.com/ljyloi/lanparty/releases/latest",
+		"http://github.com/ljyloi/lanparty/releases/latest",
+	} {
+		if isAllowedExternalURL(bad) {
+			t.Errorf("isAllowedExternalURL accepted untrusted URL %q", bad)
+		}
 	}
-	if !isAllowedExternalURL("https://github.com/ljyloi/lanparty/releases/tag/v0.2.1") {
-		t.Fatal("isAllowedExternalURL rejected official release URL")
+	for _, good := range []string{
+		"https://github.com/ljyloi/lanparty/releases/tag/v0.2.1",
+		"https://ljyloi.github.io/lanparty/guide.html",
+	} {
+		if !isAllowedExternalURL(good) {
+			t.Errorf("isAllowedExternalURL rejected official URL %q", good)
+		}
 	}
 }
 
@@ -112,6 +126,7 @@ func TestExportDiagnosticsRedactsSecrets(t *testing.T) {
 		AssignedIP:     "10.10.0.1",
 		HostIP:         "10.10.0.1",
 		SignalingState: "connected",
+		LastError:      "dial wss://admin:errpass@party.example.com:8443/ws?secret=errleak failed for LP1-ERRINVITE99",
 	}
 	app.localPeerID = 1
 	app.localRole = protocol.RoleHost
@@ -131,7 +146,10 @@ func TestExportDiagnosticsRedactsSecrets(t *testing.T) {
 
 	report := app.ExportDiagnostics(
 		"wss://user:mysecretpass@party.example.com:8443/ws?token=leakme",
-		[]string{"12:00:01 [SYS] 房间已启动"},
+		[]string{
+			"12:00:01 [SYS] 房间已启动",
+			"12:00:02 [SYS] 已解析邀请口令 LP1-LOGSECRET123 (wss://u:p@party.example.com:8443/ws?k=logleak)",
+		},
 	)
 
 	for _, want := range []string{
@@ -142,12 +160,17 @@ func TestExportDiagnosticsRedactsSecrets(t *testing.T) {
 		"240e:3b0::1",
 		"Alice",
 		"12:00:01 [SYS] 房间已启动",
+		"LP1-[REDACTED]",
 	} {
 		if !strings.Contains(report, want) {
 			t.Errorf("diagnostics report missing %q:\n%s", want, report)
 		}
 	}
-	for _, secret := range []string{"mysecretpass", "leakme", "LP1-SUPERSECRETINVITE"} {
+	for _, secret := range []string{
+		"mysecretpass", "leakme", "LP1-SUPERSECRETINVITE",
+		"errpass", "errleak", "LP1-ERRINVITE99",
+		"LP1-LOGSECRET123", "logleak", "u:p@",
+	} {
 		if strings.Contains(report, secret) {
 			t.Errorf("diagnostics report leaked secret %q:\n%s", secret, report)
 		}
