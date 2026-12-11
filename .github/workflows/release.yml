@@ -166,5 +166,6 @@ jobs:
           (cd dist-all && sha256sum *.tar.gz *.zip *.exe > SHA256SUMS.txt)
           ls -lh dist-all/
           gh release create "${GITHUB_REF_NAME}" dist-all/*.tar.gz dist-all/*.zip dist-all/*.exe dist-all/SHA256SUMS.txt \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "LANParty ${GITHUB_REF_NAME}" \
             --generate-notes
