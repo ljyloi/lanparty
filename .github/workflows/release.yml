@@ -33,36 +33,38 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist/work
+          SHORT_SHA="${GITHUB_SHA::7}"
+          BASE_LDFLAGS="-s -w -X github.com/ljyloi/lanparty/internal/version.Version=${GITHUB_REF_NAME} -X github.com/ljyloi/lanparty/internal/version.Commit=${SHORT_SHA}"
 
           # Linux server (amd64 & arm64)
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/work/lanparty-server ./cmd/server
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "${BASE_LDFLAGS}" -o dist/work/lanparty-server ./cmd/server
           tar -C dist/work -czf dist/lanparty-server-linux-amd64.tar.gz lanparty-server
           rm -f dist/work/lanparty-server
 
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o dist/work/lanparty-server ./cmd/server
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "${BASE_LDFLAGS}" -o dist/work/lanparty-server ./cmd/server
           tar -C dist/work -czf dist/lanparty-server-linux-arm64.tar.gz lanparty-server
           rm -f dist/work/lanparty-server
 
           # Linux agent (amd64)
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/work/lanparty-agent ./cmd/agent
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "${BASE_LDFLAGS}" -o dist/work/lanparty-agent ./cmd/agent
           tar -C dist/work -czf dist/lanparty-agent-linux-amd64.tar.gz lanparty-agent
           rm -f dist/work/lanparty-agent
 
           # Linux Wails GUI (amd64)
-          GOOS=linux GOARCH=amd64 go build -tags production,webkit2_41 -trimpath -ldflags "-s -w" -o dist/work/lanparty-gui ./cmd/gui
+          GOOS=linux GOARCH=amd64 go build -tags production,webkit2_41 -trimpath -ldflags "${BASE_LDFLAGS}" -o dist/work/lanparty-gui ./cmd/gui
           tar -C dist/work -czf dist/lanparty-gui-linux-amd64.tar.gz lanparty-gui
           rm -f dist/work/lanparty-gui
 
           # Windows server, agent, and portable GUI (amd64)
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/work/lanparty-server.exe ./cmd/server
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "${BASE_LDFLAGS}" -o dist/work/lanparty-server.exe ./cmd/server
           (cd dist/work && zip -q ../lanparty-server-windows-amd64.zip lanparty-server.exe)
           rm -f dist/work/lanparty-server.exe
 
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/work/lanparty-agent.exe ./cmd/agent
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "${BASE_LDFLAGS}" -o dist/work/lanparty-agent.exe ./cmd/agent
           (cd dist/work && zip -q ../lanparty-agent-windows-amd64.zip lanparty-agent.exe)
           rm -f dist/work/lanparty-agent.exe
 
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags production -trimpath -ldflags "-H=windowsgui -s -w" -o dist/work/lanparty-gui.exe ./cmd/gui
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags production -trimpath -ldflags "-H=windowsgui ${BASE_LDFLAGS}" -o dist/work/lanparty-gui.exe ./cmd/gui
           (cd dist/work && zip -q ../lanparty-gui-windows-amd64.zip lanparty-gui.exe)
           rm -rf dist/work
 

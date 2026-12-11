@@ -19,6 +19,7 @@ import (
 	"github.com/ljyloi/lanparty/internal/agent/netstack"
 	"github.com/ljyloi/lanparty/internal/agent/signaling"
 	"github.com/ljyloi/lanparty/internal/agent/tunnel"
+	"github.com/ljyloi/lanparty/internal/version"
 	"github.com/ljyloi/lanparty/pkg/protocol"
 )
 
@@ -29,6 +30,7 @@ func main() {
 	var memPing bool
 	var listRooms bool
 	var netCheck bool
+	var showVersion bool
 	var inviteCode string
 
 	flag.StringVar(&cfg.ServerURL, "server", cfg.ServerURL, "Signaling WebSocket URL")
@@ -47,7 +49,13 @@ func main() {
 	flag.BoolVar(&memPing, "mem-ping", false, "Run with in-memory TUN that auto-replies to ICMP pings (for single-host testing)")
 	flag.BoolVar(&listRooms, "list", false, "List rooms in the server lobby and exit")
 	flag.BoolVar(&netCheck, "net-check", false, "Check IPv4 and IPv6 UDP connectivity to the relay and exit")
+	flag.BoolVar(&showVersion, "version", false, "Print build version and exit")
 	flag.Parse()
+
+	if showVersion {
+		fmt.Printf("lanparty-agent %s\n", version.String())
+		return
+	}
 
 	if strings.TrimSpace(inviteCode) != "" {
 		inv, err := protocol.DecodeInvite(inviteCode)
