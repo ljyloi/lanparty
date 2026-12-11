@@ -501,11 +501,15 @@ func (s *Server) advertisedEcho2Addr() string {
 	return bound
 }
 
+func isEasyIPv4NAT(t protocol.NATType) bool {
+	return t == protocol.NATPublic || t == protocol.NATCone
+}
+
 // negotiatePunchStrategy selects the optimal IPv4 hole-punching strategy pair
 // given both peers' dual-port NAT classifications:
 //   - SymmetricSeq <-> SymmetricSeq: Wei et al. (2008) / Tobe et al. (2010) Anti-Diagonal
-//   - Cone <-> SymmetricSeq: predicted sequential port window scan
-//   - Cone <-> SymmetricRand: Tailscale Birthday Paradox (M openers x N scanners)
+//   - Public/Cone <-> SymmetricSeq: predicted sequential port window scan
+//   - Public/Cone <-> SymmetricRand: Tailscale Birthday Paradox (M openers x N scanners)
 //   - SymmetricRand <-> Symmetric*: standard fallback (IPv6/LAN direct or VPS Relay)
 func negotiatePunchStrategy(a, b protocol.Endpoints) (forA, forB protocol.PunchStrategy) {
 	if a.V4 == "" || b.V4 == "" {
@@ -515,13 +519,13 @@ func negotiatePunchStrategy(a, b protocol.Endpoints) (forA, forB protocol.PunchS
 	switch {
 	case na == protocol.NATSymmetricSeq && nb == protocol.NATSymmetricSeq:
 		return protocol.PunchAntiDiagUp, protocol.PunchAntiDiagDown
-	case na == protocol.NATSymmetricSeq && (nb == protocol.NATCone || nb == protocol.NATUnknown):
+	case na == protocol.NATSymmetricSeq && (isEasyIPv4NAT(nb) || nb == protocol.NATUnknown):
 		return protocol.PunchStandard, protocol.PunchPortPredict
-	case (na == protocol.NATCone || na == protocol.NATUnknown) && nb == protocol.NATSymmetricSeq:
+	case (isEasyIPv4NAT(na) || na == protocol.NATUnknown) && nb == protocol.NATSymmetricSeq:
 		return protocol.PunchPortPredict, protocol.PunchStandard
-	case na == protocol.NATSymmetricRand && nb == protocol.NATCone:
+	case na == protocol.NATSymmetricRand && isEasyIPv4NAT(nb):
 		return protocol.PunchBirthdayOpener, protocol.PunchBirthdayScanner
-	case na == protocol.NATCone && nb == protocol.NATSymmetricRand:
+	case isEasyIPv4NAT(na) && nb == protocol.NATSymmetricRand:
 		return protocol.PunchBirthdayScanner, protocol.PunchBirthdayOpener
 	default:
 		return protocol.PunchStandard, protocol.PunchStandard
@@ -595,6 +599,7 @@ func (s *Server) onEndpointsUpdate(client *wsClient, env protocol.Envelope) {
 	if !ok {
 		return
 	}
+	s.broadcastRoster(roomCode, 0)
 
 	relayAddr := s.advertisedRelayAddr()
 	memberInfo := memberToPeerInfo(member, relayAddr)

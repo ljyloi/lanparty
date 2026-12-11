@@ -60,9 +60,57 @@ func ShiftPort(base uint16, delta int) uint16 {
 	return uint16(ephemeralPortMin + offset)
 }
 
+// IsPublicIPv4 reports whether ip is a globally routable IPv4 address
+// (excluding loopback, RFC 1918 private, RFC 6598 CGNAT 100.64.0.0/10, link-local, and multicast).
+func IsPublicIPv4(ip net.IP) bool {
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	if ip4.IsLoopback() || ip4.IsPrivate() || ip4.IsLinkLocalUnicast() ||
+		ip4.IsLinkLocalMulticast() || ip4.IsMulticast() || ip4.IsUnspecified() {
+		return false
+	}
+	// RFC 6598 Carrier-Grade NAT (100.64.0.0/10)
+	if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+		return false
+	}
+	return true
+}
+
+// IsDirectPublicIPv4 reports whether the Echo-observed public IPv4 endpoint matches
+// a local socket's exact IP and port with zero NAT translation.
+func IsDirectPublicIPv4(localIP net.IP, localPort uint16, observed *net.UDPAddr) bool {
+	if observed == nil || localPort == 0 || observed.Port != int(localPort) || !IsPublicIPv4(observed.IP) {
+		return false
+	}
+	if localIP != nil && !localIP.IsUnspecified() {
+		return localIP.Equal(observed.IP)
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip != nil && ip.Equal(observed.IP) {
+			return true
+		}
+	}
+	return false
+}
+
 // NATTypeLabel returns a human-readable Chinese description of the detected NAT type.
 func NATTypeLabel(t protocol.NATType, stride int) string {
 	switch t {
+	case protocol.NATPublic:
+		return "公网 IPv4（无 NAT 直连）"
 	case protocol.NATCone:
 		return "Cone NAT（直连友好）"
 	case protocol.NATSymmetricSeq:
@@ -100,7 +148,14 @@ func MeasureIPv4NAT(ctx context.Context, primaryTarget, secondaryTarget string) 
 	local = netip.AddrPortFrom(local.Addr().Unmap().WithZone(""), local.Port())
 
 	m1 := echoOnceOnConn(ctx, conn, p1Addr, local)
-	if m1.Err != nil || secondaryTarget == "" {
+	if m1.Err != nil {
+		return m1, protocol.NATUnknown, 0
+	}
+	obs1 := &net.UDPAddr{IP: net.IP(m1.Observed.Addr().AsSlice()), Port: int(m1.Observed.Port())}
+	if IsDirectPublicIPv4(net.IP(local.Addr().AsSlice()), local.Port(), obs1) {
+		return m1, protocol.NATPublic, 0
+	}
+	if secondaryTarget == "" {
 		return m1, protocol.NATUnknown, 0
 	}
 

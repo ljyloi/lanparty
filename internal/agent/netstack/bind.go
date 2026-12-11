@@ -84,6 +84,7 @@ type peerEntry struct {
 	state        *PeerPathState
 	candidates   []*net.UDPAddr
 	lastNotified PathKind
+	lastStrategy protocol.PunchStrategy
 	directConn   udpConn
 	directRemote *net.UDPAddr
 	directCancel context.CancelFunc
@@ -344,16 +345,25 @@ func (b *MagicBind) ProbeEndpointsWithRelay(ctx context.Context, probeTarget str
 
 // ProbeEndpointsWithEcho2 runs ProbeEndpointsWithRelay against relayTarget and, when
 // echo2Target is provided and IPv4 succeeded, immediately sends a follow-up EchoReq on
-// the exact same udp4 socket to echo2Target to classify IPv4 NAT behavior (Cone vs
-// Symmetric-Seq with stride vs Symmetric-Rand) and refresh Endpoints.V4 to the latest port.
+// the exact same udp4 socket to echo2Target to classify IPv4 NAT behavior (Public vs
+// Cone vs Symmetric-Seq with stride vs Symmetric-Rand) and refresh Endpoints.V4 to the latest port.
 func (b *MagicBind) ProbeEndpointsWithEcho2(ctx context.Context, relayTarget, echo2Target string) ProbeResult {
 	result := b.ProbeEndpointsWithRelay(ctx, relayTarget)
-	if echo2Target == "" || result.Endpoints.V4 == "" || b.mux.V4LocalAddr() == nil {
+	v4Local := b.mux.V4LocalAddr()
+	if result.Endpoints.V4 == "" || v4Local == nil {
 		return result
 	}
 
 	p1Addr, err := ParseUDPAddr(result.Endpoints.V4)
 	if err != nil || p1Addr.Port <= 0 {
+		return result
+	}
+	if IsDirectPublicIPv4(v4Local.IP, uint16(v4Local.Port), p1Addr) {
+		result.Endpoints.NATType = protocol.NATPublic
+		result.Endpoints.PortStride = 0
+		return result
+	}
+	if echo2Target == "" {
 		return result
 	}
 	echo2Addr, err := net.ResolveUDPAddr("udp4", echo2Target)
@@ -559,6 +569,20 @@ func (b *MagicBind) AllPeerPaths() map[uint64]Candidate {
 	for _, pe := range entries {
 		if active := pe.state.CurrentPath(); active != nil {
 			out[pe.peerID] = *active
+		}
+	}
+	return out
+}
+
+// AllPeerStrategies returns the most recent non-standard symmetric punch strategy
+// negotiated for each registered peer (for UI telemetry).
+func (b *MagicBind) AllPeerStrategies() map[uint64]protocol.PunchStrategy {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	out := make(map[uint64]protocol.PunchStrategy, len(b.peers))
+	for pid, pe := range b.peers {
+		if pe.lastStrategy != protocol.PunchStandard {
+			out[pid] = pe.lastStrategy
 		}
 	}
 	return out

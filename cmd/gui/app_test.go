@@ -93,25 +93,31 @@ func TestMeasurementResult(t *testing.T) {
 
 func TestBuildMemberViewsAndPreflight(t *testing.T) {
 	roster := []protocol.RoomMember{
-		{PeerID: 1, PlayerName: "Alice", Role: protocol.RoleHost, VirtualIP: "10.10.0.1", Online: true},
-		{PeerID: 2, PlayerName: "Bob", Role: protocol.RoleGuest, VirtualIP: "10.10.0.2", Online: true},
-		{PeerID: 3, PlayerName: "Charlie", Role: protocol.RoleGuest, VirtualIP: "10.10.0.3", Online: false},
+		{PeerID: 1, PlayerName: "Alice", Role: protocol.RoleHost, VirtualIP: "10.10.0.1", Online: true, HasIPv6: true, HasIPv4: true, NATType: protocol.NATPublic},
+		{PeerID: 2, PlayerName: "Bob", Role: protocol.RoleGuest, VirtualIP: "10.10.0.2", Online: true, HasIPv4: true, NATType: protocol.NATSymmetricSeq, PortStride: 2},
+		{PeerID: 3, PlayerName: "Charlie", Role: protocol.RoleGuest, VirtualIP: "10.10.0.3", Online: false, HasIPv4: true, NATType: protocol.NATSymmetricRand},
 	}
 	paths := map[uint64]netstack.Candidate{
 		1: {Kind: netstack.PathIPv6Direct, RTT: 12500 * time.Microsecond},
 	}
+	strategies := map[uint64]protocol.PunchStrategy{
+		1: protocol.PunchAntiDiagDown,
+	}
 
-	guestViews := buildMemberViews(roster, 2, protocol.RoleGuest, paths)
+	guestViews := buildMemberViews(roster, 2, protocol.RoleGuest, paths, strategies)
 	if len(guestViews) != 3 {
 		t.Fatalf("got %d views, want 3", len(guestViews))
 	}
 	if guestViews[0].PathKind != "IPv6 直连" || guestViews[0].PathTier != "v6" || !guestViews[0].HasRTT || guestViews[0].RTTms != 12.5 {
 		t.Fatalf("unexpected host view from guest: %+v", guestViews[0])
 	}
-	if !guestViews[1].IsSelf || guestViews[1].PathKind != "本机" || guestViews[1].PathTier != "self" {
+	if guestViews[0].NetworkLabel != "IPv6 · 公网 IPv4" || guestViews[0].NetworkTier != "public" || guestViews[0].PunchStrategy != "反对角" {
+		t.Fatalf("unexpected host network profile: %+v", guestViews[0])
+	}
+	if !guestViews[1].IsSelf || guestViews[1].PathKind != "本机" || guestViews[1].PathTier != "self" || guestViews[1].NetworkLabel != "IPv4 · 对称 +2" || guestViews[1].NetworkTier != "warn" {
 		t.Fatalf("unexpected self view: %+v", guestViews[1])
 	}
-	if guestViews[2].Online || guestViews[2].PathKind != "经房主转发" || guestViews[2].PathTier != "hub" {
+	if guestViews[2].Online || guestViews[2].PathKind != "经房主转发" || guestViews[2].PathTier != "hub" || guestViews[2].NetworkLabel != "IPv4 · 随机对称" || guestViews[2].NetworkTier != "hard" {
 		t.Fatalf("unexpected peer guest view: %+v", guestViews[2])
 	}
 

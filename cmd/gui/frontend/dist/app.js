@@ -357,17 +357,31 @@ function renderTopology(members) {
   hubName.textContent = (host.player_name || 'Host').slice(0, 8);
   svg.appendChild(hubName);
 
+  if (host.network_label) {
+    const hubNat = svgEl('text', {
+      x: cx, y: cy + 35, 'text-anchor': 'middle',
+      fill: cMuted, 'font-size': 8.5, 'font-family': 'var(--font-mono)'
+    });
+    hubNat.textContent = host.network_label;
+    svg.appendChild(hubNat);
+  }
+
   // Draw Spoke nodes
   nodes.forEach(function (n) {
     const m = n.member;
     const dotColor = m.online ? (m.is_self ? cAccent : cOk) : cWarn;
-    svg.appendChild(svgEl('circle', {
+    const g = svgEl('g', {});
+    const tip = svgEl('title', {});
+    tip.textContent = (m.player_name || 'Player') + ' (' + m.virtual_ip + ')' + (m.network_label ? (' · ' + m.network_label) : '');
+    g.appendChild(tip);
+
+    g.appendChild(svgEl('circle', {
       cx: n.x, cy: n.y, r: 17,
       fill: cSurface,
       stroke: m.is_self ? cAccent : cBorder,
       'stroke-width': m.is_self ? 2 : 1.4
     }));
-    svg.appendChild(svgEl('circle', {
+    g.appendChild(svgEl('circle', {
       cx: n.x + 12, cy: n.y - 12, r: 3.5,
       fill: dotColor
     }));
@@ -377,7 +391,7 @@ function renderTopology(members) {
       fill: cText, 'font-size': 10.5, 'font-family': 'var(--font-mono)', 'font-weight': 600
     });
     ipTxt.textContent = '.' + octet;
-    svg.appendChild(ipTxt);
+    g.appendChild(ipTxt);
 
     const nameTxt = svgEl('text', {
       x: n.x, y: n.y + 29, 'text-anchor': 'middle',
@@ -386,7 +400,17 @@ function renderTopology(members) {
       'font-weight': m.is_self ? 600 : 400
     });
     nameTxt.textContent = (m.player_name || 'Player').slice(0, 10) + (m.is_self ? ' (我)' : '');
-    svg.appendChild(nameTxt);
+    g.appendChild(nameTxt);
+
+    if (m.network_label) {
+      const natTxt = svgEl('text', {
+        x: n.x, y: n.y + 40, 'text-anchor': 'middle',
+        fill: cMuted, 'font-size': 8.5, 'font-family': 'var(--font-mono)'
+      });
+      natTxt.textContent = m.network_label;
+      g.appendChild(natTxt);
+    }
+    svg.appendChild(g);
   });
 }
 
@@ -402,8 +426,8 @@ function renderMembers(members) {
   tbody.textContent = '';
   if (!currentMembers.length) {
     const empty = document.createElement('tr');
-    const td = cell(empty, '加入或创建房间后显示在线成员与实时链路', 'muted');
-    td.colSpan = 6;
+    const td = cell(empty, '加入或创建房间后显示在线成员、网络类型与实时链路', 'muted');
+    td.colSpan = 7;
     tbody.appendChild(empty);
     return;
   }
@@ -415,6 +439,13 @@ function renderMembers(members) {
     cell(row, m.role === 'host' ? 'HUB' : 'SPOKE', 'mono muted');
     cell(row, m.virtual_ip, 'mono');
 
+    const natTd = document.createElement('td');
+    const natTag = document.createElement('span');
+    natTag.className = 'nat-tag ' + (m.network_tier || 'muted');
+    natTag.textContent = m.network_label || '待探测';
+    natTd.appendChild(natTag);
+    row.appendChild(natTd);
+
     const statusTd = document.createElement('td');
     const dot = document.createElement('span');
     dot.className = 'dot ' + (m.online ? 'online' : 'reconnecting');
@@ -425,7 +456,7 @@ function renderMembers(members) {
     const pathTd = document.createElement('td');
     const tag = document.createElement('span');
     tag.className = 'path-tag ' + (m.path_tier || 'relay');
-    tag.textContent = m.path_kind || '-';
+    tag.textContent = (m.path_kind || '-') + (m.punch_strategy ? (' · ' + m.punch_strategy) : '');
     if (m.path_addr) tag.title = m.path_addr;
     pathTd.appendChild(tag);
     row.appendChild(pathTd);

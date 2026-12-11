@@ -74,6 +74,7 @@ type NATType string
 
 const (
 	NATUnknown       NATType = ""
+	NATPublic        NATType = "public"         // Direct public IPv4 with no NAT translation
 	NATCone          NATType = "cone"           // Endpoint-Independent Mapping (easy to punch)
 	NATSymmetricSeq  NATType = "symmetric_seq"  // Address/Port-Dependent with predictable sequential stride
 	NATSymmetricRand NATType = "symmetric_rand" // Address/Port-Dependent with random/unpredictable ports
@@ -131,13 +132,18 @@ type JoinRoomRequest struct {
 	ResumeToken string    `json:"resume_token,omitempty"`
 }
 
-// RoomMember describes a participant in the room for live roster display.
+// RoomMember describes a participant in the room for live roster display,
+// including their detected IPv6/IPv4 reachability and IPv4 NAT classification.
 type RoomMember struct {
-	PeerID     uint64 `json:"peer_id"`
-	PlayerName string `json:"player_name,omitempty"`
-	Role       Role   `json:"role"`
-	VirtualIP  string `json:"virtual_ip"`
-	Online     bool   `json:"online"`
+	PeerID     uint64  `json:"peer_id"`
+	PlayerName string  `json:"player_name,omitempty"`
+	Role       Role    `json:"role"`
+	VirtualIP  string  `json:"virtual_ip"`
+	Online     bool    `json:"online"`
+	HasIPv6    bool    `json:"has_ipv6,omitempty"`
+	HasIPv4    bool    `json:"has_ipv4,omitempty"`
+	NATType    NATType `json:"nat_type,omitempty"`
+	PortStride int     `json:"port_stride,omitempty"`
 }
 
 // RoomJoinedResponse confirms room entry and delivers virtual IP, relay credentials, and roster.

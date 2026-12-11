@@ -51,17 +51,20 @@ type PreflightStatus struct {
 }
 
 type MemberView struct {
-	PeerID     string  `json:"peer_id"`
-	PlayerName string  `json:"player_name"`
-	Role       string  `json:"role"`
-	VirtualIP  string  `json:"virtual_ip"`
-	Online     bool    `json:"online"`
-	IsSelf     bool    `json:"is_self"`
-	PathKind   string  `json:"path_kind"`
-	PathTier   string  `json:"path_tier"`
-	PathAddr   string  `json:"path_addr,omitempty"`
-	RTTms      float64 `json:"rtt_ms"`
-	HasRTT     bool    `json:"has_rtt"`
+	PeerID        string  `json:"peer_id"`
+	PlayerName    string  `json:"player_name"`
+	Role          string  `json:"role"`
+	VirtualIP     string  `json:"virtual_ip"`
+	Online        bool    `json:"online"`
+	IsSelf        bool    `json:"is_self"`
+	NetworkLabel  string  `json:"network_label"`
+	NetworkTier   string  `json:"network_tier"`
+	PathKind      string  `json:"path_kind"`
+	PathTier      string  `json:"path_tier"`
+	PathAddr      string  `json:"path_addr,omitempty"`
+	PunchStrategy string  `json:"punch_strategy,omitempty"`
+	RTTms         float64 `json:"rtt_ms"`
+	HasRTT        bool    `json:"has_rtt"`
 }
 
 type SignalingEvent struct {
@@ -162,11 +165,15 @@ func (a *App) Members() []MemberView {
 	roster := append([]protocol.RoomMember(nil), a.roster...)
 	a.mu.Unlock()
 
-	var paths map[uint64]netstack.Candidate
+	var (
+		paths      map[uint64]netstack.Candidate
+		strategies map[uint64]protocol.PunchStrategy
+	)
 	if bind != nil {
 		paths = bind.AllPeerPaths()
+		strategies = bind.AllPeerStrategies()
 	}
-	return buildMemberViews(roster, localID, localRole, paths)
+	return buildMemberViews(roster, localID, localRole, paths, strategies)
 }
 
 func (a *App) GenerateRoomCode() (string, error) {
@@ -220,15 +227,21 @@ func (a *App) CheckNetwork(serverURL, relayAddr string) (NetworkResult, error) {
 	}
 	switch {
 	case report.IPv6.Observed.Addr().Is6():
-		result.Preference = "原生 IPv6 UDP 可达，非常适合当房主（4-over-6 直连）"
+		if report.IPv4NATType == protocol.NATPublic {
+			result.Preference = "原生 IPv6 + 公网 IPv4 双直连，极佳房主候选"
+		} else {
+			result.Preference = "原生 IPv6 UDP 可达，非常适合当房主（4-over-6 直连）"
+		}
 	case report.IPv4.Observed.Addr().Is4():
 		switch report.IPv4NATType {
+		case protocol.NATPublic:
+			result.Preference = "公网 IPv4 无 NAT 直连，极佳房主候选"
 		case protocol.NATCone:
 			result.Preference = "IPv4 Cone NAT 可达，适合当房主"
 		case protocol.NATSymmetricSeq:
-			result.Preference = "IPv4 对称型 NAT（线性步长），建议优先由 IPv6/Cone 玩家当房主，双端对称将启用反对角打洞"
+			result.Preference = "IPv4 对称型 NAT（线性步长），建议优先由 IPv6/公网/Cone 玩家当房主，双端对称将启用反对角打洞"
 		case protocol.NATSymmetricRand:
-			result.Preference = "IPv4 对称型 NAT（随机端口），建议由 IPv6/Cone 玩家当房主（支持生日悖论打洞）"
+			result.Preference = "IPv4 对称型 NAT（随机端口），建议由 IPv6/公网/Cone 玩家当房主（支持生日悖论打洞）"
 		default:
 			result.Preference = "优先选择 IPv4 UDP 可达的玩家"
 		}
@@ -408,20 +421,32 @@ func (a *App) StopAgent() error {
 	return nil
 }
 
-func buildMemberViews(roster []protocol.RoomMember, localPeerID uint64, localRole protocol.Role, paths map[uint64]netstack.Candidate) []MemberView {
+func buildMemberViews(
+	roster []protocol.RoomMember,
+	localPeerID uint64,
+	localRole protocol.Role,
+	paths map[uint64]netstack.Candidate,
+	strategies map[uint64]protocol.PunchStrategy,
+) []MemberView {
 	views := make([]MemberView, 0, len(roster))
 	for _, m := range roster {
 		name := m.PlayerName
 		if name == "" {
 			name = "Player"
 		}
+		netLabel, netTier := formatMemberNetwork(m)
 		v := MemberView{
-			PeerID:     strconv.FormatUint(m.PeerID, 10),
-			PlayerName: name,
-			Role:       string(m.Role),
-			VirtualIP:  m.VirtualIP,
-			Online:     m.Online,
-			IsSelf:     localPeerID != 0 && m.PeerID == localPeerID,
+			PeerID:       strconv.FormatUint(m.PeerID, 10),
+			PlayerName:   name,
+			Role:         string(m.Role),
+			VirtualIP:    m.VirtualIP,
+			Online:       m.Online,
+			IsSelf:       localPeerID != 0 && m.PeerID == localPeerID,
+			NetworkLabel: netLabel,
+			NetworkTier:  netTier,
+		}
+		if strategies != nil && !v.IsSelf {
+			v.PunchStrategy = formatPunchStrategy(strategies[m.PeerID])
 		}
 		switch {
 		case v.IsSelf:
@@ -454,6 +479,54 @@ func buildMemberViews(roster []protocol.RoomMember, localPeerID uint64, localRol
 		views = append(views, v)
 	}
 	return views
+}
+
+func formatMemberNetwork(m protocol.RoomMember) (label, tier string) {
+	if m.HasIPv6 {
+		switch m.NATType {
+		case protocol.NATPublic:
+			return "IPv6 · 公网 IPv4", "public"
+		case protocol.NATCone:
+			return "IPv6 · Cone", "good"
+		case protocol.NATSymmetricSeq:
+			return fmt.Sprintf("IPv6 · 对称 %+d", m.PortStride), "good"
+		case protocol.NATSymmetricRand:
+			return "IPv6 · 随机对称", "good"
+		default:
+			if m.HasIPv4 {
+				return "IPv6 · IPv4", "good"
+			}
+			return "仅 IPv6", "good"
+		}
+	}
+	switch m.NATType {
+	case protocol.NATPublic:
+		return "公网 IPv4", "public"
+	case protocol.NATCone:
+		return "IPv4 · Cone", "good"
+	case protocol.NATSymmetricSeq:
+		return fmt.Sprintf("IPv4 · 对称 %+d", m.PortStride), "warn"
+	case protocol.NATSymmetricRand:
+		return "IPv4 · 随机对称", "hard"
+	default:
+		if m.HasIPv4 {
+			return "IPv4 · 未测 NAT", "muted"
+		}
+		return "待探测", "muted"
+	}
+}
+
+func formatPunchStrategy(s protocol.PunchStrategy) string {
+	switch s {
+	case protocol.PunchPortPredict:
+		return "端口预测"
+	case protocol.PunchBirthdayOpener, protocol.PunchBirthdayScanner:
+		return "生日悖论"
+	case protocol.PunchAntiDiagUp, protocol.PunchAntiDiagDown:
+		return "反对角"
+	default:
+		return ""
+	}
 }
 
 func formatPathBadge(kind netstack.PathKind) (label, tier string) {

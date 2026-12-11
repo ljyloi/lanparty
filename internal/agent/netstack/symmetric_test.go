@@ -379,6 +379,26 @@ func TestClassifyNATAndShiftPort(t *testing.T) {
 	if got := ShiftPort(1024, -1); got != 65535 {
 		t.Fatalf("ShiftPort(1024, -1) = %d, want 65535", got)
 	}
+
+	// Verify public IPv4 detection excludes loopback, RFC 1918 private, and RFC 6598 CGNAT.
+	if !IsPublicIPv4(net.ParseIP("203.0.113.5")) {
+		t.Fatal("expected 203.0.113.5 to be treated as public IPv4")
+	}
+	for _, nonPub := range []string{"127.0.0.1", "10.0.0.1", "172.16.1.2", "192.168.1.5", "100.64.0.1", "100.127.255.254", "169.254.1.1"} {
+		if IsPublicIPv4(net.ParseIP(nonPub)) {
+			t.Fatalf("expected %s to NOT be treated as public IPv4", nonPub)
+		}
+	}
+	pubObs := &net.UDPAddr{IP: net.ParseIP("203.0.113.5"), Port: 51820}
+	if !IsDirectPublicIPv4(net.ParseIP("203.0.113.5"), 51820, pubObs) {
+		t.Fatal("expected matching public IPv4 + port to be classified as NATPublic")
+	}
+	if IsDirectPublicIPv4(net.ParseIP("192.168.1.5"), 51820, pubObs) {
+		t.Fatal("expected private local IP behind NAT to NOT be classified as NATPublic")
+	}
+	if IsDirectPublicIPv4(net.ParseIP("203.0.113.5"), 51821, pubObs) {
+		t.Fatal("expected translated port to NOT be classified as NATPublic")
+	}
 }
 
 func TestDualPortEchoNATDetection(t *testing.T) {

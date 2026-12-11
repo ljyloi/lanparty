@@ -47,6 +47,11 @@ func (b *MagicBind) StartPunchWithPlan(ctx context.Context, plan PunchPlan) {
 	}
 
 	b.RegisterPeer(plan.PeerID, "", plan.Candidates)
+	b.mu.Lock()
+	if pe, ok := b.peers[plan.PeerID]; ok && plan.Strategy != protocol.PunchStandard {
+		pe.lastStrategy = plan.Strategy
+	}
+	b.mu.Unlock()
 
 	go func() {
 		if plan.StartAtMs > 0 {

@@ -457,6 +457,7 @@ func TestSignalingConcurrentJoinAndHostDisconnect(t *testing.T) {
 }
 
 func TestNegotiatePunchStrategy(t *testing.T) {
+	pub := protocol.Endpoints{V4: "203.0.113.9:30000", NATType: protocol.NATPublic}
 	cone := protocol.Endpoints{V4: "203.0.113.1:30000", NATType: protocol.NATCone}
 	seqA := protocol.Endpoints{V4: "203.0.113.2:40000", NATType: protocol.NATSymmetricSeq, PortStride: 1}
 	seqB := protocol.Endpoints{V4: "203.0.113.3:50000", NATType: protocol.NATSymmetricSeq, PortStride: 2}
@@ -469,6 +470,9 @@ func TestNegotiatePunchStrategy(t *testing.T) {
 		wantA protocol.PunchStrategy
 		wantB protocol.PunchStrategy
 	}{
+		{"Public_Cone", pub, cone, protocol.PunchStandard, protocol.PunchStandard},
+		{"Public_SymSeq", pub, seqA, protocol.PunchPortPredict, protocol.PunchStandard},
+		{"Public_SymRand", pub, rnd, protocol.PunchBirthdayScanner, protocol.PunchBirthdayOpener},
 		{"Cone_Cone", cone, cone, protocol.PunchStandard, protocol.PunchStandard},
 		{"Cone_SymSeq", cone, seqA, protocol.PunchPortPredict, protocol.PunchStandard},
 		{"SymSeq_Cone", seqA, cone, protocol.PunchStandard, protocol.PunchPortPredict},
@@ -520,6 +524,7 @@ func TestSignalingSymmetricStrategyAndEcho2(t *testing.T) {
 		PlayerName: "Alice",
 		WGPubKey:   "host-sym-key",
 		Endpoints: protocol.Endpoints{
+			V6:         "[2001:db8::1]:41000",
 			V4:         "203.0.113.10:41000",
 			NATType:    protocol.NATSymmetricSeq,
 			PortStride: 1,
@@ -550,7 +555,13 @@ func TestSignalingSymmetricStrategyAndEcho2(t *testing.T) {
 			PortStride: 2,
 		},
 	})
-	_ = readUntilType(t, guestWS, protocol.MsgRoomJoined)
+	guestJoined, err := protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, guestWS, protocol.MsgRoomJoined))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(guestJoined.Members) != 2 || !guestJoined.Members[0].HasIPv6 || guestJoined.Members[0].NATType != protocol.NATSymmetricSeq || guestJoined.Members[0].PortStride != 1 || guestJoined.Members[1].PortStride != 2 {
+		t.Fatalf("expected per-member network profile in room_joined roster, got %+v", guestJoined.Members)
+	}
 
 	hostPunch, err := protocol.UnmarshalPayload[protocol.PunchStartEvent](readUntilType(t, hostWS, protocol.MsgPunchStart))
 	if err != nil {

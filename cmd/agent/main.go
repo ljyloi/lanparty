@@ -172,12 +172,14 @@ func writeNetworkReport(out io.Writer, report agent.NetworkReport) error {
 		fmt.Fprintln(w, "Host preference: IPv6 UDP available.")
 	case report.IPv4.Observed.Addr().Is4():
 		switch report.IPv4NATType {
+		case protocol.NATPublic:
+			fmt.Fprintln(w, "Host preference: Direct Public IPv4 (no NAT) available (ideal host candidate).")
 		case protocol.NATCone:
 			fmt.Fprintln(w, "Host preference: IPv4 Cone NAT available (good host candidate).")
 		case protocol.NATSymmetricSeq:
-			fmt.Fprintf(w, "Host preference: IPv4 Symmetric NAT (stride %+d); prefers IPv6/Cone host, or uses predicted/anti-diagonal punching.\n", report.IPv4PortStride)
+			fmt.Fprintf(w, "Host preference: IPv4 Symmetric NAT (stride %+d); prefers IPv6/Public/Cone host, or uses predicted/anti-diagonal punching.\n", report.IPv4PortStride)
 		case protocol.NATSymmetricRand:
-			fmt.Fprintln(w, "Host preference: IPv4 Symmetric NAT (random ports); prefers IPv6/Cone host (supports Birthday Paradox vs Cone).")
+			fmt.Fprintln(w, "Host preference: IPv4 Symmetric NAT (random ports); prefers IPv6/Public/Cone host (supports Birthday Paradox vs Cone).")
 		default:
 			fmt.Fprintln(w, "Host preference: IPv4 UDP available.")
 		}

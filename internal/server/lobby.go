@@ -368,6 +368,10 @@ func (l *Lobby) RoomRoster(roomCode string) []protocol.RoomMember {
 			Role:       m.Role,
 			VirtualIP:  m.VirtualIP,
 			Online:     !m.Disconnected,
+			HasIPv6:    m.Endpoints.V6 != "",
+			HasIPv4:    m.Endpoints.V4 != "",
+			NATType:    m.Endpoints.NATType,
+			PortStride: m.Endpoints.PortStride,
 		})
 	}
 	return roster
