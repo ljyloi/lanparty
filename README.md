@@ -28,7 +28,9 @@ lanparty/
 │       ├── netstack/           # 双栈独立 Socket 复用、Happy Eyeballs 路径择优
 │       └── tunnel/             # WireGuard 引擎抽象、InterceptTUN 拦截规则、Windows 网卡配置
 └── docs/
-    └── design.md               # 详细架构与协议设计文档
+    ├── design.md               # 详细架构与协议设计文档
+    ├── nat-traversal.md        # 穿透原理、对称型 NAT 算法数学推导与论文参考
+    └── how-it-works.html       # 单文件交互式原理演示页（反对角模拟器 / 生日悖论 / 拓扑动画）
 ```
 
 ## 快速开始

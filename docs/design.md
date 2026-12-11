@@ -53,6 +53,16 @@
 
 4-over-6 外层封装开销为 `IPv6(40B) + UDP(8B) + WireGuard(32B) = 80B`（若经中继再加 18B 中继头）。为彻底规避 IPv6 路径 MTU 黑洞，虚拟网卡 MTU 统一设置为 **`1280`**。
 
+### 2.4 双端口 NAT 检测与对称型 NAT 穿透
+
+服务端默认在主端口 `+1`（如 `3479/udp`，可通过 `-udp-echo2` 调整或关闭）提供第二 Echo 端口，客户端使用同一 `udp4` Socket 依次探测即可分类为 `NATCone`、`NATSymmetricSeq`（附带步长 $\Delta$）或 `NATSymmetricRand`，由服务端在 `punch_start` 中下发协商策略：
+
+- **Cone ↔ Symmetric-Seq**：`port_predict` 预测步长窗口扫描。
+- **Cone ↔ Symmetric-Rand**：Tailscale Birthday Paradox（`birthday_opener` 开多临时 Socket × `birthday_scanner` 分波次随机探测），命中后将获胜 Socket 提升为该 Peer 专用通道 `directConn`。
+- **Symmetric-Seq ↔ Symmetric-Seq**：基于 Wei et al. (2008) / Tobe et al. (2010) 的反对角多洞扫描（`anti_diag_up` / `anti_diag_down`，奇偶互补两轮 $W_1=49, W_2=48$）+ 低 TTL（`IP_TTL=4`）本地预打洞，在双端独立背景抖动下仍可精确交汇。
+
+> 完整数学推导与时序图见 [docs/nat-traversal.md](nat-traversal.md)；可交互动画演示见 [docs/how-it-works.html](how-it-works.html)。
+
 ---
 
 ## 3. 局域网游戏专属适配
@@ -64,3 +74,12 @@
 | Windows 防火墙拦截入站 | 新建 Wintun 网卡默认归类为 Public | 启动时通过系统 API 将该虚拟网卡切换为 Private 专用网络，退出时销毁网卡零残留 |
 | 玩家间同步互访 | 《文明》等存在 `10.10.0.2 <-> 10.10.0.3` 通信 | 房主 `InterceptTUN` 内置用户态 L3 转发，不依赖系统路由表 |
 | 反作弊误报风险 | 驱动级抓包（WinDivert/Npcap）易触发 EAC/BattlEye | 严禁引入驱动级抓包，仅使用官方签名 `wintun.dll` |
+
+---
+
+## 4. 可靠性与运维保障
+
+- **信令闪断保护**：WebSocket 意外断开时隧道数据面不中断，服务端默认提供 `25s` 宽限期（`-reconnect-grace`），客户端携带 `resume_token` 指数退避自动重连并无缝恢复原虚拟 IP；主动离开则立即释放。
+- **双栈中继择优与动态端点刷新**：启动及重连时并发测量 IPv4/IPv6 Echo RTT 自动优选最健康中继；直连回落至中继后自动触发 `endpoints_update` 重新打洞自愈。
+- **中继防滥用与可观测性**：单会话令牌桶限流（`-relay-max-pps` / `-relay-max-bytes-per-sec`），并提供鉴权指标接口 `GET /api/stats`。
+
