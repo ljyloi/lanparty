@@ -29,17 +29,20 @@ type peerRateSnap struct {
 }
 
 type App struct {
-	ctx         context.Context
-	mu          sync.Mutex
-	cancel      context.CancelFunc
-	done        chan struct{}
-	bind        *netstack.MagicBind
-	engine      tunnel.Engine
-	localPeerID uint64
-	localRole   protocol.Role
-	roster      []protocol.RoomMember
-	prevStats   map[uint64]peerRateSnap
-	status      SessionStatus
+	ctx            context.Context
+	mu             sync.Mutex
+	cancel         context.CancelFunc
+	done           chan struct{}
+	bind           *netstack.MagicBind
+	engine         tunnel.Engine
+	localPeerID    uint64
+	localRole      protocol.Role
+	roster         []protocol.RoomMember
+	prevStats      map[uint64]peerRateSnap
+	status         SessionStatus
+	lastNetCheck   *NetworkResult
+	lastNetCheckAt time.Time
+	forceQuit      bool
 }
 
 type SessionStatus struct {
@@ -157,6 +160,45 @@ func (a *App) startup(ctx context.Context) {
 	a.mu.Lock()
 	a.ctx = ctx
 	a.mu.Unlock()
+}
+
+func (a *App) beforeClose(ctx context.Context) (prevent bool) {
+	a.mu.Lock()
+	running := a.status.Running
+	force := a.forceQuit
+	roomCode := a.status.RoomCode
+	role := a.status.Role
+	a.mu.Unlock()
+	if !running || force {
+		return false
+	}
+	if ctx != nil {
+		wailsruntime.EventsEmit(ctx, "app:confirm-close", map[string]string{
+			"room_code": roomCode,
+			"role":      role,
+		})
+	}
+	return true
+}
+
+func (a *App) MinimiseWindow() {
+	a.mu.Lock()
+	ctx := a.ctx
+	a.mu.Unlock()
+	if ctx != nil {
+		wailsruntime.WindowMinimise(ctx)
+	}
+}
+
+func (a *App) ForceQuit() {
+	a.mu.Lock()
+	a.forceQuit = true
+	ctx := a.ctx
+	a.mu.Unlock()
+	a.StopAgent()
+	if ctx != nil {
+		wailsruntime.Quit(ctx)
+	}
 }
 
 func (a *App) shutdown(context.Context) {
@@ -369,6 +411,11 @@ func (a *App) CheckNetwork(serverURL, relayAddr string) (NetworkResult, error) {
 	default:
 		result.Preference = "没有收到该中继的 UDP Echo，暂不建议当房主"
 	}
+	cp := result
+	a.mu.Lock()
+	a.lastNetCheck = &cp
+	a.lastNetCheckAt = time.Now()
+	a.mu.Unlock()
 	return result, nil
 }
 

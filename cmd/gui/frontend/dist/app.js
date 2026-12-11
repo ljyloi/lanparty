@@ -31,7 +31,9 @@ function toast(message, ok) {
   toastTimer = setTimeout(function () { el.hidden = true; }, ok ? 2600 : 5600);
 }
 
-async function copyText(text, label) {
+const eventLogEntries = [];
+
+async function copyText(text, label, customToast) {
   if (!text) return;
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -46,7 +48,12 @@ async function copyText(text, label) {
       document.execCommand('copy');
       document.body.removeChild(ta);
     }
-    toast('已复制 ' + label + '：' + text, true);
+    if (customToast) {
+      toast(customToast, true);
+    } else {
+      const preview = text.indexOf('\n') >= 0 ? '' : ('：' + text);
+      toast('已复制 ' + label + preview, true);
+    }
   } catch (err) {
     toast('复制失败：' + errorText(err));
   }
@@ -56,9 +63,10 @@ function addLog(tag, message) {
   const log = $('eventLog');
   const li = document.createElement('li');
 
+  const tsText = new Date().toLocaleTimeString('en-GB', { hour12: false });
   const ts = document.createElement('span');
   ts.className = 'ts';
-  ts.textContent = new Date().toLocaleTimeString('en-GB', { hour12: false });
+  ts.textContent = tsText;
 
   const badge = document.createElement('span');
   const kind = (tag || 'sys').toLowerCase();
@@ -74,6 +82,11 @@ function addLog(tag, message) {
   log.prepend(li);
   while (log.children.length > 100) {
     log.removeChild(log.lastChild);
+  }
+
+  eventLogEntries.unshift(tsText + ' [' + kind.toUpperCase() + '] ' + message);
+  if (eventLogEntries.length > 100) {
+    eventLogEntries.length = 100;
   }
 }
 
@@ -188,10 +201,61 @@ function cell(row, text, cls) {
   return td;
 }
 
-/* Preflight checks */
+/* Preflight checks & version status */
+let currentVersionLabel = '';
+let latestUpdateInfo = null;
+let lastPreflightRes = null;
+
+function renderPreflightTable(res) {
+  const tbody = $('preflightTableBody');
+  if (!tbody || !res) return;
+  tbody.textContent = '';
+  const permHint = res.platform === 'windows'
+    ? '需要以管理员身份运行'
+    : (res.platform === 'darwin' ? '需要 root / sudo 权限创建 utun 网卡并配置路由' : '需要 root 或 CAP_NET_ADMIN');
+  const driverHint = res.platform === 'windows'
+    ? '需同目录放置官方签名 wintun.dll (amd64)'
+    : (res.platform === 'darwin' ? '使用 macOS 内置 utun 驱动（无需额外安装）' : '依赖内核 /dev/net/tun');
+
+  let verStatus = currentVersionLabel || 'dev';
+  let verTier = 'self';
+  let verHint = '点击右上角「检查更新」获取最新正式版';
+  if (latestUpdateInfo) {
+    if (latestUpdateInfo.has_update) {
+      verStatus = '发现 ' + latestUpdateInfo.latest_version;
+      verTier = 'v6';
+      verHint = '当前 ' + (currentVersionLabel || latestUpdateInfo.current_version) + ' · 点击顶部更新徽章前往下载';
+    } else if (latestUpdateInfo.latest_version) {
+      verStatus = currentVersionLabel || latestUpdateInfo.current_version || 'dev';
+      verTier = 'lan';
+      verHint = '最新正式版：' + latestUpdateInfo.latest_version + (verStatus === latestUpdateInfo.latest_version ? '（已是最新）' : '');
+    }
+  }
+
+  const rows = [
+    ['客户端版本', verStatus, verHint, verTier],
+    ['运行平台', res.platform || '-', '虚拟网卡 MTU 1280 · 子网 10.10.0.0/24', 'self'],
+    ['网络配置权限', res.is_elevated ? '已就绪' : '缺少权限', permHint, res.is_elevated ? 'lan' : 'relay'],
+    ['虚拟网卡驱动', res.wintun_found ? '已就绪' : '缺失', driverHint, res.wintun_found ? 'lan' : 'relay']
+  ];
+  rows.forEach(function (r) {
+    const tr = document.createElement('tr');
+    cell(tr, r[0]);
+    const td = document.createElement('td');
+    const tag = document.createElement('span');
+    tag.className = 'path-tag ' + r[3];
+    tag.textContent = r[1];
+    td.appendChild(tag);
+    tr.appendChild(td);
+    cell(tr, r[2], 'muted');
+    tbody.appendChild(tr);
+  });
+}
+
 async function refreshPreflight() {
   try {
     const res = await backend().Preflight();
+    lastPreflightRes = res;
     const banner = $('preflightBanner');
     const list = $('preflightList');
     list.textContent = '';
@@ -205,35 +269,7 @@ async function refreshPreflight() {
       });
       banner.hidden = false;
     }
-
-    const tbody = $('preflightTableBody');
-    if (tbody && res) {
-      tbody.textContent = '';
-      const permHint = res.platform === 'windows'
-        ? '需要以管理员身份运行'
-        : (res.platform === 'darwin' ? '需要 root / sudo 权限创建 utun 网卡并配置路由' : '需要 root 或 CAP_NET_ADMIN');
-      const driverHint = res.platform === 'windows'
-        ? '需同目录放置官方签名 wintun.dll (amd64)'
-        : (res.platform === 'darwin' ? '使用 macOS 内置 utun 驱动（无需额外安装）' : '依赖内核 /dev/net/tun');
-      const rows = [
-        ['运行平台', res.platform || '-', '虚拟网卡 MTU 1280 · 子网 10.10.0.0/24'],
-        ['网络配置权限', res.is_elevated ? '已就绪' : '缺少权限', permHint],
-        ['虚拟网卡驱动', res.wintun_found ? '已就绪' : '缺失', driverHint]
-      ];
-      rows.forEach(function (r) {
-        const tr = document.createElement('tr');
-        cell(tr, r[0]);
-        const ok = r[1] === '已就绪' || r[0] === '运行平台';
-        const td = document.createElement('td');
-        const tag = document.createElement('span');
-        tag.className = 'path-tag ' + (r[0] === '运行平台' ? 'self' : (ok ? 'lan' : 'relay'));
-        tag.textContent = r[1];
-        td.appendChild(tag);
-        tr.appendChild(td);
-        cell(tr, r[2], 'muted');
-        tbody.appendChild(tr);
-      });
-    }
+    renderPreflightTable(res);
   } catch (_) {}
 }
 
@@ -778,6 +814,30 @@ function updateStatus(status) {
   }
 }
 
+let invitePreviewTimer = null;
+async function previewInviteInput() {
+  const preview = $('invitePreview');
+  if (!preview) return;
+  const raw = value('inviteInput');
+  if (!raw || raw.indexOf('LP1-') !== 0) {
+    preview.hidden = true;
+    preview.textContent = '';
+    return;
+  }
+  try {
+    const inv = await backend().ParseInvite(raw);
+    const parts = ['已识别口令：房间 #' + inv.r];
+    if (inv.g) parts.push(inv.g);
+    if (inv.s) parts.push(inv.s);
+    if (inv.l) parts.push('中继 ' + inv.l);
+    preview.textContent = parts.join(' · ');
+    preview.hidden = false;
+  } catch (_) {
+    preview.hidden = true;
+    preview.textContent = '';
+  }
+}
+
 async function applyInviteFromInput(autoJoin) {
   const raw = value('inviteInput');
   if (!raw) {
@@ -793,6 +853,7 @@ async function applyInviteFromInput(autoJoin) {
     if (inv.r) $('joinRoomCode').value = inv.r;
     $('joinPassword').value = inv.p || '';
     saveForm();
+    renderServerProfiles();
     const label = inv.g ? ('#' + inv.r + ' · ' + inv.g) : ('#' + inv.r);
     addLog('sys', '已解析邀请口令：房间 ' + label + ' (' + inv.s + ')');
     toast('已填入房间 ' + label, true);
@@ -804,14 +865,194 @@ async function applyInviteFromInput(autoJoin) {
   }
 }
 
+/* Diagnostics report export */
+async function copyDiagnosticsReport() {
+  try {
+    const report = await backend().ExportDiagnostics(value('serverUrl'), eventLogEntries.slice(0, 40));
+    await copyText(report, '诊断报告', '已复制脱敏诊断报告（可直接发给房主或开发者排障）');
+  } catch (err) {
+    toast('导出诊断报告失败：' + errorText(err));
+  }
+}
+
+/* Update check */
+async function checkForUpdates(manual) {
+  if (typeof backend().CheckUpdate !== 'function') return;
+  const btn = $('checkUpdateBtn');
+  if (manual && btn) {
+    btn.disabled = true;
+    btn.textContent = '检查中...';
+  }
+  try {
+    const info = await backend().CheckUpdate();
+    latestUpdateInfo = info;
+    const badge = $('updateBadge');
+    if (badge) {
+      if (info && info.has_update) {
+        badge.textContent = '发现新版本 ' + info.latest_version + ' ↗';
+        badge.title = info.summary || ('前往下载 ' + info.latest_version);
+        badge.hidden = false;
+      } else {
+        badge.hidden = true;
+      }
+    }
+    if (lastPreflightRes) renderPreflightTable(lastPreflightRes);
+    if (manual) {
+      if (info && info.has_update) {
+        toast('发现新版本 ' + info.latest_version + '，可点击顶部徽章前往下载', true);
+      } else if (info && info.latest_version) {
+        toast('当前已是最新版本（最新正式版 ' + info.latest_version + '）', true);
+      }
+    }
+  } catch (err) {
+    if (manual) {
+      toast('检查更新失败：' + errorText(err));
+    }
+  } finally {
+    if (manual && btn) {
+      btn.disabled = false;
+      btn.textContent = '检查更新';
+    }
+  }
+}
+
+/* Saved Server Profiles */
+const PROFILES_STORAGE_KEY = 'lanparty.profiles.v1';
+
+function loadServerProfiles() {
+  try {
+    const raw = localStorage.getItem(PROFILES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function writeServerProfiles(profiles) {
+  try {
+    localStorage.setItem(PROFILES_STORAGE_KEY, JSON.stringify(profiles));
+  } catch (_) {}
+}
+
+function defaultProfileName(serverUrl) {
+  try {
+    const u = new URL(serverUrl);
+    return u.hostname || '自定义节点';
+  } catch (_) {
+    return '自定义节点';
+  }
+}
+
+function renderServerProfiles() {
+  const wrap = $('serverProfilesList');
+  if (!wrap) return;
+  wrap.textContent = '';
+  const profiles = loadServerProfiles();
+  if (!profiles.length) {
+    const empty = document.createElement('span');
+    empty.className = 'muted';
+    empty.style.fontSize = '12px';
+    empty.textContent = '暂无预设，填写下方地址后可一键保存切换';
+    wrap.appendChild(empty);
+    return;
+  }
+  const curUrl = value('serverUrl');
+  const curRelay = value('relayAddr');
+  profiles.forEach(function (p, idx) {
+    const chip = document.createElement('span');
+    const isActive = p.server_url === curUrl && (p.relay_addr || '') === curRelay;
+    chip.className = 'profile-chip' + (isActive ? ' active' : '');
+
+    const useBtn = document.createElement('button');
+    useBtn.type = 'button';
+    useBtn.className = 'profile-chip-use';
+    useBtn.textContent = p.name;
+    useBtn.title = p.server_url + (p.relay_addr ? (' · 中继 ' + p.relay_addr) : '');
+    useBtn.addEventListener('click', function () {
+      $('serverUrl').value = p.server_url || '';
+      $('relayAddr').value = p.relay_addr || '';
+      $('groupSecret').value = p.group_secret || '';
+      saveForm();
+      renderServerProfiles();
+      toast('已切换节点预设：' + p.name, true);
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'profile-chip-del';
+    delBtn.textContent = '×';
+    delBtn.title = '删除预设 ' + p.name;
+    delBtn.addEventListener('click', function () {
+      const next = loadServerProfiles();
+      next.splice(idx, 1);
+      writeServerProfiles(next);
+      renderServerProfiles();
+      toast('已删除预设：' + p.name, true);
+    });
+
+    chip.appendChild(useBtn);
+    chip.appendChild(delBtn);
+    wrap.appendChild(chip);
+  });
+}
+
+function saveCurrentAsProfile() {
+  const serverUrl = value('serverUrl');
+  if (!serverUrl) {
+    toast('请先填写信令服务器地址');
+    $('serverUrl').focus();
+    return;
+  }
+  const nameInput = $('profileNameInput');
+  const name = (nameInput ? nameInput.value.trim() : '') || defaultProfileName(serverUrl);
+  const profiles = loadServerProfiles();
+  const entry = {
+    name: name,
+    server_url: serverUrl,
+    relay_addr: value('relayAddr'),
+    group_secret: rawValue('groupSecret')
+  };
+  const existingIdx = profiles.findIndex(function (p) { return p.name === name; });
+  if (existingIdx >= 0) {
+    profiles[existingIdx] = entry;
+  } else {
+    profiles.push(entry);
+    if (profiles.length > 12) profiles.shift();
+  }
+  writeServerProfiles(profiles);
+  if (nameInput) nameInput.value = '';
+  renderServerProfiles();
+  toast('已保存节点预设：' + name, true);
+}
+
+/* Close guard modal */
+function showCloseGuard(evt) {
+  const modal = $('closeGuardModal');
+  const desc = $('closeGuardDesc');
+  if (!modal) return;
+  const room = evt && evt.room_code ? ('#' + evt.room_code) : '当前房间';
+  const roleLabel = evt && evt.role === 'host' ? '房主 HUB（退出会导致房内全员断开）' : '玩家 SPOKE';
+  if (desc) {
+    desc.textContent = '正在 ' + room + ' 以 ' + roleLabel + ' 身份联机，建议最小化继续后台挂机。';
+  }
+  modal.hidden = false;
+}
+
+function hideCloseGuard() {
+  const modal = $('closeGuardModal');
+  if (modal) modal.hidden = true;
+}
+
 function saveForm() {
-  ['serverUrl', 'playerName', 'relayAddr', 'hostGame', 'hostTitle', 'hostGamePort'].forEach(function (id) {
+  ['serverUrl', 'groupSecret', 'playerName', 'relayAddr', 'hostGame', 'hostTitle', 'hostGamePort'].forEach(function (id) {
     try { localStorage.setItem('lanparty.' + id, $(id).value); } catch (_) {}
   });
 }
 
 function loadForm() {
-  ['serverUrl', 'playerName', 'relayAddr', 'hostGame', 'hostTitle', 'hostGamePort'].forEach(function (id) {
+  ['serverUrl', 'groupSecret', 'playerName', 'relayAddr', 'hostGame', 'hostTitle', 'hostGamePort'].forEach(function (id) {
     try {
       const saved = localStorage.getItem('lanparty.' + id);
       if (saved) $(id).value = saved;
@@ -819,13 +1060,19 @@ function loadForm() {
   });
   if (!$('serverUrl').value) $('serverUrl').value = 'ws://127.0.0.1:8080/ws';
   document.querySelectorAll('input').forEach(function (input) {
-    input.addEventListener('change', saveForm);
+    input.addEventListener('change', function () {
+      saveForm();
+      if (input.id === 'serverUrl' || input.id === 'relayAddr') {
+        renderServerProfiles();
+      }
+    });
   });
 }
 
 function init() {
   initTheme();
   loadForm();
+  renderServerProfiles();
   refreshPreflight();
   renderTopology([]);
 
@@ -859,9 +1106,18 @@ function init() {
     $('toggleSecret').textContent = hidden ? '隐藏' : '显示';
   });
 
+  $('inviteInput').addEventListener('input', function () {
+    clearTimeout(invitePreviewTimer);
+    invitePreviewTimer = setTimeout(previewInviteInput, 120);
+  });
+
   $('lobbyFilter').addEventListener('input', renderRooms);
   $('recheckPreflight').addEventListener('click', refreshPreflight);
   $('recheckPreflightSettings').addEventListener('click', refreshPreflight);
+  $('checkUpdateBtn').addEventListener('click', function () { checkForUpdates(true); });
+  $('saveServerProfile').addEventListener('click', saveCurrentAsProfile);
+  $('copyDiagnostics').addEventListener('click', copyDiagnosticsReport);
+  $('copyDiagnosticsNet').addEventListener('click', copyDiagnosticsReport);
   $('refreshRooms').addEventListener('click', refreshRooms);
   $('runNetCheck').addEventListener('click', runNetCheck);
   $('randomRoom').addEventListener('click', randomRoom);
@@ -871,7 +1127,41 @@ function init() {
   $('applyAndJoinInvite').addEventListener('click', function () { applyInviteFromInput(true); });
   $('stopAgent').addEventListener('click', stopAgent);
   $('dockStop').addEventListener('click', stopAgent);
-  $('clearLog').addEventListener('click', function () { $('eventLog').textContent = ''; });
+  $('clearLog').addEventListener('click', function () {
+    $('eventLog').textContent = '';
+    eventLogEntries.length = 0;
+  });
+
+  $('updateBadge').addEventListener('click', function () {
+    const url = (latestUpdateInfo && latestUpdateInfo.release_url) || '';
+    if (typeof backend().OpenReleaseURL === 'function') {
+      backend().OpenReleaseURL(url).catch(function (err) {
+        toast('打开下载页失败：' + errorText(err));
+      });
+    }
+  });
+
+  $('closeGuardCancel').addEventListener('click', hideCloseGuard);
+  $('closeGuardMinimise').addEventListener('click', function () {
+    hideCloseGuard();
+    if (typeof backend().MinimiseWindow === 'function') {
+      backend().MinimiseWindow();
+    }
+  });
+  $('closeGuardQuit').addEventListener('click', function () {
+    hideCloseGuard();
+    if (typeof backend().ForceQuit === 'function') {
+      backend().ForceQuit();
+    }
+  });
+  $('closeGuardModal').addEventListener('click', function (e) {
+    if (e.target === $('closeGuardModal')) hideCloseGuard();
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && $('closeGuardModal') && !$('closeGuardModal').hidden) {
+      hideCloseGuard();
+    }
+  });
 
   $('copyLocalIP').addEventListener('click', function () {
     copyText(currentStatus.assigned_ip || '', '本机虚拟 IP');
@@ -891,6 +1181,7 @@ function init() {
 
   window.runtime.EventsOn('agent:state', updateStatus);
   window.runtime.EventsOn('agent:members', renderMembers);
+  window.runtime.EventsOn('app:confirm-close', showCloseGuard);
   window.runtime.EventsOn('agent:signaling', function (evt) {
     if (evt && evt.message) {
       addLog('sig', evt.message);
@@ -911,10 +1202,14 @@ function init() {
   backend().Members().then(renderMembers).catch(function () {});
   if (typeof backend().Version === 'function') {
     backend().Version().then(function (v) {
+      currentVersionLabel = v || '';
       const sub = $('brandSub');
       if (sub && v) sub.textContent = v + ' · 10.10.0.0/24';
+      if (lastPreflightRes) renderPreflightTable(lastPreflightRes);
     }).catch(function () {});
   }
+
+  setTimeout(function () { checkForUpdates(false); }, 1500);
 }
 
 function waitForWails() {

@@ -88,6 +88,7 @@
           <p id="viewSubtitle">星型 Hub-and-Spoke 虚拟局域网 · 实时路径与拓扑遥测</p>
         </div>
         <div class="topbar-actions">
+          <button id="updateBadge" class="update-pill" type="button" hidden>发现新版本 ↗</button>
           <span id="connectionBadge" class="status-chip"><span id="badgeDot" class="dot"></span><span id="badgeText">未连接</span></span>
           <button id="stopAgent" class="btn btn-danger" disabled>断开连接</button>
         </div>
@@ -186,6 +187,7 @@
               <button id="applyInvite" class="btn btn-sm" type="button">解析填入</button>
               <button id="applyAndJoinInvite" class="btn btn-primary btn-sm" type="button">一键加入</button>
             </div>
+            <div id="invitePreview" class="invite-preview" hidden></div>
             <div class="form-grid three">
               <div class="field">
                 <label for="joinRoomCode">房间号</label>
@@ -251,7 +253,10 @@
               <h3>事件流</h3>
               <span class="panel-kicker">EVENT STREAM</span>
             </div>
-            <button id="clearLog" class="btn btn-sm" type="button">清空</button>
+            <div class="panel-actions">
+              <button id="copyDiagnostics" class="btn btn-sm" type="button">复制诊断报告</button>
+              <button id="clearLog" class="btn btn-sm" type="button">清空</button>
+            </div>
           </div>
           <ul id="eventLog" class="console-box"></ul>
         </section>
@@ -291,7 +296,10 @@
               <h3>房主网络体检</h3>
               <span class="panel-kicker">DUAL-STACK UDP ECHO</span>
             </div>
-            <button id="runNetCheck" class="btn btn-primary" type="button">开始双栈探测</button>
+            <div class="panel-actions">
+              <button id="copyDiagnosticsNet" class="btn btn-sm" type="button">复制诊断报告</button>
+              <button id="runNetCheck" class="btn btn-primary" type="button">开始双栈探测</button>
+            </div>
           </div>
           <div id="netSummary" class="diag-verdict">检测本机到中继的 IPv4 与 IPv6 UDP 往返延迟及 NAT 端口映射，用于判断谁最适合担任房主。</div>
           <div class="table-wrap">
@@ -315,7 +323,18 @@
               <h3>信令与节点配置</h3>
               <span class="panel-kicker">AGENT CONFIG</span>
             </div>
+            <span class="muted" style="font-size: 11.5px;">自动记住本机配置与群密钥</span>
           </div>
+
+          <div class="profile-bar">
+            <span class="preset-label">常用节点</span>
+            <div id="serverProfilesList" class="profile-chips"></div>
+            <div class="profile-save">
+              <input id="profileNameInput" maxlength="20" placeholder="预设名（如：美国VPS）">
+              <button id="saveServerProfile" class="btn btn-sm" type="button">存为预设</button>
+            </div>
+          </div>
+
           <div class="form-grid two">
             <div class="field">
               <label for="serverUrl">信令服务器（WSS）</label>
@@ -351,10 +370,13 @@
         <section class="panel">
           <div class="panel-header">
             <div class="panel-title">
-              <h3>本机运行环境自检</h3>
+              <h3>本机运行环境与版本</h3>
               <span class="panel-kicker">SYSTEM PREFLIGHT</span>
             </div>
-            <button id="recheckPreflightSettings" class="btn btn-sm" type="button">重新检测</button>
+            <div class="panel-actions">
+              <button id="checkUpdateBtn" class="btn btn-sm" type="button">检查更新</button>
+              <button id="recheckPreflightSettings" class="btn btn-sm" type="button">重新检测</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table>
@@ -369,6 +391,21 @@
         </section>
       </section>
     </main>
+  </div>
+
+  <div id="closeGuardModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="closeGuardTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="closeGuardTitle">联机隧道正在运行中</h3>
+        <span class="panel-kicker">CLOSE GUARD</span>
+      </div>
+      <p id="closeGuardDesc" class="modal-desc">当前正在房间中联机，直接退出会断开虚拟局域网连接。</p>
+      <div class="modal-actions">
+        <button id="closeGuardCancel" class="btn" type="button">取消</button>
+        <button id="closeGuardQuit" class="btn btn-danger" type="button">断开并退出</button>
+        <button id="closeGuardMinimise" class="btn btn-primary" type="button">最小化继续挂机</button>
+      </div>
+    </div>
   </div>
 
   <div id="toast" class="toast" hidden></div>
