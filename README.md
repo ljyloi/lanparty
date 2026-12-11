@@ -79,6 +79,28 @@ go build -o bin/lanparty-agent ./cmd/agent
 sudo python3 internal/agent/linux_game_smoke.py bin/lanparty-server bin/lanparty-agent
 ```
 
+### 在 macOS 上联机（Apple Silicon & Intel）
+
+macOS 客户端直接复用系统内置 `utun` 虚拟网卡驱动，**无需安装额外驱动**（自动分配可用 `utunN`、配置 `10.10.0.x/24` 地址、MTU `1280` 与局域网游戏发现路由，退出时自动清理，并自动检测与 `10.10.0.0/24` 冲突的现有路由）。
+
+从 Release 下载对应架构的 `lanparty-gui-darwin-arm64.zip`（M 系列芯片）或 `lanparty-gui-darwin-amd64.zip`（Intel 芯片）解压出 `LANParty.app` 后，由于未经过 Apple 公证且创建 `utun` 与写路由表需要 root 权限，在终端执行：
+
+```bash
+# 首次运行移除下载隔离属性（Quarantine）
+xattr -dr com.apple.quarantine ./LANParty.app
+
+# 以管理员权限启动 GUI（也可使用 CLI：sudo ./lanparty-agent -invite "LP1-..." -name Bob）
+sudo ./LANParty.app/Contents/MacOS/lanparty-gui
+```
+
+在 macOS 本机从源码编译并打包 `.app`：
+
+```bash
+go build -tags production -o bin/lanparty-gui ./cmd/gui
+./deploy/package-macos-app.sh bin/lanparty-gui bin/LANParty.app
+sudo ./bin/LANParty.app/Contents/MacOS/lanparty-gui
+```
+
 ### 实机运行（Windows / CLI）
 
 在 Windows 上启用真实虚拟网卡需要将官方签名的 `wintun.dll`（amd64，可从 [wintun.net](https://www.wintun.net/) 下载）放到 `lanparty-agent.exe` 同级目录，并以**管理员权限**运行：
@@ -143,7 +165,7 @@ curl -H "X-LANParty-Secret: myparty" https://party.example.com/api/stats
 
 ### GitHub 自动发布二进制（Release）
 
-推送 `v*` 格式标签（如 `git tag v0.1.0 && git push origin v0.1.0`）将自动触发 [.github/workflows/release.yml](.github/workflows/release.yml)，在全量 `-race` 测试通过后注入构建版本号并编译发布 Linux/Windows 服务端、客户端 CLI、便携 GUI 及 `SHA256SUMS.txt`。
+推送 `v*` 格式标签（如 `git tag v0.2.0 && git push origin v0.2.0`）将自动触发 [.github/workflows/release.yml](.github/workflows/release.yml)，在全量 `-race` 测试通过后注入构建版本号并编译发布 Linux / Windows / macOS（Apple Silicon `arm64` & Intel `amd64`，含 `LANParty.app`）服务端、客户端 CLI、便携 GUI 及 `SHA256SUMS.txt`。
 
 ## 迭代路线图
 

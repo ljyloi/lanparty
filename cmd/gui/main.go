@@ -8,6 +8,7 @@ import (
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
+	"github.com/wailsapp/wails/v2/pkg/options/mac"
 )
 
 //go:embed all:frontend/dist
@@ -31,6 +32,13 @@ func main() {
 		BackgroundColour: options.NewRGB(18, 24, 32),
 		OnStartup:        app.startup,
 		OnShutdown:       app.shutdown,
+		Mac: &mac.Options{
+			TitleBar: mac.TitleBarDefault(),
+			About: &mac.AboutInfo{
+				Title:   "LANParty",
+				Message: "Virtual LAN P2P Gaming Workbench (" + version.String() + ")",
+			},
+		},
 		Bind: []interface{}{
 			app,
 		},
