@@ -226,8 +226,15 @@ func (a *Agent) Run(ctx context.Context) error {
 				}
 			}
 			res := bind.ProbeEndpointsWithEcho2(runCtx, probeTarget, echo2Target)
+			if runCtx.Err() != nil {
+				return
+			}
 			if res.BestRelay != nil && relayToken != 0 {
 				_ = bind.SetRelay(res.BestRelay, relayToken)
+			}
+			if res.Endpoints.LAN == "" && res.Endpoints.V4 == "" && res.Endpoints.V6 == "" {
+				log.Printf("[agent] endpoints refresh (%s) yielded no reachable endpoints; keeping existing server endpoints", reason)
+				return
 			}
 
 			sigMu.Lock()

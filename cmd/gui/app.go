@@ -542,7 +542,9 @@ func (a *App) StartAgent(req ConnectRequest) error {
 		defer close(done)
 
 		telemetryDone := make(chan struct{})
+		telemetryExit := make(chan struct{})
 		go func() {
+			defer close(telemetryExit)
 			ticker := time.NewTicker(2 * time.Second)
 			defer ticker.Stop()
 			for {
@@ -559,6 +561,7 @@ func (a *App) StartAgent(req ConnectRequest) error {
 
 		runErr := agentInstance.Run(runCtx)
 		close(telemetryDone)
+		<-telemetryExit
 
 		a.mu.Lock()
 		a.cancel = nil

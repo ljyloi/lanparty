@@ -98,7 +98,7 @@ func DiscoverLANAddr(v4Port int) string {
 		}
 	}
 
-	return net.JoinHostPort("127.0.0.1", fmt.Sprintf("%d", v4Port))
+	return ""
 }
 
 // DiscoverLocalGlobalIPv6 inspects the OS IPv6 routing table (without transmitting packets)

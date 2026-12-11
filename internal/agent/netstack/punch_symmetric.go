@@ -49,44 +49,78 @@ func (b *MagicBind) StartPunchWithPlan(ctx context.Context, plan PunchPlan) {
 	}
 
 	b.RegisterPeer(plan.PeerID, "", plan.Candidates)
+	peerV4 := extractReflexiveIPv4(plan.Candidates)
+	isSymmetric := plan.Strategy != protocol.PunchStandard && peerV4 != nil
+
+	punchCtx, punchCancel := context.WithCancel(ctx)
+	var (
+		prevCancel context.CancelFunc
+		pe         *peerEntry
+		mySeq      uint64
+	)
+
 	b.mu.Lock()
-	if pe, ok := b.peers[plan.PeerID]; ok && plan.Strategy != protocol.PunchStandard {
+	pe = b.peers[plan.PeerID]
+	if pe == nil || b.closed {
+		b.mu.Unlock()
+		punchCancel()
+		return
+	}
+	prevCancel = pe.punchCancel
+	pe.punchCancel = punchCancel
+	pe.punchSeq++
+	mySeq = pe.punchSeq
+	pe.symmetricPunch.Store(isSymmetric)
+	if plan.Strategy != protocol.PunchStandard {
 		pe.lastStrategy = plan.Strategy
 	}
 	b.mu.Unlock()
 
+	if prevCancel != nil {
+		prevCancel()
+	}
+
 	go func() {
+		defer func() {
+			punchCancel()
+			b.mu.Lock()
+			if pe.punchSeq == mySeq {
+				pe.punchCancel = nil
+				pe.symmetricPunch.Store(false)
+			}
+			b.mu.Unlock()
+		}()
+
 		if plan.StartAtMs > 0 {
 			if wait := time.Until(time.UnixMilli(plan.StartAtMs)); wait > 0 && wait < 5*time.Second {
 				select {
-				case <-ctx.Done():
+				case <-punchCtx.Done():
 					return
 				case <-time.After(wait):
 				}
 			}
 		}
 
-		peerV4 := extractReflexiveIPv4(plan.Candidates)
-		if plan.Strategy == protocol.PunchStandard || peerV4 == nil {
-			b.runStandardPunch(ctx, plan.PeerID, nil)
+		if !isSymmetric {
+			b.runStandardPunch(punchCtx, plan.PeerID, nil)
 			return
 		}
 
 		// Keep LAN and IPv6 candidates punching in parallel without perturbing our
 		// IPv4 Symmetric NAT port sequence with extra packets to peerV4.
-		go b.runStandardPunch(ctx, plan.PeerID, peerV4)
+		go b.runStandardPunch(punchCtx, plan.PeerID, peerV4)
 
 		switch plan.Strategy {
 		case protocol.PunchPortPredict:
-			b.runPortPredictPunch(ctx, plan.PeerID, peerV4, plan.PeerPortStride)
+			b.runPortPredictPunch(punchCtx, plan.PeerID, peerV4, plan.PeerPortStride)
 		case protocol.PunchBirthdayOpener:
-			b.runBirthdayOpener(ctx, plan.PeerID, peerV4)
+			b.runBirthdayOpener(punchCtx, plan.PeerID, peerV4)
 		case protocol.PunchBirthdayScanner:
-			b.runBirthdayScanner(ctx, plan.PeerID, peerV4)
+			b.runBirthdayScanner(punchCtx, plan.PeerID, peerV4)
 		case protocol.PunchAntiDiagUp, protocol.PunchAntiDiagDown:
-			b.runAntiDiagPunch(ctx, plan.PeerID, peerV4, plan.Strategy, plan.LocalStride, plan.PeerPortStride)
+			b.runAntiDiagPunch(punchCtx, plan.PeerID, peerV4, plan.Strategy, plan.LocalStride, plan.PeerPortStride)
 		default:
-			b.runStandardPunch(ctx, plan.PeerID, nil)
+			b.runStandardPunch(punchCtx, plan.PeerID, nil)
 		}
 	}()
 }

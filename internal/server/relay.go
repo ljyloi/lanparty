@@ -39,6 +39,11 @@ type udpPacketPath struct {
 	dst     net.IP
 }
 
+type echoBucket struct {
+	lastRefill time.Time
+	tokens     float64
+}
+
 // RelayServer handles lightweight endpoint reflection (Echo/STUN-like) and
 // authenticated end-to-end encrypted WireGuard packet forwarding when P2P fails.
 type RelayServer struct {
@@ -47,6 +52,7 @@ type RelayServer struct {
 	forwardedPackets atomic.Uint64
 	forwardedBytes   atomic.Uint64
 	droppedRateLimit atomic.Uint64
+	droppedEchoLimit atomic.Uint64
 
 	mu             sync.RWMutex
 	bound          string
@@ -54,14 +60,23 @@ type RelayServer struct {
 	maxBytesPerSec int
 	byToken        map[uint64]*RelaySession
 	byPeerID       map[uint64]*RelaySession
+
+	echoMu           sync.Mutex
+	echoPerIPRate    int
+	echoGlobalRate   int
+	echoGlobalBucket echoBucket
+	echoIPBuckets    map[string]*echoBucket
 }
 
 // NewRelayServer constructs a UDP relay & address reflection service.
 func NewRelayServer(addr string) *RelayServer {
 	return &RelayServer{
-		addr:     addr,
-		byToken:  make(map[uint64]*RelaySession),
-		byPeerID: make(map[uint64]*RelaySession),
+		addr:           addr,
+		byToken:        make(map[uint64]*RelaySession),
+		byPeerID:       make(map[uint64]*RelaySession),
+		echoPerIPRate:  DefaultEchoMaxPPSPerIP,
+		echoGlobalRate: DefaultEchoMaxPPSGlobal,
+		echoIPBuckets:  make(map[string]*echoBucket),
 	}
 }
 
@@ -72,6 +87,80 @@ func (r *RelayServer) SetLimits(maxPPS, maxBytesPerSec int) {
 	r.maxPPS = maxPPS
 	r.maxBytesPerSec = maxBytesPerSec
 	r.mu.Unlock()
+}
+
+// SetEchoLimits configures per-IP and global UDP Echo packet/sec rate limits.
+// Passing <= 0 disables the respective limit.
+func (r *RelayServer) SetEchoLimits(perIPRate, globalRate int) {
+	r.echoMu.Lock()
+	r.echoPerIPRate = perIPRate
+	r.echoGlobalRate = globalRate
+	r.echoMu.Unlock()
+}
+
+func (r *RelayServer) allowEcho(ip net.IP, now time.Time) bool {
+	r.echoMu.Lock()
+	defer r.echoMu.Unlock()
+
+	if r.echoGlobalRate > 0 {
+		burst := float64(r.echoGlobalRate)
+		if r.echoGlobalBucket.lastRefill.IsZero() {
+			r.echoGlobalBucket.lastRefill = now
+			r.echoGlobalBucket.tokens = burst
+		} else {
+			elapsed := now.Sub(r.echoGlobalBucket.lastRefill).Seconds()
+			if elapsed > 0 {
+				r.echoGlobalBucket.tokens += elapsed * float64(r.echoGlobalRate)
+				if r.echoGlobalBucket.tokens > burst {
+					r.echoGlobalBucket.tokens = burst
+				}
+				r.echoGlobalBucket.lastRefill = now
+			}
+		}
+		if r.echoGlobalBucket.tokens < 1 {
+			return false
+		}
+	}
+
+	var ipBucket *echoBucket
+	if r.echoPerIPRate > 0 && ip != nil {
+		key := ip.String()
+		if len(r.echoIPBuckets) > 2048 {
+			cutoff := now.Add(-30 * time.Second)
+			for k, b := range r.echoIPBuckets {
+				if b.lastRefill.Before(cutoff) {
+					delete(r.echoIPBuckets, k)
+				}
+			}
+		}
+		burst := float64(r.echoPerIPRate)
+		b, ok := r.echoIPBuckets[key]
+		if !ok {
+			b = &echoBucket{lastRefill: now, tokens: burst}
+			r.echoIPBuckets[key] = b
+		} else {
+			elapsed := now.Sub(b.lastRefill).Seconds()
+			if elapsed > 0 {
+				b.tokens += elapsed * float64(r.echoPerIPRate)
+				if b.tokens > burst {
+					b.tokens = burst
+				}
+				b.lastRefill = now
+			}
+		}
+		if b.tokens < 1 {
+			return false
+		}
+		ipBucket = b
+	}
+
+	if r.echoGlobalRate > 0 {
+		r.echoGlobalBucket.tokens -= 1
+	}
+	if ipBucket != nil {
+		ipBucket.tokens -= 1
+	}
+	return true
 }
 
 // BoundAddr returns the actual UDP address after Listen/Run starts.
@@ -243,6 +332,10 @@ func (r *RelayServer) Run(ctx context.Context) error {
 func (r *RelayServer) handlePacket(conn *net.UDPConn, src *net.UDPAddr, path udpPacketPath, pkt []byte) {
 	switch protocol.ClassifyPacket(pkt) {
 	case protocol.PacketEchoReq:
+		if !r.allowEcho(src.IP, time.Now()) {
+			r.droppedEchoLimit.Add(1)
+			return
+		}
 		// Lightweight public endpoint discovery (works for both IPv4 NAT & IPv6 privacy address).
 		resp := append([]byte{protocol.CustomMagic, protocol.FrameEchoResp}, []byte(src.String())...)
 		_, _ = writeUDPPacket(conn, resp, src, path)
@@ -328,7 +421,7 @@ func (r *RelayServer) forwardRelay(conn *net.UDPConn, src *net.UDPAddr, path udp
 	sender.path = path
 
 	// Empty payload with TargetPeerID == 0 acts as a relay address-registration / keepalive packet.
-	if frame.TargetPeerID == 0 || len(frame.Payload) == 0 {
+	if frame.TargetPeerID == 0 || frame.TargetPeerID == sender.PeerID || len(frame.Payload) == 0 {
 		r.mu.Unlock()
 		return
 	}

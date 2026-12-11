@@ -285,16 +285,25 @@ func (it *InterceptTUN) fanoutBroadcast(rawBroadcast []byte) {
 	if !ok {
 		return
 	}
+	it.wrapAndSendBroadcast(rewritten, nil)
+}
 
+func (it *InterceptTUN) wrapAndSendBroadcast(innerBroadcast []byte, excludeIP net.IP) {
+	if it.localIP == nil {
+		return
+	}
 	it.mu.RLock()
 	targets := make([]net.IP, 0, len(it.peerIPs))
 	for _, ip := range it.peerIPs {
+		if excludeIP != nil && ip.Equal(excludeIP) {
+			continue
+		}
 		targets = append(targets, ip)
 	}
 	it.mu.RUnlock()
 
 	for _, dstIP := range targets {
-		if wrapped, ok := WrapBroadcastPacket(it.localIP, dstIP, rewritten); ok {
+		if wrapped, ok := WrapBroadcastPacket(it.localIP, dstIP, innerBroadcast); ok {
 			it.enqueueToWG(wrapped)
 			it.broadcastSent.Add(1)
 		}
@@ -330,6 +339,7 @@ func (it *InterceptTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error
 
 // Write intercepts decrypted packets arriving from wireguard-go:
 //   - Unwraps encapsulated broadcast/multicast frames and injects them into the OS TUN.
+//   - On the Host Hub, re-fans out validated Guest-originated broadcasts to other Guests.
 //   - On the Host Hub, forwards Guest A -> Guest B unicast packets back into wireguard-go.
 //   - Passes all other packets directly to the local OS TUN adapter.
 func (it *InterceptTUN) Write(bufs [][]byte, offset int) (int, error) {
@@ -348,6 +358,13 @@ func (it *InterceptTUN) Write(bufs [][]byte, offset int) (int, error) {
 			copy(out[interceptTunnelOffset:], innerBcast)
 			deliver = append(deliver, out)
 			it.broadcastInjected.Add(1)
+			// In star topology, Guests only have a WireGuard tunnel to the Host Hub;
+			// re-fan-out validated Guest broadcasts to all other Guests so Guest-hosted
+			// LAN queries/beacons are visible room-wide.
+			if it.isHost && len(innerBcast) >= 16 {
+				originIP := net.IP(innerBcast[12:16])
+				it.wrapAndSendBroadcast(innerBcast, originIP)
+			}
 			continue
 		}
 

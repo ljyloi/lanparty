@@ -2,12 +2,15 @@ package server
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,10 +23,21 @@ var (
 	ErrRoomExists         = errors.New("room already exists")
 	ErrRoomNotFound       = errors.New("room not found")
 	ErrRoomFull           = errors.New("room is full")
+	ErrTooManyRooms       = errors.New("server room limit reached")
 	ErrInvalidRoomCode    = errors.New("room code is required")
 	ErrInvalidRole        = errors.New("invalid role")
+	ErrInvalidInput       = errors.New("invalid request field")
 	ErrDuplicatePubKey    = errors.New("wireguard public key already in room")
 	ErrInvalidResumeToken = errors.New("invalid or expired resume token")
+)
+
+const (
+	maxRoomCodeLen   = 32
+	maxPlayerNameLen = 64
+	maxGameTitleLen  = 96
+	maxPasswordLen   = 64
+	maxPubKeyLen     = 128
+	maxPortStrideAbs = 64
 )
 
 // Member represents a connected participant inside a room.
@@ -74,6 +88,7 @@ type Lobby struct {
 	mu          sync.RWMutex
 	groupSecret string
 	maxPlayers  int
+	maxRooms    int
 	nextRoomID  uint64
 	nextConnID  uint64
 	rooms       map[string]*Room
@@ -87,8 +102,19 @@ func NewLobby(groupSecret string, maxPlayers int) *Lobby {
 	return &Lobby{
 		groupSecret: groupSecret,
 		maxPlayers:  maxPlayers,
+		maxRooms:    DefaultMaxRooms,
 		rooms:       make(map[string]*Room),
 	}
+}
+
+// SetMaxRooms overrides the maximum concurrent rooms allowed in the lobby.
+func (l *Lobby) SetMaxRooms(maxRooms int) {
+	if maxRooms <= 0 {
+		return
+	}
+	l.mu.Lock()
+	l.maxRooms = maxRooms
+	l.mu.Unlock()
 }
 
 // Join creates a room (if RoleHost) or adds a guest (if RoleGuest), assigning a
@@ -103,8 +129,12 @@ func (l *Lobby) JoinOrResume(req protocol.JoinRoomRequest) (*Member, []*Member, 
 	if err := l.Authorize(req.GroupSecret); err != nil {
 		return nil, nil, false, err
 	}
+	req.RoomCode = strings.TrimSpace(req.RoomCode)
 	if req.RoomCode == "" {
 		return nil, nil, false, ErrInvalidRoomCode
+	}
+	if err := validateJoinRequest(&req); err != nil {
+		return nil, nil, false, err
 	}
 
 	l.mu.Lock()
@@ -118,6 +148,9 @@ func (l *Lobby) JoinOrResume(req protocol.JoinRoomRequest) (*Member, []*Member, 
 	case protocol.RoleHost:
 		if _, exists := l.rooms[req.RoomCode]; exists {
 			return nil, nil, false, ErrRoomExists
+		}
+		if l.maxRooms > 0 && len(l.rooms) >= l.maxRooms {
+			return nil, nil, false, ErrTooManyRooms
 		}
 		l.nextRoomID++
 		roomID := l.nextRoomID
@@ -157,7 +190,7 @@ func (l *Lobby) JoinOrResume(req protocol.JoinRoomRequest) (*Member, []*Member, 
 		if !exists {
 			return nil, nil, false, ErrRoomNotFound
 		}
-		if room.Password != "" && room.Password != req.RoomPass {
+		if room.Password != "" && !constantTimeSecretEqual(room.Password, req.RoomPass) {
 			return nil, nil, false, ErrInvalidPassword
 		}
 		if len(room.Members) >= room.MaxPlayers {
@@ -208,7 +241,7 @@ func (l *Lobby) resumeLocked(req protocol.JoinRoomRequest) (*Member, []*Member, 
 	if !exists {
 		return nil, nil, false, ErrRoomNotFound
 	}
-	if req.Role == protocol.RoleGuest && room.Password != "" && room.Password != req.RoomPass {
+	if req.Role == protocol.RoleGuest && room.Password != "" && !constantTimeSecretEqual(room.Password, req.RoomPass) {
 		return nil, nil, false, ErrInvalidPassword
 	}
 
@@ -223,7 +256,7 @@ func (l *Lobby) resumeLocked(req protocol.JoinRoomRequest) (*Member, []*Member, 
 	if matched == nil || matched.Role != req.Role {
 		return nil, nil, false, ErrInvalidResumeToken
 	}
-	if req.WGPubKey != "" && matched.WGPubKey != "" && matched.WGPubKey != req.WGPubKey {
+	if matched.WGPubKey != "" && matched.WGPubKey != req.WGPubKey {
 		return nil, nil, false, ErrInvalidResumeToken
 	}
 
@@ -259,6 +292,9 @@ func (l *Lobby) resumeLocked(req protocol.JoinRoomRequest) (*Member, []*Member, 
 // UpdateEndpoints stores refreshed candidate endpoints for an active room member
 // and returns the updated member snapshot alongside its star-topology peer(s).
 func (l *Lobby) UpdateEndpoints(roomCode string, peerID uint64, eps protocol.Endpoints) (*Member, []*Member, bool) {
+	if err := validateEndpoints(&eps); err != nil {
+		return nil, nil, false
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -288,6 +324,73 @@ func (l *Lobby) UpdateEndpoints(roomCode string, peerID uint64, eps protocol.End
 		})
 	}
 	return cloneMember(member), peers, true
+}
+
+func validateJoinRequest(req *protocol.JoinRoomRequest) error {
+	if len([]rune(req.RoomCode)) > maxRoomCodeLen {
+		return fmt.Errorf("%w: room_code exceeds %d chars", ErrInvalidInput, maxRoomCodeLen)
+	}
+	if len([]rune(req.PlayerName)) > maxPlayerNameLen {
+		return fmt.Errorf("%w: player_name exceeds %d chars", ErrInvalidInput, maxPlayerNameLen)
+	}
+	if len([]rune(req.Game)) > maxGameTitleLen || len([]rune(req.Title)) > maxGameTitleLen {
+		return fmt.Errorf("%w: game/title exceeds %d chars", ErrInvalidInput, maxGameTitleLen)
+	}
+	if len(req.RoomPass) > maxPasswordLen {
+		return fmt.Errorf("%w: room_pass exceeds %d bytes", ErrInvalidInput, maxPasswordLen)
+	}
+	req.WGPubKey = strings.TrimSpace(req.WGPubKey)
+	if req.WGPubKey == "" || len(req.WGPubKey) > maxPubKeyLen {
+		return fmt.Errorf("%w: wg_pub_key is required and must be <= %d bytes", ErrInvalidInput, maxPubKeyLen)
+	}
+	return validateEndpoints(&req.Endpoints)
+}
+
+func validateEndpoints(eps *protocol.Endpoints) error {
+	checkAddr := func(raw string, wantV6 bool, allowAny bool) (string, error) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return "", nil
+		}
+		ap, err := netip.ParseAddrPort(raw)
+		if err != nil || ap.Port() == 0 {
+			return "", fmt.Errorf("%w: invalid endpoint %q", ErrInvalidInput, raw)
+		}
+		if !allowAny {
+			if wantV6 && !ap.Addr().Is6() {
+				return "", fmt.Errorf("%w: expected IPv6 endpoint %q", ErrInvalidInput, raw)
+			}
+			if !wantV6 && !ap.Addr().Is4() {
+				return "", fmt.Errorf("%w: expected IPv4 endpoint %q", ErrInvalidInput, raw)
+			}
+		}
+		return ap.String(), nil
+	}
+	var err error
+	if eps.LAN, err = checkAddr(eps.LAN, false, true); err != nil {
+		return err
+	}
+	if eps.V4, err = checkAddr(eps.V4, false, false); err != nil {
+		return err
+	}
+	if eps.V6, err = checkAddr(eps.V6, true, false); err != nil {
+		return err
+	}
+	switch eps.NATType {
+	case protocol.NATUnknown, protocol.NATPublic, protocol.NATCone, protocol.NATSymmetricSeq, protocol.NATSymmetricRand:
+	default:
+		return fmt.Errorf("%w: unknown nat_type %q", ErrInvalidInput, eps.NATType)
+	}
+	if eps.PortStride < -maxPortStrideAbs || eps.PortStride > maxPortStrideAbs {
+		return fmt.Errorf("%w: port_stride %d out of bounds", ErrInvalidInput, eps.PortStride)
+	}
+	return nil
+}
+
+func constantTimeSecretEqual(a, b string) bool {
+	ha := sha256.Sum256([]byte(a))
+	hb := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
 }
 
 // MarkDisconnected marks a room member as temporarily disconnected during the reconnect grace period.
@@ -439,7 +542,7 @@ func (l *Lobby) Stats() (rooms int, players int) {
 // Authorize checks a client-supplied group secret against the lobby's secret.
 // Any secret is accepted when the lobby has none configured.
 func (l *Lobby) Authorize(groupSecret string) error {
-	if l.groupSecret != "" && groupSecret != l.groupSecret {
+	if l.groupSecret != "" && !constantTimeSecretEqual(l.groupSecret, groupSecret) {
 		return ErrUnauthorized
 	}
 	return nil

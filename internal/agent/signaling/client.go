@@ -17,7 +17,12 @@ import (
 	"github.com/ljyloi/lanparty/pkg/protocol"
 )
 
-const wsClientReadTimeout = 50 * time.Second
+const (
+	wsClientReadTimeout  = 50 * time.Second
+	wsClientReadLimit    = 256 * 1024
+	wsClientWriteTimeout = 5 * time.Second
+	wsClientLeaveTimeout = 500 * time.Millisecond
+)
 
 // RejectionError reports an explicit signaling error frame returned by the server.
 type RejectionError struct {
@@ -56,6 +61,7 @@ func Dial(ctx context.Context, serverURL string) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("dial signaling %s: %w", serverURL, err)
 	}
+	conn.SetReadLimit(wsClientReadLimit)
 	return &Client{
 		conn:   conn,
 		closed: make(chan struct{}),
@@ -83,9 +89,12 @@ func FetchServerInfo(ctx context.Context, serverURL string) (ServerEndpoints, er
 	if err != nil {
 		return ServerEndpoints{}, err
 	}
-	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}}
+	client := http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return ServerEndpoints{}, err
@@ -177,16 +186,37 @@ func (c *Client) ListRooms(ctx context.Context, groupSecret string) ([]protocol.
 // It must be called before RunLoop starts reading from the connection.
 func awaitReply[T any](ctx context.Context, c *Client, want protocol.MessageType, request string) (T, error) {
 	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, fmt.Errorf("read %s response: %w", request, err)
+	}
 	deadline := time.Now().Add(10 * time.Second)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
 	_ = c.conn.SetReadDeadline(deadline)
-	defer func() { _ = c.conn.SetReadDeadline(time.Time{}) }()
+
+	stopWatch := make(chan struct{})
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-ctx.Done():
+			_ = c.conn.SetReadDeadline(time.Now())
+		case <-stopWatch:
+		}
+	}()
+	defer func() {
+		close(stopWatch)
+		<-watcherDone
+		_ = c.conn.SetReadDeadline(time.Time{})
+	}()
 
 	for {
 		_, raw, err := c.conn.ReadMessage()
 		if err != nil {
+			if ctx.Err() != nil {
+				return zero, fmt.Errorf("read %s response: %w", request, ctx.Err())
+			}
 			return zero, fmt.Errorf("read %s response: %w", request, err)
 		}
 		var env protocol.Envelope
@@ -228,7 +258,7 @@ func (c *Client) RunLoop(ctx context.Context, h EventHandlers) error {
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = c.LeaveRoom()
+			_ = c.sendWithTimeout(protocol.MsgLeaveRoom, nil, wsClientLeaveTimeout)
 			_ = c.Close()
 		case <-done:
 		}
@@ -244,6 +274,7 @@ func (c *Client) RunLoop(ctx context.Context, h EventHandlers) error {
 				return
 			case <-ticker.C:
 				if err := c.send(protocol.MsgPing, nil); err != nil {
+					_ = c.Close()
 					return
 				}
 			}
@@ -323,6 +354,10 @@ func (c *Client) Close() error {
 }
 
 func (c *Client) send(msgType protocol.MessageType, payload any) error {
+	return c.sendWithTimeout(msgType, payload, wsClientWriteTimeout)
+}
+
+func (c *Client) sendWithTimeout(msgType protocol.MessageType, payload any, timeout time.Duration) error {
 	select {
 	case <-c.closed:
 		return errors.New("signaling client closed")
@@ -335,6 +370,6 @@ func (c *Client) send(msgType protocol.MessageType, payload any) error {
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_ = c.conn.SetWriteDeadline(time.Now().Add(timeout))
 	return c.conn.WriteMessage(websocket.TextMessage, raw)
 }
