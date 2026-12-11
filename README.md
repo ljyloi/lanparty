@@ -2,6 +2,8 @@
 
 面向游戏玩家的轻量级、可自托管虚拟局域网 P2P 联机工具（基于用户态 WireGuard），专为《文明 6》《Minecraft》《幻兽帕鲁》《星露谷物语》《泰拉瑞亚》《饥荒联机版》等局域网派对游戏打造。
 
+> **项目主页**：[https://ljyloi.github.io/lanparty/](https://ljyloi.github.io/lanparty/) · **在线使用手册**：[guide.html](https://ljyloi.github.io/lanparty/guide.html)（[Markdown 版](docs/user-guide.md)）· **穿透原理 Lab**：[how-it-works.html](https://ljyloi.github.io/lanparty/how-it-works.html) · **下载**：[Releases](https://github.com/ljyloi/lanparty/releases/latest)
+
 ## 核心特点
 
 - **房主中心星型拓扑（Hub-and-Spoke）**：替代复杂全互联 Mesh，建连复杂度从 O(N²) 降为 O(N)，玩家端仅需配置 1 个 Peer（房主）。
@@ -10,7 +12,7 @@
 - **深度局域网游戏适配**：
   - 广播/组播捕获与单播透传（支持《文明 6》`255.255.255.255` 与《Minecraft》`224.0.2.60`）。
   - 房主用户态三层转发（`10.10.0.x -> 10.10.0.y`），兼容玩家间状态互访，不污染系统路由表。
-  - Windows 虚拟网卡自动调优（MTU `1280`、Interface Metric `1`、专用网络 `Private`、退出零残留）。
+  - Windows / macOS / Linux 三端虚拟网卡自动调优（MTU `1280`、路由冲突检测、退出零残留）。
 - **极轻自托管 VPS**：服务端单二进制，内存维护游戏大厅、WebSocket 信令、双端口公网地址探测与端到端加密 UDP 中继（服务器无法解密游戏流量）。
 
 ## 项目结构
@@ -28,11 +30,14 @@ lanparty/
 │   ├── version/                # 构建版本与提交号注入元数据
 │   └── agent/
 │       ├── netstack/           # 双栈独立 Socket 复用、双端口 NAT 分类、对称打洞、Happy Eyeballs 择优与流量统计
-│       └── tunnel/             # WireGuard 引擎抽象、InterceptTUN 拦截规则、隧道内 ICMP 测速、网卡配置
+│       └── tunnel/             # WireGuard 引擎抽象、InterceptTUN 拦截规则、隧道内 ICMP 测速、三端网卡配置
 └── docs/
-    ├── design.md               # 详细架构与协议设计文档
+    ├── index.html              # GitHub Pages 项目主页（快速上手 / 交互拓扑 / 游戏速查）
+    ├── guide.html              # 在线完整使用手册（侧边目录 / 关键字搜索 / 排障 FAQ）
+    ├── user-guide.md           # Markdown 版完整使用手册
+    ├── how-it-works.html       # 单文件交互式原理演示页（反对角模拟器 / 生日悖论 / 拓扑动画）
     ├── nat-traversal.md        # 穿透原理、对称型 NAT 算法数学推导与论文参考
-    └── how-it-works.html       # 单文件交互式原理演示页（反对角模拟器 / 生日悖论 / 拓扑动画）
+    └── design.md               # 详细架构与协议设计文档
 ```
 
 ## 快速开始

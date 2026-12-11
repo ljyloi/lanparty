@@ -1,0 +1,400 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LANParty — 面向游戏玩家的开源虚拟局域网联机工具</title>
+  <meta name="description" content="基于用户态 WireGuard 的轻量级可自托管 P2P 虚拟局域网，支持 4-over-6 直连、对称型 NAT 穿透、游戏广播透传、LP1 一键邀请口令，覆盖 Windows、macOS 与 Linux。">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="brand-link" href="index.html">
+        <span class="brand-icon" aria-hidden="true">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <circle cx="12" cy="4" r="1.8"></circle>
+            <circle cx="19.5" cy="16.5" r="1.8"></circle>
+            <circle cx="4.5" cy="16.5" r="1.8"></circle>
+            <line x1="12" y1="9" x2="12" y2="5.8"></line>
+            <line x1="14.6" y1="13.5" x2="18" y2="15.5"></line>
+            <line x1="9.4" y1="13.5" x2="6" y2="15.5"></line>
+          </svg>
+        </span>
+        <span>LANParty</span>
+        <span class="brand-tag">10.10.0.0/24</span>
+      </a>
+
+      <nav class="site-nav" aria-label="主导航">
+        <a href="index.html" class="active">首页</a>
+        <a href="guide.html">使用手册</a>
+        <a href="how-it-works.html">穿透原理 Lab</a>
+        <a href="#quickstart">快速上手</a>
+        <a href="#games">支持游戏</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="themeToggle" class="btn btn-ghost btn-sm" type="button">白天模式</button>
+        <a class="btn btn-sm" href="https://github.com/ljyloi/lanparty" target="_blank" rel="noopener">GitHub</a>
+        <a class="btn btn-primary btn-sm" href="https://github.com/ljyloi/lanparty/releases/latest" target="_blank" rel="noopener">下载</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <h1>把散落各地的朋友，<br>连进同一张虚拟局域网</h1>
+          <p class="hero-lead">
+            LANParty 是专为局域网派对游戏打造的开源 P2P 虚拟局域网工具。基于用户态 WireGuard 与房主星型拓扑，自动择优 4-over-6 与对称 NAT 打洞，发一条 <code>LP1-...</code> 口令即可 30 秒开黑，退出零系统残留。
+          </p>
+          <div class="hero-cta">
+            <a class="btn btn-primary" href="https://github.com/ljyloi/lanparty/releases/latest" target="_blank" rel="noopener">下载最新版本</a>
+            <a class="btn" href="guide.html">阅读使用手册</a>
+            <a class="btn btn-ghost" href="how-it-works.html">查看交互式原理 →</a>
+          </div>
+          <div class="spec-strip">
+            <span><strong>三端便携</strong> Windows · macOS · Linux</span>
+            <span><strong>核心引擎</strong> wireguard-go · MTU 1280</span>
+            <span><strong>单文件体积</strong> ~4 MB</span>
+          </div>
+        </div>
+
+        <div class="topo-card" aria-label="星型虚拟局域网实时链路示意图">
+          <div class="topo-card-head">
+            <span class="topo-card-title"><span class="live-dot"></span><span id="heroRoomTitle">Room #8848 · Civilization VI · 62900</span></span>
+            <div class="game-pills" role="group" aria-label="切换示例游戏">
+              <button class="game-pill active" type="button" data-hero-scene="civ6">文明 6</button>
+              <button class="game-pill" type="button" data-hero-scene="mc">Minecraft</button>
+              <button class="game-pill" type="button" data-hero-scene="palworld">帕鲁</button>
+            </div>
+          </div>
+
+          <div class="topo-card-body">
+            <svg class="hero-svg" viewBox="0 0 460 250" role="img" aria-label="房主中心星型拓扑与多级路径示例">
+              <!-- Links from Hub (230, 125) to 4 Spokes -->
+              <line x1="230" y1="125" x2="88" y2="54" stroke="var(--ok)" stroke-width="2.2" />
+              <line x1="230" y1="125" x2="372" y2="54" stroke="var(--accent)" stroke-width="2.2" />
+              <line x1="230" y1="125" x2="88" y2="196" stroke="var(--v4)" stroke-width="2.2" />
+              <line x1="230" y1="125" x2="372" y2="196" stroke="var(--warn)" stroke-width="2" stroke-dasharray="5 4" />
+
+              <!-- Edge RTT chips -->
+              <g font-family="var(--font-mono)" font-size="10.5" font-weight="600" text-anchor="middle">
+                <rect x="122" y="76" width="68" height="20" rx="5" fill="var(--bg-subtle)" stroke="var(--border)" />
+                <text x="156" y="90" fill="var(--ok)">LAN 1.2ms</text>
+
+                <rect x="266" y="76" width="76" height="20" rx="5" fill="var(--bg-subtle)" stroke="var(--border)" />
+                <text x="304" y="90" fill="var(--accent)">4o6 16ms</text>
+
+                <rect x="116" y="154" width="80" height="20" rx="5" fill="var(--bg-subtle)" stroke="var(--border)" />
+                <text x="156" y="168" fill="var(--v4)">反对角 28ms</text>
+
+                <rect x="266" y="154" width="76" height="20" rx="5" fill="var(--bg-subtle)" stroke="var(--border)" />
+                <text x="304" y="168" fill="var(--warn)">中继 54ms</text>
+              </g>
+
+              <!-- Center Hub -->
+              <g text-anchor="middle">
+                <circle cx="230" cy="125" r="38" fill="var(--surface-elev)" stroke="var(--accent)" stroke-width="2.2" />
+                <text x="230" y="121" fill="var(--text)" font-family="var(--font-mono)" font-size="11.5" font-weight="700">10.10.0.1</text>
+                <text x="230" y="137" fill="var(--text-secondary)" font-size="10.5">Alice · HUB</text>
+              </g>
+
+              <!-- Spokes -->
+              <g text-anchor="middle">
+                <circle cx="88" cy="54" r="22" fill="var(--surface-elev)" stroke="var(--border-strong)" stroke-width="1.6" />
+                <text x="88" y="58" fill="var(--text)" font-family="var(--font-mono)" font-size="11.5" font-weight="700">.2</text>
+                <text x="88" y="24" fill="var(--text-secondary)" font-size="11">Bob · IPv6/Cone</text>
+
+                <circle cx="372" cy="54" r="22" fill="var(--surface-elev)" stroke="var(--border-strong)" stroke-width="1.6" />
+                <text x="372" y="58" fill="var(--text)" font-family="var(--font-mono)" font-size="11.5" font-weight="700">.3</text>
+                <text x="372" y="24" fill="var(--text-secondary)" font-size="11">Charlie · IPv6</text>
+
+                <circle cx="88" cy="196" r="22" fill="var(--surface-elev)" stroke="var(--border-strong)" stroke-width="1.6" />
+                <text x="88" y="200" fill="var(--text)" font-family="var(--font-mono)" font-size="11.5" font-weight="700">.4</text>
+                <text x="88" y="234" fill="var(--text-secondary)" font-size="11">Dave · 对称 +2</text>
+
+                <circle cx="372" cy="196" r="22" fill="var(--surface-elev)" stroke="var(--border-strong)" stroke-width="1.6" />
+                <text x="372" y="200" fill="var(--text)" font-family="var(--font-mono)" font-size="11.5" font-weight="700">.5</text>
+                <text x="372" y="234" fill="var(--text-secondary)" font-size="11">Eve · 随机对称</text>
+              </g>
+            </svg>
+            <div id="heroSceneHint" style="text-align:center; font-size:12.5px; color:var(--text-muted); margin-top:6px;">
+              255.255.255.255 广播自动单播透传 · 4/4 在线
+            </div>
+          </div>
+
+          <div class="topo-card-foot">
+            <span id="heroInviteCode" class="invite-snippet">LP1-eyJzIjoid3NzOi8vcGFydHkuZXhhbXBsZS5jb206ODQ0My93cyIsInIiOiI4ODQ4IiwiZyI6IkNpdmlsaXphdGlvbiBWSSJ9</span>
+            <button id="heroCopyInvite" class="copy-btn" type="button" data-copy-text="LP1-eyJzIjoid3NzOi8vcGFydHkuZXhhbXBsZS5jb206ODQ0My93cyIsInIiOiI4ODQ4IiwiZyI6IkNpdmlsaXphdGlvbiBWSSJ9">复制示例口令</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3-Step Flow -->
+    <section class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">30 SECONDS TO PLAY</span>
+          <h2>三步开黑，告别折腾端口映射</h2>
+          <p>不需要改路由器、不需要记公网 IP，更不需要让朋友手动填一堆服务器参数。</p>
+        </div>
+        <div class="steps-grid">
+          <div class="step-card">
+            <div class="step-num">STEP 01</div>
+            <h3>房主建房并复制口令</h3>
+            <p>选一个网络条件最好的玩家做房主（可先跑一次「网络体检」），点选游戏预设建房后，点击顶部「复制口令」获取 <code>LP1-...</code>。</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">STEP 02</div>
+            <h3>朋友粘贴口令一键加入</h3>
+            <p>朋友切到「加入房间」，粘贴口令点「一键加入」——服务器地址、群密钥、房间号与密码全部自动填入并建立 WireGuard 加密隧道。</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">STEP 03</div>
+            <h3>进游戏局域网大厅开玩</h3>
+            <p>支持广播/组播的游戏（如文明 6、Minecraft）会直接出现在局域网大厅；也支持在游戏里直接连接房主固定虚拟 IP <code>10.10.0.1</code>。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Platform Quickstart -->
+    <section id="quickstart" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">QUICKSTART</span>
+          <h2>按你的系统快速启动</h2>
+          <p>支持 Windows、macOS（Apple Silicon &amp; Intel）与 Linux 客户端，以及一键自托管 VPS 服务端。</p>
+        </div>
+
+        <div data-tabs>
+          <div class="tabs-bar" role="tablist" aria-label="系统平台">
+            <button class="tab-btn active" role="tab" aria-selected="true" data-tab="windows">Windows</button>
+            <button class="tab-btn" role="tab" aria-selected="false" data-tab="macos">macOS (M系列 / Intel)</button>
+            <button class="tab-btn" role="tab" aria-selected="false" data-tab="linux">Linux</button>
+            <button class="tab-btn" role="tab" aria-selected="false" data-tab="vps">自托管 VPS</button>
+          </div>
+
+          <div class="tab-panel" data-tab-panel="windows">
+            <ol style="margin-top:0;">
+              <li>从 <a href="https://github.com/ljyloi/lanparty/releases/latest" target="_blank" rel="noopener">Releases</a> 下载 <code>lanparty-gui-windows-amd64.zip</code> 并解压。</li>
+              <li>从 <a href="https://www.wintun.net/" target="_blank" rel="noopener">wintun.net</a> 下载官方压缩包，把 <code>bin/amd64/wintun.dll</code> 放到 <code>lanparty-gui.exe</code> 同级目录。</li>
+              <li>右键 <code>lanparty-gui.exe</code> 选择「<strong>以管理员身份运行</strong>」，自动配置虚拟网卡、MTU 1280 与专用网络防火墙。</li>
+            </ol>
+            <div class="code-block">
+              <div class="code-block-head">
+                <span>PowerShell · 可选命令行加入</span>
+                <button class="copy-btn" type="button" data-copy-target="cmdWin">复制</button>
+              </div>
+              <pre><code id="cmdWin">.\lanparty-agent.exe -invite "LP1-..." -name Bob</code></pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-tab-panel="macos" hidden>
+            <p style="margin-top:0; color:var(--text-secondary);">
+              macOS 直接使用系统内置 <code>utun</code> 驱动，<strong>无需额外安装任何驱动</strong>。从 Releases 下载 <code>lanparty-gui-darwin-arm64.zip</code>（M1–M4）或 <code>darwin-amd64.zip</code>（Intel）解压出 <code>LANParty.app</code> 后，在终端执行：
+            </p>
+            <div class="code-block">
+              <div class="code-block-head">
+                <span>macOS Terminal</span>
+                <button class="copy-btn" type="button" data-copy-target="cmdMac">复制</button>
+              </div>
+              <pre><code id="cmdMac"># 首次运行移除未公证应用的下载隔离属性
+xattr -dr com.apple.quarantine ./LANParty.app
+
+# 以 root 权限启动 GUI（用于创建 utun 与配置 10.10.0.0/24 路由）
+sudo ./LANParty.app/Contents/MacOS/lanparty-gui</code></pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-tab-panel="linux" hidden>
+            <p style="margin-top:0; color:var(--text-secondary);">
+              Linux 客户端复用内核 <code>/dev/net/tun</code>。可授予二进制 <code>CAP_NET_ADMIN</code> 能力，之后直接以普通桌面用户启动 GUI：
+            </p>
+            <div class="code-block">
+              <div class="code-block-head">
+                <span>Linux Shell</span>
+                <button class="copy-btn" type="button" data-copy-target="cmdLinux">复制</button>
+              </div>
+              <pre><code id="cmdLinux">tar -xzf lanparty-gui-linux-amd64.tar.gz
+sudo setcap cap_net_admin=ep ./lanparty-gui
+./lanparty-gui</code></pre>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-tab-panel="vps" hidden>
+            <p style="margin-top:0; color:var(--text-secondary);">
+              自带一台具备公网 IP 的轻量 VPS（推荐同时具备 IPv4 + IPv6），开放 <code>80/tcp</code>、<code>443/tcp</code>、<code>3478/udp</code>、<code>3479/udp</code>，一条命令由 Caddy 自动签发 HTTPS/WSS 证书并启动中继：
+            </p>
+            <div class="code-block">
+              <div class="code-block-head">
+                <span>VPS · Docker Compose + Caddy</span>
+                <button class="copy-btn" type="button" data-copy-target="cmdVps">复制</button>
+              </div>
+              <pre><code id="cmdVps">git clone https://github.com/ljyloi/lanparty.git && cd lanparty
+LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=your_secret docker compose up -d --build</code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Features -->
+    <section class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">ARCHITECTURE HIGHLIGHTS</span>
+          <h2>为真实复杂家庭宽带设计的联机内核</h2>
+          <p>针对国内双栈 IPv6、多层 CGNAT、对称型 NAT 与老游戏局域网广播做了全链路工程优化。</p>
+        </div>
+        <div class="features-grid">
+          <article class="feature-card">
+            <div class="feature-meta">01 · HAPPY EYEBALLS</div>
+            <h3>4-over-6 优先与对称 NAT 穿透</h3>
+            <p>内网统一 IPv4 <code>10.10.0.0/24</code>，外层自动探测并择优：LAN 直连 &gt; IPv6 直连 &gt; 公网 IPv4 / 对称 NAT 穿透（端口预测、生日悖论、双端反对角低 TTL 预打洞）&gt; VPS 兜底。</p>
+          </article>
+          <article class="feature-card">
+            <div class="feature-meta">02 · GAME DISCOVERY</div>
+            <h3>广播/组播捕获与房主三层转发</h3>
+            <p>用户态拦截 <code>255.255.255.255</code> 与 <code>224.0.2.60</code> 局域网发现包并加密单播透传；房主自动完成玩家间 <code>10.10.0.x → 10.10.0.y</code> 转发，不污染系统路由表。</p>
+          </article>
+          <article class="feature-card">
+            <div class="feature-meta">03 · ONE-CLICK JOIN</div>
+            <h3>LP1 一键房间邀请口令</h3>
+            <p>将信令地址、群密钥、房间号与密码编码为一条 <code>LP1-...</code> 短口令，同时支持 GUI 一键解析加入与 CLI <code>-invite</code> 启动，发微信/QQ 群即点即连。</p>
+          </article>
+          <article class="feature-card">
+            <div class="feature-meta">04 · TELEMETRY</div>
+            <h3>网络画像、流量抖动与隧道内测速</h3>
+            <p>实时展示每位玩家的 NAT 类型徽章、打洞策略、延迟 ± RFC 3550 抖动、收发速率与直连包占比；内置穿透防火墙的隧道内 ICMP 一键测速。</p>
+          </article>
+          <article class="feature-card">
+            <div class="feature-meta">05 · ZERO-TRUST RELAY</div>
+            <h3>端到端加密，服务端零可见</h3>
+            <p>所有游戏流量均在客户端由 WireGuard Noise 协议加密后发出，即使回落到 VPS 中继也只转发密文载荷，内置令牌桶限流与 25s 断线重连宽限期。</p>
+          </article>
+          <article class="feature-card">
+            <div class="feature-meta">06 · CLEAN EXIT</div>
+            <h3>三端便携，退出零残留</h3>
+            <p>Windows 基于 Wintun、macOS 基于内核 <code>utun</code>、Linux 基于 <code>/dev/net/tun</code>，自动检测子网路由冲突，关闭程序自动清理临时路由与虚拟网卡。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Supported Games -->
+    <section id="games" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">GAME PRESETS</span>
+          <h2>开箱即用的热门局域网游戏预设</h2>
+          <p>所有走标准 TCP/UDP 的局域网联机游戏均可直接互通，GUI 内置以下 6 款高频游戏的一键预设。</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>游戏</th>
+                <th>默认端口</th>
+                <th>局域网发现方式</th>
+                <th>朋友进房方式</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>文明 6 (Civilization VI)</strong></td>
+                <td class="mono">62900</td>
+                <td><span class="tag ok">255.255.255.255 广播</span></td>
+                <td>多人游戏 → 局域网大厅自动刷出房主房间</td>
+              </tr>
+              <tr>
+                <td><strong>Minecraft (Java 版)</strong></td>
+                <td class="mono">25565</td>
+                <td><span class="tag v6">224.0.2.60 组播</span></td>
+                <td>多人游戏自动发现局域网世界，或直连 <code>10.10.0.1:端口</code></td>
+              </tr>
+              <tr>
+                <td><strong>幻兽帕鲁 (Palworld)</strong></td>
+                <td class="mono">8211</td>
+                <td><span class="tag v4">UDP 直连</span></td>
+                <td>加入多人游戏（专用服务器）输入 <code>10.10.0.1:8211</code></td>
+              </tr>
+              <tr>
+                <td><strong>星露谷物语 (Stardew Valley)</strong></td>
+                <td class="mono">24642</td>
+                <td><span class="tag v4">LAN 直连</span></td>
+                <td>合作 → 加入局域网游戏 → 输入 <code>10.10.0.1</code></td>
+              </tr>
+              <tr>
+                <td><strong>泰拉瑞亚 (Terraria)</strong></td>
+                <td class="mono">7777</td>
+                <td><span class="tag v4">TCP 直连</span></td>
+                <td>多人模式 → 通过 IP 加入 → 输入 <code>10.10.0.1</code> 端口 <code>7777</code></td>
+              </tr>
+              <tr>
+                <td><strong>饥荒联机版 (DST)</strong></td>
+                <td class="mono">10999</td>
+                <td><span class="tag ok">LAN 房间 / 控制台</span></td>
+                <td>局域网浏览，或控制台 <code>c_connect("10.10.0.1", 10999)</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p style="margin-top:14px; font-size:14px; color:var(--text-secondary);">
+          想看每款游戏的详细操作步骤与避坑指南？前往 <a href="guide.html#games">使用手册 · 游戏联机实操 →</a>
+        </p>
+      </div>
+    </section>
+
+    <!-- Documentation & Deep Dive -->
+    <section class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">DOCUMENTATION</span>
+          <h2>文档与技术深入</h2>
+          <p>无论你是只想快速开黑的玩家、准备自托管 VPS 的房主，还是对 NAT 穿透算法感兴趣的开发者，这里都有对应资料。</p>
+        </div>
+
+        <div class="resource-grid">
+          <a class="resource-card" href="guide.html">
+            <div class="feature-meta">MANUAL</div>
+            <h3>完整使用手册 →</h3>
+            <p>三端安装、游戏实操、遥测指标解读、VPS 部署、CLI 参数表与可搜索的排障 FAQ。</p>
+          </a>
+          <a class="resource-card" href="how-it-works.html">
+            <div class="feature-meta">INTERACTIVE LAB</div>
+            <h3>NAT 穿透与隧道原理 Lab →</h3>
+            <p>交互式可视化演示：星型拓扑、4-over-6 封装、双端口 NAT 检测、生日悖论与双端对称反对角模拟器。</p>
+          </a>
+          <a class="resource-card" href="https://github.com/ljyloi/lanparty/blob/main/docs/nat-traversal.md" target="_blank" rel="noopener">
+            <div class="feature-meta">WHITEPAPER</div>
+            <h3>对称 NAT 穿透论文与推导 →</h3>
+            <p>详细数学推导、RFC 4787 模型与相关学术论文参考，以及仓库中的协议设计文档。</p>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="site-footer-inner">
+      <span>LANParty · 开源虚拟局域网联机工具 · MIT / 开源自托管</span>
+      <div class="footer-links">
+        <a href="guide.html">使用手册</a>
+        <a href="how-it-works.html">原理实验室</a>
+        <a href="https://github.com/ljyloi/lanparty/releases/latest" target="_blank" rel="noopener">下载 Releases</a>
+        <a href="https://github.com/ljyloi/lanparty" target="_blank" rel="noopener">GitHub 仓库</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="site.js"></script>
+</body>
+</html>
