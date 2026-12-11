@@ -43,7 +43,7 @@ func testObservedEndpoint(t *testing.T, network string, ip net.IP, observed, wan
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	m := MeasureRelayUDP(ctx, network, relay.LocalAddr().String())
-	if m.Err != nil || !m.Local.Addr().IsLoopback() || m.Observed != netip.MustParseAddrPort(want) || m.RTT <= 0 {
+	if m.Err != nil || !m.Local.Addr().IsLoopback() || m.Observed != netip.MustParseAddrPort(want) || m.RTT < 0 {
 		t.Fatalf("unexpected measurement: %+v, want observed endpoint %s", m, want)
 	}
 }

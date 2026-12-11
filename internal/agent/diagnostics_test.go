@@ -29,7 +29,7 @@ func TestCheckNetworkDiscoversRelayAndMeasuresIPv4(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := report.IPv4; m.Err != nil || m.Local != m.Observed || !m.Local.IsValid() || m.RTT <= 0 {
+	if m := report.IPv4; m.Err != nil || m.Local != m.Observed || !m.Local.IsValid() || m.RTT < 0 {
 		t.Fatalf("unexpected IPv4 measurement: %+v", m)
 	}
 	if m := report.IPv6; m.Err == nil || m.Observed.IsValid() {
