@@ -219,6 +219,10 @@ func writeNetworkReport(out io.Writer, report agent.NetworkReport) error {
 	fmt.Fprintln(w, "PATH\tRTT\tLOCAL ENDPOINT\tOBSERVED ENDPOINT\tRESULT")
 	writeMeasurement(w, "IPv4", report.IPv4)
 	writeMeasurement(w, "IPv6", report.IPv6)
+	if report.IPv6.Err != nil && report.LocalGlobalIPv6 != "" {
+		fmt.Fprintf(w, "\nLocal IPv6: %s (relay has no IPv6; direct 4-over-6 P2P will still be attempted with dual-stack peers)\n",
+			terminalField(report.LocalGlobalIPv6))
+	}
 	fmt.Fprintln(w)
 	switch {
 	case report.IPv6.Observed.Addr().Is6():

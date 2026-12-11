@@ -120,6 +120,8 @@ sudo ./lanparty-agent -invite "LP1-..." -name Bob
 
 ## 5. 自托管 VPS 部署指南
 
+> 即使 VPS 只有公网 IPv4（无 IPv6，包括海外 VPS），客户端也会自动发现本机公网 IPv6 地址并通过信令交换，双栈玩家之间仍可直接建立 4-over-6 直连。
+
 ### 防火墙端口清单
 
 | 端口 | 协议 | 用途 |
