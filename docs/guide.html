@@ -290,7 +290,7 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
       <section id="vps" class="docs-section">
         <h2>5. 自托管 VPS 部署</h2>
         <p>
-          LANParty 服务端非常轻量（内存占用通常 &lt; 30 MB，1 核 512 MB 的入门 VPS 即可轻松带几十人开黑）。推荐优先选择<strong>同时具备公网 IPv4 和 IPv6</strong> 的机器，以开启完整的 4-over-6 探测能力。
+          LANParty 服务端非常轻量（内存占用通常 &lt; 30 MB，1 核 512 MB 的入门 VPS 即可轻松带几十人开黑）。双栈 VPS 可同时提供 IPv6 Echo 探测与中继；如果只有<strong>纯 IPv4 VPS</strong>（包括海外廉价 VPS）也完全可用——客户端会自动探测本机公网 IPv6 地址并通过信令交换，双栈玩家之间依然直接建立 4-over-6 国内直连。
         </p>
 
         <h3>防火墙必须放行的端口</h3>

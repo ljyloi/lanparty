@@ -331,6 +331,11 @@ func (a *App) CheckNetwork(serverURL, relayAddr string) (NetworkResult, error) {
 		IPv4:       measurementResult(report.IPv4),
 		IPv6:       measurementResult(report.IPv6),
 	}
+	if report.IPv6.Err != nil && report.LocalGlobalIPv6 != "" {
+		result.IPv6.Local = report.LocalGlobalIPv6
+		result.IPv6.Result = "中继无 IPv6，本机已检测到公网 IPv6（联机自动尝试 4-over-6 直连）"
+		result.IPv6.Error = ""
+	}
 	if report.IPv4NATType != protocol.NATUnknown {
 		result.NATLabel = netstack.NATTypeLabel(report.IPv4NATType, report.IPv4PortStride)
 	}
@@ -353,6 +358,9 @@ func (a *App) CheckNetwork(serverURL, relayAddr string) (NetworkResult, error) {
 			result.Preference = "IPv4 对称型 NAT（随机端口），建议由 IPv6/公网/Cone 玩家当房主（支持生日悖论打洞）"
 		default:
 			result.Preference = "优先选择 IPv4 UDP 可达的玩家"
+		}
+		if report.LocalGlobalIPv6 != "" {
+			result.Preference += "；本机已检测到公网 IPv6，双栈好友间将自动尝试 4-over-6 直连"
 		}
 	case report.IPv6.Observed.IsValid():
 		result.Preference = "IPv6 经转换到 IPv4 可达，优先级低于原生 IPv4"

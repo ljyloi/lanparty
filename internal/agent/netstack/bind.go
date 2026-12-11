@@ -325,10 +325,20 @@ func (b *MagicBind) ProbeEndpointsWithRelay(ctx context.Context, probeTarget str
 	defer timer.Stop()
 
 	finalize := func() ProbeResult {
+		echoHasV6 := result.Endpoints.V6 != ""
+		if !echoHasV6 {
+			v6Local := b.mux.V6LocalAddr()
+			isLoopbackOnly := v4Target != nil && v4Target.IP.IsLoopback() && v6Target == nil
+			if v6Local != nil && v6Local.Port > 0 && !isLoopbackOnly {
+				if localV6 := discoverGlobalIPv6AddrFn(v6Local.Port); localV6 != "" {
+					result.Endpoints.V6 = localV6
+				}
+			}
+		}
 		result.BestRelay = selectBestRelayAddr(
 			v4Target, v6Target,
 			result.V4RTT, result.V6RTT,
-			result.Endpoints.V4 != "", result.Endpoints.V6 != "",
+			result.Endpoints.V4 != "", echoHasV6,
 		)
 		return result
 	}
