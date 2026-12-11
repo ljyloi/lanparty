@@ -98,18 +98,27 @@ func TestBuildMemberViewsAndPreflight(t *testing.T) {
 		{PeerID: 3, PlayerName: "Charlie", Role: protocol.RoleGuest, VirtualIP: "10.10.0.3", Online: false, HasIPv4: true, NATType: protocol.NATSymmetricRand},
 	}
 	paths := map[uint64]netstack.Candidate{
-		1: {Kind: netstack.PathIPv6Direct, RTT: 12500 * time.Microsecond},
+		1: {Kind: netstack.PathIPv6Direct, RTT: 12500 * time.Microsecond, Jitter: 1500 * time.Microsecond},
 	}
 	strategies := map[uint64]protocol.PunchStrategy{
 		1: protocol.PunchAntiDiagDown,
 	}
+	stats := map[uint64]netstack.PeerStats{
+		1: {TxBytes: 4096, RxBytes: 8192, DirectTxPackets: 9, RelayTxPackets: 1, DirectRxPackets: 10},
+	}
+	rates := map[uint64][2]float64{
+		1: {1200, 3400},
+	}
 
-	guestViews := buildMemberViews(roster, 2, protocol.RoleGuest, paths, strategies)
+	guestViews := buildMemberViews(roster, 2, protocol.RoleGuest, paths, strategies, stats, rates)
 	if len(guestViews) != 3 {
 		t.Fatalf("got %d views, want 3", len(guestViews))
 	}
-	if guestViews[0].PathKind != "IPv6 直连" || guestViews[0].PathTier != "v6" || !guestViews[0].HasRTT || guestViews[0].RTTms != 12.5 {
+	if guestViews[0].PathKind != "IPv6 直连" || guestViews[0].PathTier != "v6" || !guestViews[0].HasRTT || guestViews[0].RTTms != 12.5 || !guestViews[0].HasJitter || guestViews[0].JitterMs != 1.5 {
 		t.Fatalf("unexpected host view from guest: %+v", guestViews[0])
+	}
+	if guestViews[0].TxBytes != 4096 || guestViews[0].RxBytes != 8192 || guestViews[0].TxBps != 1200 || guestViews[0].RxBps != 3400 || guestViews[0].DirectPct != 95 {
+		t.Fatalf("unexpected host traffic telemetry: %+v", guestViews[0])
 	}
 	if guestViews[0].NetworkLabel != "IPv6 · 公网 IPv4" || guestViews[0].NetworkTier != "public" || guestViews[0].PunchStrategy != "反对角" {
 		t.Fatalf("unexpected host network profile: %+v", guestViews[0])
@@ -121,7 +130,22 @@ func TestBuildMemberViewsAndPreflight(t *testing.T) {
 		t.Fatalf("unexpected peer guest view: %+v", guestViews[2])
 	}
 
-	pf := NewApp().Preflight()
+	app := NewApp()
+	code, err := protocol.EncodeInvite(protocol.InvitePayload{
+		ServerURL: "wss://party.example.com/ws",
+		RoomCode:  "8848",
+		RoomPass:  "civ6",
+		Game:      "Civilization VI",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := app.ParseInvite(code)
+	if err != nil || parsed.RoomCode != "8848" || parsed.RoomPass != "civ6" {
+		t.Fatalf("unexpected ParseInvite result: %+v err=%v", parsed, err)
+	}
+
+	pf := app.Preflight()
 	if pf.Platform == "" || pf.Warnings == nil {
 		t.Fatalf("unexpected preflight status: %+v", pf)
 	}

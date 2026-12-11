@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
@@ -37,6 +38,7 @@ type Engine interface {
 	Start(ctx context.Context, cfg EngineConfig) error
 	AddOrUpdatePeer(peer PeerConfig) error
 	RemovePeer(publicKeyBase64 string) error
+	PingVirtualIP(ctx context.Context, targetIP string, count int, timeout time.Duration) (PingResult, error)
 	Close() error
 }
 
@@ -147,6 +149,17 @@ func (e *WireGuardEngine) InterceptStats() (broadcastSent, broadcastInjected, ho
 		return 0, 0, 0
 	}
 	return it.Stats()
+}
+
+// PingVirtualIP sends encrypted in-tunnel ICMP Echo probes to targetIP.
+func (e *WireGuardEngine) PingVirtualIP(ctx context.Context, targetIP string, count int, timeout time.Duration) (PingResult, error) {
+	e.mu.Lock()
+	it := e.intercept
+	e.mu.Unlock()
+	if it == nil {
+		return PingResult{}, fmt.Errorf("wireguard engine not started")
+	}
+	return it.PingVirtualIP(ctx, targetIP, count, timeout)
 }
 
 // AddOrUpdatePeer registers or updates a remote WireGuard peer via UAPI.

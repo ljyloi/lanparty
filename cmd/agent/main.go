@@ -29,12 +29,14 @@ func main() {
 	var memPing bool
 	var listRooms bool
 	var netCheck bool
+	var inviteCode string
 
 	flag.StringVar(&cfg.ServerURL, "server", cfg.ServerURL, "Signaling WebSocket URL")
 	flag.StringVar(&cfg.RelayAddr, "relay", "", "Override UDP relay address (optional)")
 	flag.StringVar(&cfg.GroupSecret, "secret", os.Getenv("LANPARTY_SECRET"), "Shared group secret")
 	flag.StringVar(&cfg.RoomCode, "room", "", "Room code to create or join")
 	flag.StringVar(&cfg.RoomPass, "password", "", "Optional room password")
+	flag.StringVar(&inviteCode, "invite", "", "One-click room invite code (LP1-...)")
 	flag.StringVar(&role, "role", string(protocol.RoleGuest), "Participant role: host or guest")
 	flag.StringVar(&cfg.PlayerName, "name", "Player", "Display name in lobby")
 	flag.StringVar(&cfg.Game, "game", "", "Game title (host only, e.g. Civilization VI)")
@@ -46,6 +48,33 @@ func main() {
 	flag.BoolVar(&listRooms, "list", false, "List rooms in the server lobby and exit")
 	flag.BoolVar(&netCheck, "net-check", false, "Check IPv4 and IPv6 UDP connectivity to the relay and exit")
 	flag.Parse()
+
+	if strings.TrimSpace(inviteCode) != "" {
+		inv, err := protocol.DecodeInvite(inviteCode)
+		if err != nil {
+			log.Fatalf("invalid -invite code: %v", err)
+		}
+		cfg.ServerURL = inv.ServerURL
+		cfg.RoomCode = inv.RoomCode
+		if inv.GroupSecret != "" {
+			cfg.GroupSecret = inv.GroupSecret
+		}
+		if inv.RoomPass != "" {
+			cfg.RoomPass = inv.RoomPass
+		}
+		if inv.RelayAddr != "" {
+			cfg.RelayAddr = inv.RelayAddr
+		}
+		if inv.Game != "" && cfg.Game == "" {
+			cfg.Game = inv.Game
+		}
+		if inv.Title != "" && cfg.Title == "" {
+			cfg.Title = inv.Title
+		}
+		if inv.GamePort != 0 && gamePort == 0 {
+			gamePort = uint(inv.GamePort)
+		}
+	}
 
 	if netCheck {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -79,6 +108,22 @@ func main() {
 	defer stop()
 
 	var opts []agent.Option
+	if cfg.Role == protocol.RoleHost {
+		opts = append(opts, agent.WithOnReady(func(_ protocol.RoomJoinedResponse) {
+			if code, err := protocol.EncodeInvite(protocol.InvitePayload{
+				ServerURL:   cfg.ServerURL,
+				GroupSecret: cfg.GroupSecret,
+				RoomCode:    cfg.RoomCode,
+				RoomPass:    cfg.RoomPass,
+				RelayAddr:   cfg.RelayAddr,
+				Game:        cfg.Game,
+				Title:       cfg.Title,
+				GamePort:    cfg.GamePort,
+			}); err == nil {
+				log.Printf("[invite] share with friends: %s", code)
+			}
+		}))
+	}
 	if memPing {
 		memTUN := tunnel.NewMemoryTUN("mem-ping", cfg.MTU)
 		defer memTUN.Close()

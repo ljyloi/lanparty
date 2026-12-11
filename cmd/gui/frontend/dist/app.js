@@ -414,6 +414,45 @@ function renderTopology(members) {
   });
 }
 
+function formatRate(bps) {
+  if (!bps || bps < 10) return '0 B/s';
+  if (bps < 1024) return Math.round(bps) + ' B/s';
+  if (bps < 1024 * 1024) return (bps / 1024).toFixed(1) + ' KB/s';
+  return (bps / (1024 * 1024)).toFixed(2) + ' MB/s';
+}
+
+function formatBytes(bytes) {
+  if (!bytes) return '0 B';
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+  return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+}
+
+async function pingVirtualTarget(targetIP, label) {
+  if (!targetIP) return;
+  addLog('sys', '正在测速虚拟局域网节点 ' + (label ? (label + ' ') : '') + targetIP + ' (4 次加密探测)...');
+  toast('正在测速 ' + targetIP + ' ...', true);
+  try {
+    const res = await backend().PingMember(targetIP);
+    if (res.received === 0) {
+      const msg = '测速 ' + res.target_ip + ' 全部超时（0/' + res.sent + '，丢包 100%）';
+      addLog('err', msg);
+      toast(msg);
+      return;
+    }
+    const summary = '测速 ' + res.target_ip + '：' +
+      res.received + '/' + res.sent + ' 成功' +
+      ' · 平均 ' + res.avg_ms.toFixed(1) + ' ms' +
+      '（最小 ' + res.min_ms.toFixed(1) + ' / 最大 ' + res.max_ms.toFixed(1) + ' / 抖动 ' + res.jitter_ms.toFixed(1) + ' ms' +
+      (res.loss_pct > 0 ? (' / 丢包 ' + res.loss_pct.toFixed(0) + '%') : '') + '）';
+    addLog('ok', summary);
+    toast(res.target_ip + ' 平均 ' + res.avg_ms.toFixed(1) + ' ms · 抖动 ' + res.jitter_ms.toFixed(1) + ' ms', true);
+  } catch (err) {
+    addLog('err', '测速失败：' + errorText(err));
+    toast(errorText(err));
+  }
+}
+
 function renderMembers(members) {
   currentMembers = members || [];
   renderTopology(currentMembers);
@@ -421,6 +460,19 @@ function renderMembers(members) {
   const onlineCount = currentMembers.filter(function (m) { return m.online; }).length;
   $('navMemberCount').textContent = String(currentMembers.length);
   $('memberSummary').textContent = onlineCount + '/' + currentMembers.length + ' ONLINE';
+
+  let totalTxBps = 0;
+  let totalRxBps = 0;
+  currentMembers.forEach(function (m) {
+    totalTxBps += m.tx_bps || 0;
+    totalRxBps += m.rx_bps || 0;
+  });
+  const trafficEl = $('trafficSummary');
+  if (trafficEl) {
+    trafficEl.textContent = currentMembers.length
+      ? ('↑ ' + formatRate(totalTxBps) + '  ↓ ' + formatRate(totalRxBps))
+      : '';
+  }
 
   const tbody = $('membersBody');
   tbody.textContent = '';
@@ -434,9 +486,15 @@ function renderMembers(members) {
 
   currentMembers.forEach(function (m) {
     const row = document.createElement('tr');
-    const name = m.player_name + (m.is_self ? '（本机）' : '');
-    cell(row, name);
-    cell(row, m.role === 'host' ? 'HUB' : 'SPOKE', 'mono muted');
+
+    const nameTd = document.createElement('td');
+    nameTd.appendChild(document.createTextNode(m.player_name + (m.is_self ? '（本机）' : '')));
+    const roleChip = document.createElement('span');
+    roleChip.className = 'role-chip' + (m.role === 'host' ? ' hub' : '');
+    roleChip.textContent = m.role === 'host' ? 'HUB' : 'SPK';
+    nameTd.appendChild(roleChip);
+    row.appendChild(nameTd);
+
     cell(row, m.virtual_ip, 'mono');
 
     const natTd = document.createElement('td');
@@ -457,16 +515,50 @@ function renderMembers(members) {
     const tag = document.createElement('span');
     tag.className = 'path-tag ' + (m.path_tier || 'relay');
     tag.textContent = (m.path_kind || '-') + (m.punch_strategy ? (' · ' + m.punch_strategy) : '');
-    if (m.path_addr) tag.title = m.path_addr;
+    const pathTipParts = [];
+    if (m.path_addr) pathTipParts.push(m.path_addr);
+    if (typeof m.direct_pct === 'number' && m.direct_pct >= 0) pathTipParts.push('直连包占比 ' + m.direct_pct + '%');
+    if (pathTipParts.length) tag.title = pathTipParts.join(' · ');
     pathTd.appendChild(tag);
     row.appendChild(pathTd);
 
     if (m.has_rtt) {
       const rttCls = m.rtt_ms < 20 ? 'mono rtt-good' : (m.rtt_ms < 60 ? 'mono rtt-mid' : 'mono rtt-slow');
-      cell(row, m.rtt_ms.toFixed(1) + ' ms', rttCls);
+      const rttStr = m.rtt_ms.toFixed(1) + ' ms' + (m.has_jitter ? (' ±' + m.jitter_ms.toFixed(1)) : '');
+      cell(row, rttStr, rttCls);
     } else {
       cell(row, '-', 'mono muted');
     }
+
+    const trafficTd = document.createElement('td');
+    const wrap = document.createElement('span');
+    wrap.className = 'traffic-cell';
+    if (!m.is_self && ((m.tx_bytes || 0) > 0 || (m.rx_bytes || 0) > 0)) {
+      const rateSpan = document.createElement('span');
+      rateSpan.className = 'traffic-rate';
+      rateSpan.textContent = '↑' + formatRate(m.tx_bps || 0) + ' ↓' + formatRate(m.rx_bps || 0);
+      rateSpan.title = '累计发送 ' + formatBytes(m.tx_bytes || 0) + ' · 累计接收 ' + formatBytes(m.rx_bytes || 0) +
+        (m.direct_pct >= 0 ? (' · 直连占比 ' + m.direct_pct + '%') : '');
+      wrap.appendChild(rateSpan);
+    } else if (m.is_self) {
+      const selfSpan = document.createElement('span');
+      selfSpan.className = 'mono muted';
+      selfSpan.textContent = '-';
+      wrap.appendChild(selfSpan);
+    }
+    if (!m.is_self && m.online && m.virtual_ip) {
+      const pingBtn = document.createElement('button');
+      pingBtn.type = 'button';
+      pingBtn.className = 'copy-mini';
+      pingBtn.textContent = '测速';
+      pingBtn.addEventListener('click', function () {
+        pingVirtualTarget(m.virtual_ip, m.player_name);
+      });
+      wrap.appendChild(pingBtn);
+    }
+    trafficTd.appendChild(wrap);
+    row.appendChild(trafficTd);
+
     tbody.appendChild(row);
   });
 }
@@ -666,7 +758,9 @@ function updateStatus(status) {
   $('stopAgent').disabled = !running;
   $('copyLocalIP').disabled = !running || !status.assigned_ip;
   $('copyRoomCode').disabled = !running || !status.room_code;
+  $('copyInviteCode').disabled = !running || !status.invite_code;
   $('copyHostIP').disabled = !running;
+  $('pingHostBtn').disabled = !running || status.role === 'host';
   $('startHost').disabled = running;
   $('joinRoom').disabled = running;
 
@@ -675,6 +769,32 @@ function updateStatus(status) {
     $('lastError').hidden = false;
   } else {
     $('lastError').hidden = true;
+  }
+}
+
+async function applyInviteFromInput(autoJoin) {
+  const raw = value('inviteInput');
+  if (!raw) {
+    toast('请先粘贴房主发来的邀请口令 (LP1-...)');
+    $('inviteInput').focus();
+    return;
+  }
+  try {
+    const inv = await backend().ParseInvite(raw);
+    if (inv.s) $('serverUrl').value = inv.s;
+    if (typeof inv.k === 'string') $('groupSecret').value = inv.k;
+    if (typeof inv.l === 'string') $('relayAddr').value = inv.l;
+    if (inv.r) $('joinRoomCode').value = inv.r;
+    $('joinPassword').value = inv.p || '';
+    saveForm();
+    const label = inv.g ? ('#' + inv.r + ' · ' + inv.g) : ('#' + inv.r);
+    addLog('sys', '已解析邀请口令：房间 ' + label + ' (' + inv.s + ')');
+    toast('已填入房间 ' + label, true);
+    if (autoJoin) {
+      await startAgent('guest');
+    }
+  } catch (err) {
+    toast('邀请口令无效：' + errorText(err));
   }
 }
 
@@ -741,6 +861,8 @@ function init() {
   $('randomRoom').addEventListener('click', randomRoom);
   $('startHost').addEventListener('click', function () { startAgent('host'); });
   $('joinRoom').addEventListener('click', function () { startAgent('guest'); });
+  $('applyInvite').addEventListener('click', function () { applyInviteFromInput(false); });
+  $('applyAndJoinInvite').addEventListener('click', function () { applyInviteFromInput(true); });
   $('stopAgent').addEventListener('click', stopAgent);
   $('dockStop').addEventListener('click', stopAgent);
   $('clearLog').addEventListener('click', function () { $('eventLog').textContent = ''; });
@@ -751,8 +873,14 @@ function init() {
   $('copyRoomCode').addEventListener('click', function () {
     copyText(currentStatus.room_code || '', '房间号');
   });
+  $('copyInviteCode').addEventListener('click', function () {
+    copyText(currentStatus.invite_code || '', '房间邀请口令');
+  });
   $('copyHostIP').addEventListener('click', function () {
     copyText(currentStatus.host_ip || '10.10.0.1', '房主虚拟 IP');
+  });
+  $('pingHostBtn').addEventListener('click', function () {
+    pingVirtualTarget(currentStatus.host_ip || '10.10.0.1', '房主');
   });
 
   window.runtime.EventsOn('agent:state', updateStatus);

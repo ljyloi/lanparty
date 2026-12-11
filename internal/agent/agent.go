@@ -43,6 +43,7 @@ type Agent struct {
 	onRosterChange          func(members []protocol.RoomMember)
 	onSignalingState        func(state SignalingState)
 	onBindReady             func(bind *netstack.MagicBind)
+	onEngineReady           func(engine tunnel.Engine)
 	onSignalingReady        func(client *signaling.Client)
 }
 
@@ -117,6 +118,13 @@ func WithEndpointRefreshCooldown(d time.Duration) Option {
 func WithBindObserver(fn func(bind *netstack.MagicBind)) Option {
 	return func(a *Agent) {
 		a.onBindReady = fn
+	}
+}
+
+// WithEngineObserver exposes the active WireGuard tunnel Engine once started (e.g. for in-tunnel ping).
+func WithEngineObserver(fn func(engine tunnel.Engine)) Option {
+	return func(a *Agent) {
+		a.onEngineReady = fn
 	}
 }
 
@@ -341,6 +349,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		return err
 	}
 	defer engine.Close()
+	if a.onEngineReady != nil {
+		a.onEngineReady(engine)
+	}
 
 	// Re-send relay keepalive right after WireGuard brings the bind up so server mapping is guaranteed fresh.
 	_ = bind.SendRelayKeepalive()

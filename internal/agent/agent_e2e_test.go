@@ -688,3 +688,95 @@ func TestAgentReconnectKeepsWireGuardTunnelAlive(t *testing.T) {
 
 	cancel()
 }
+
+func TestInTunnelVirtualLANPingAndTelemetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	srvCfg := server.DefaultConfig()
+	srvCfg.HTTPAddr = "127.0.0.1:0"
+	srvCfg.UDPAddr = "127.0.0.1:0"
+	srvCfg.GroupSecret = "ping-secret"
+
+	srv := server.New(srvCfg)
+	httpAddr, _, _, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	wsURL := (&url.URL{Scheme: "ws", Host: httpAddr, Path: "/ws"}).String()
+
+	startPeer := func(role protocol.Role, name string) (protocol.RoomJoinedResponse, *netstack.MagicBind, tunnel.Engine, func()) {
+		mem := tunnel.NewMemoryTUN(name, 1280)
+		readyCh := make(chan protocol.RoomJoinedResponse, 1)
+		bindCh := make(chan *netstack.MagicBind, 1)
+		engCh := make(chan tunnel.Engine, 1)
+		errCh := make(chan error, 1)
+
+		cfg := agent.DefaultConfig()
+		cfg.ServerURL = wsURL
+		cfg.GroupSecret = "ping-secret"
+		cfg.RoomCode = "ping-8848"
+		cfg.Role = role
+		cfg.PlayerName = name
+		cfg.AdapterName = name
+
+		go func() {
+			a := agent.New(cfg,
+				agent.WithCustomTUN(mem),
+				agent.WithOnReady(func(r protocol.RoomJoinedResponse) { readyCh <- r }),
+				agent.WithBindObserver(func(b *netstack.MagicBind) { bindCh <- b }),
+				agent.WithEngineObserver(func(e tunnel.Engine) { engCh <- e }),
+			)
+			errCh <- a.Run(ctx)
+		}()
+
+		select {
+		case resp := <-readyCh:
+			return resp, <-bindCh, <-engCh, func() { _ = mem.Close() }
+		case err := <-errCh:
+			t.Fatalf("%s exited early: %v", name, err)
+			return protocol.RoomJoinedResponse{}, nil, nil, func() {}
+		case <-ctx.Done():
+			t.Fatalf("timeout waiting for %s ready", name)
+			return protocol.RoomJoinedResponse{}, nil, nil, func() {}
+		}
+	}
+
+	hostResp, hostBind, _, closeHost := startPeer(protocol.RoleHost, "Alice")
+	defer closeHost()
+	_, guestABind, guestAEng, closeA := startPeer(protocol.RoleGuest, "Bob")
+	defer closeA()
+	guestBResp, _, _, closeB := startPeer(protocol.RoleGuest, "Charlie")
+	defer closeB()
+
+	// 1. Guest A pings Host (10.10.0.1) directly through the encrypted WireGuard tunnel.
+	hostPing, err := guestAEng.PingVirtualIP(ctx, hostResp.AssignedIP, 3, 2*time.Second)
+	if err != nil {
+		t.Fatalf("guestA ping host failed: %v", err)
+	}
+	if hostPing.Sent != 3 || hostPing.Received != 3 || hostPing.LossPct != 0 {
+		t.Fatalf("unexpected guest->host ping result: %+v", hostPing)
+	}
+
+	// 2. Guest A pings Guest B (10.10.0.3) through Host user-space L3 forwarding!
+	peerPing, err := guestAEng.PingVirtualIP(ctx, guestBResp.AssignedIP, 3, 2*time.Second)
+	if err != nil {
+		t.Fatalf("guestA ping guestB failed: %v", err)
+	}
+	if peerPing.Sent != 3 || peerPing.Received != 3 || peerPing.LossPct != 0 {
+		t.Fatalf("unexpected guest->guest L3 ping result: %+v", peerPing)
+	}
+
+	// 3. Verify MagicBind recorded non-zero TX/RX WireGuard byte and packet counters.
+	gStats := guestABind.AllPeerStats()
+	st, ok := gStats[hostResp.PeerID]
+	if !ok || st.TxBytes == 0 || st.RxBytes == 0 || st.TxPackets == 0 || st.RxPackets == 0 {
+		t.Fatalf("expected non-zero guest->host traffic stats, got %+v", gStats)
+	}
+	hStats := hostBind.AllPeerStats()
+	if len(hStats) < 2 {
+		t.Fatalf("expected host traffic stats for both guests, got %+v", hStats)
+	}
+
+	cancel()
+}
