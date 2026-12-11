@@ -348,7 +348,10 @@ func (a *Agent) Run(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
-	defer engine.Close()
+	defer func() {
+		cancelRun()
+		_ = engine.Close()
+	}()
 	if a.onEngineReady != nil {
 		a.onEngineReady(engine)
 	}

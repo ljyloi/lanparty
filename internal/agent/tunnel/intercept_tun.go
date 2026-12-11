@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"sync"
@@ -233,19 +234,12 @@ func (it *InterceptTUN) pumpInner() {
 	bufs := make([][]byte, batch)
 	sizes := make([]int, batch)
 	for i := range bufs {
-		bufs[i] = make([]byte, interceptTunnelOffset+2048)
+		// Match wireguard-go's MaxMessageSize so Linux virtio GSO/large reads never overflow.
+		bufs[i] = make([]byte, interceptTunnelOffset+65535)
 	}
 
 	for {
 		n, err := it.inner.Read(bufs, sizes, interceptTunnelOffset)
-		if err != nil {
-			select {
-			case <-it.closed:
-			default:
-				it.closeInternal()
-			}
-			return
-		}
 		for i := 0; i < n; i++ {
 			sz := sizes[i]
 			if sz <= 0 {
@@ -254,6 +248,18 @@ func (it *InterceptTUN) pumpInner() {
 			pkt := make([]byte, sz)
 			copy(pkt, bufs[i][interceptTunnelOffset:interceptTunnelOffset+sz])
 			it.handleOutbound(pkt)
+		}
+		if err != nil {
+			if errors.Is(err, tun.ErrTooManySegments) {
+				log.Printf("[tunnel] TUN GSO read dropped excess segments: %v", err)
+				continue
+			}
+			select {
+			case <-it.closed:
+			default:
+				it.closeInternal()
+			}
+			return
 		}
 	}
 }
@@ -337,7 +343,7 @@ func (it *InterceptTUN) Write(bufs [][]byte, offset int) (int, error) {
 		pkt := buf[offset:]
 
 		// 1. Check for encapsulated LAN broadcast/multicast frame destined to this agent.
-		if innerBcast, ok := UnwrapBroadcastPacket(pkt, it.localIP); ok {
+		if innerBcast, ok := UnwrapBroadcastPacketWithSubnet(pkt, it.localIP, it.subnet); ok {
 			out := make([]byte, interceptTunnelOffset+len(innerBcast))
 			copy(out[interceptTunnelOffset:], innerBcast)
 			deliver = append(deliver, out)

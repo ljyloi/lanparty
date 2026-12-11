@@ -154,6 +154,23 @@ func (p *PeerPathState) InvalidateDirect(now time.Time) *Candidate {
 	return &cp
 }
 
+// InvalidateKind removes a specific failing direct path kind and immediately re-selects
+// the next highest-priority candidate (such as another direct path or VPS Relay).
+func (p *PeerPathState) InvalidateKind(kind PathKind, now time.Time) *Candidate {
+	if kind == PathRelay {
+		return p.CurrentPathAt(now)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.Candidates, kind)
+	p.Active = p.selectBestLocked(now)
+	if p.Active == nil {
+		return nil
+	}
+	cp := *p.Active
+	return &cp
+}
+
 // CurrentPath returns the currently selected active transport path, automatically
 // expiring stale direct candidates and falling back to VPS Relay when needed.
 func (p *PeerPathState) CurrentPath() *Candidate {

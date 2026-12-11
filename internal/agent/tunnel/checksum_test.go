@@ -77,3 +77,57 @@ func TestDecrementIPv4TTL(t *testing.T) {
 		t.Fatalf("expected TTL=1 packet to be dropped")
 	}
 }
+
+func TestUnwrapBroadcastPacketRejectsSpoofingAndNonUDP(t *testing.T) {
+	_, subnet, _ := net.ParseCIDR("10.10.0.0/24")
+	hostIP := net.ParseIP("10.10.0.1")
+	guestIP := net.ParseIP("10.10.0.2")
+
+	// Valid subnet broadcast from 10.10.0.1 -> 10.10.0.255 wrapped from 10.10.0.1 -> 10.10.0.2.
+	validSubBcast := buildTestUDPPacket("10.10.0.1", "10.10.0.255", 62900, 62900, []byte("LOBBY"))
+	wrappedValid, ok := WrapBroadcastPacket(hostIP, guestIP, validSubBcast)
+	if !ok {
+		t.Fatal("WrapBroadcastPacket failed for valid subnet broadcast")
+	}
+	if _, ok := UnwrapBroadcastPacketWithSubnet(wrappedValid, guestIP, subnet); !ok {
+		t.Fatal("expected valid subnet broadcast to be accepted")
+	}
+
+	// 1. Spoofed inner source IP (127.0.0.1 inside outer packet from 10.10.0.1).
+	spoofSrc := buildTestUDPPacket("127.0.0.1", "255.255.255.255", 62900, 62900, []byte("SPOOF"))
+	wrappedSpoofSrc, _ := WrapBroadcastPacket(hostIP, guestIP, spoofSrc)
+	if _, ok := UnwrapBroadcastPacketWithSubnet(wrappedSpoofSrc, guestIP, subnet); ok {
+		t.Fatal("UnwrapBroadcastPacket accepted spoofed inner source IP")
+	}
+
+	// 2. Inner unicast destination (not broadcast/multicast).
+	unicast := buildTestUDPPacket("10.10.0.1", "10.10.0.2", 80, 12345, []byte("UNICAST"))
+	wrappedUnicast, _ := WrapBroadcastPacket(hostIP, guestIP, unicast)
+	if _, ok := UnwrapBroadcastPacketWithSubnet(wrappedUnicast, guestIP, subnet); ok {
+		t.Fatal("UnwrapBroadcastPacket accepted inner unicast destination")
+	}
+
+	// 3. Inner non-UDP protocol (TCP proto 6).
+	tcpPkt := buildTestUDPPacket("10.10.0.1", "255.255.255.255", 80, 80, []byte("TCP"))
+	tcpPkt[9] = 6
+	wrappedTCP, _ := WrapBroadcastPacket(hostIP, guestIP, tcpPkt)
+	if _, ok := UnwrapBroadcastPacketWithSubnet(wrappedTCP, guestIP, subnet); ok {
+		t.Fatal("UnwrapBroadcastPacket accepted non-UDP inner protocol")
+	}
+
+	// 4. Inner fragmented packet (MF=1).
+	fragPkt := buildTestUDPPacket("10.10.0.1", "255.255.255.255", 62900, 62900, []byte("FRAG"))
+	fragPkt[6] = 0x20 // More Fragments
+	wrappedFrag, _ := WrapBroadcastPacket(hostIP, guestIP, fragPkt)
+	if _, ok := UnwrapBroadcastPacketWithSubnet(wrappedFrag, guestIP, subnet); ok {
+		t.Fatal("UnwrapBroadcastPacket accepted fragmented inner packet")
+	}
+
+	// 5. Inner mismatched IPv4 Total Length (trailing junk).
+	badLen := buildTestUDPPacket("10.10.0.1", "255.255.255.255", 62900, 62900, []byte("OK"))
+	badLen = append(badLen, 0xde, 0xad)
+	wrappedBadLen, _ := WrapBroadcastPacket(hostIP, guestIP, badLen)
+	if _, ok := UnwrapBroadcastPacketWithSubnet(wrappedBadLen, guestIP, subnet); ok {
+		t.Fatal("UnwrapBroadcastPacket accepted inner packet with mismatched total length")
+	}
+}

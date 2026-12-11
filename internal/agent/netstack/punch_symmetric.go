@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -160,7 +162,7 @@ func (b *MagicBind) runPortPredictPunch(ctx context.Context, peerID uint64, peer
 				IP:   append(net.IP(nil), peerV4.IP...),
 				Port: int(ShiftPort(basePort, delta)),
 			}
-			ping := makePunchPing(localID)
+			ping := b.newPunchPing(peerID, localID)
 			_ = b.mux.SendTo(dst, ping)
 			if i%4 == 3 {
 				if !sleepCtx(ctx, 4*time.Millisecond) {
@@ -231,7 +233,21 @@ func (b *MagicBind) runBirthdayOpener(ctx context.Context, peerID uint64, peerV4
 			for {
 				n, src, err := uc.ReadFromUDP(buf)
 				if err != nil {
-					return
+					if errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed) || ctx.Err() != nil {
+						return
+					}
+					if ne, ok := err.(net.Error); ok && ne.Timeout() {
+						return
+					}
+					winMu.Lock()
+					done := finished
+					winMu.Unlock()
+					if done {
+						return
+					}
+					// On Windows, ICMP Port Unreachable surfaces as WSAECONNRESET on unconnected
+					// UDP sockets; ignore transient read errors and keep listening until deadline.
+					continue
 				}
 				kind := protocol.ClassifyPacket(buf[:n])
 				if kind != protocol.PacketPunchPing && kind != protocol.PacketPunchPong {
@@ -240,6 +256,16 @@ func (b *MagicBind) runBirthdayOpener(ctx context.Context, peerID uint64, peerV4
 				frame, err := protocol.DecodePunchFrame(buf[:n])
 				if err != nil || frame.SenderID != peerID {
 					continue
+				}
+
+				now := time.Now()
+				var rtt time.Duration
+				if kind == protocol.PacketPunchPong {
+					verifiedRTT, okNonce := b.verifyPunchNonce(peerID, frame.Nonce, now)
+					if !okNonce {
+						continue
+					}
+					rtt = verifiedRTT
 				}
 
 				winMu.Lock()
@@ -253,13 +279,6 @@ func (b *MagicBind) runBirthdayOpener(ctx context.Context, peerID uint64, peerV4
 
 				_ = uc.SetReadDeadline(time.Time{})
 
-				var rtt time.Duration
-				now := time.Now()
-				if kind == protocol.PacketPunchPong && frame.Timestamp > 0 {
-					if d := now.Sub(time.Unix(0, frame.Timestamp)); d >= 0 && d < 10*time.Second {
-						rtt = d
-					}
-				}
 				if kind == protocol.PacketPunchPing {
 					pong := protocol.EncodePunchFrame(protocol.PunchFrame{
 						IsPong:    true,
@@ -269,7 +288,7 @@ func (b *MagicBind) runBirthdayOpener(ctx context.Context, peerID uint64, peerV4
 					})
 					_, _ = uc.WriteToUDP(pong, src)
 					// Also send a PunchPing so both sides verify direct RTT cleanly.
-					_, _ = uc.WriteToUDP(makePunchPing(localID), src)
+					_, _ = uc.WriteToUDP(b.newPunchPing(peerID, localID), src)
 				}
 				winCh <- birthdayWin{
 					conn:   uc,
@@ -289,7 +308,7 @@ func (b *MagicBind) runBirthdayOpener(ctx context.Context, peerID uint64, peerV4
 			if done || ctx.Err() != nil || b.isPeerDirect(peerID) {
 				return false
 			}
-			_, _ = c.WriteToUDP(makePunchPing(localID), peerV4)
+			_, _ = c.WriteToUDP(b.newPunchPing(peerID, localID), peerV4)
 			if i%16 == 15 {
 				if !sleepCtx(ctx, 2*time.Millisecond) {
 					return false
@@ -395,7 +414,7 @@ func (b *MagicBind) runBirthdayScanner(ctx context.Context, peerID uint64, peerV
 				IP:   append(net.IP(nil), peerV4.IP...),
 				Port: int(port),
 			}
-			_ = b.mux.SendTo(dst, makePunchPing(localID))
+			_ = b.mux.SendTo(dst, b.newPunchPing(peerID, localID))
 			if i%8 == 7 {
 				if !sleepCtx(ctx, 6*time.Millisecond) {
 					return
@@ -493,7 +512,7 @@ func (b *MagicBind) runAntiDiagRound(
 			if ctx.Err() != nil || b.isPeerDirect(peerID) {
 				return
 			}
-			_ = b.mux.SendToWithV4TTL(dst, makePunchPing(localID), preOpenTTL)
+			_ = b.mux.SendToWithV4TTL(dst, b.newPunchPing(peerID, localID), preOpenTTL)
 			if i%8 == 7 {
 				if !sleepCtx(ctx, 2*time.Millisecond) {
 					return
@@ -511,7 +530,7 @@ func (b *MagicBind) runAntiDiagRound(
 		if ctx.Err() != nil || b.isPeerDirect(peerID) {
 			return
 		}
-		_ = b.mux.SendTo(dst, makePunchPing(localID))
+		_ = b.mux.SendTo(dst, b.newPunchPing(peerID, localID))
 		if i%8 == 7 {
 			if !sleepCtx(ctx, 2*time.Millisecond) {
 				return
@@ -525,15 +544,6 @@ func (b *MagicBind) getLocalPeerID() uint64 {
 	id := b.localPeerID
 	b.mu.RUnlock()
 	return id
-}
-
-func makePunchPing(senderID uint64) []byte {
-	return protocol.EncodePunchFrame(protocol.PunchFrame{
-		IsPong:    false,
-		Nonce:     randomNonce(),
-		SenderID:  senderID,
-		Timestamp: time.Now().UnixNano(),
-	})
 }
 
 func randomUnusedEphemeralPort(used map[uint16]struct{}) uint16 {

@@ -127,6 +127,7 @@ func (e *WireGuardEngine) Start(_ context.Context, cfg EngineConfig) error {
 			MTU:        cfg.MTU,
 			Metric:     1,
 		}); err != nil {
+			_ = CleanupAdapter(adapterName)
 			dev.Close()
 			return fmt.Errorf("configure OS adapter %q: %w", adapterName, err)
 		}
@@ -235,11 +236,11 @@ func (e *WireGuardEngine) Close() error {
 	e.managedTUN = false
 	e.mu.Unlock()
 
-	if dev != nil {
-		dev.Close()
-	}
 	if managed {
 		_ = CleanupAdapter(adapter)
+	}
+	if dev != nil {
+		dev.Close()
 	}
 	return nil
 }

@@ -143,13 +143,28 @@ type MagicBind struct {
 	addrToPeer map[string]uint64
 
 	opened       bool
+	closed       bool
 	keepaliveCtx context.CancelFunc
 	recvCh       chan incomingWG
 	closedCh     chan struct{}
 
 	echoMu sync.Mutex
 	echoCh chan echoResult
+
+	punchNonceMu sync.Mutex
+	punchNonces  map[punchNonceKey]time.Time
 }
+
+type punchNonceKey struct {
+	peerID uint64
+	nonce  uint64
+}
+
+const (
+	punchNonceTTL       = 20 * time.Second
+	punchNoncePruneHigh = 2048
+	punchNonceHardCap   = 4096
+)
 
 // NewMagicBind creates a wireguard-go conn.Bind backed by DualStackMux.
 func NewMagicBind(mux *DualStackMux) *MagicBind {
@@ -163,7 +178,63 @@ func NewMagicBind(mux *DualStackMux) *MagicBind {
 		antiDiagPreOpenTTL:    defaultAntiDiagPreOpenTTL,
 		peers:                 make(map[uint64]*peerEntry),
 		addrToPeer:            make(map[string]uint64),
+		punchNonces:           make(map[punchNonceKey]time.Time),
 	}
+}
+
+func (b *MagicBind) newPunchPing(peerID, senderID uint64) []byte {
+	nonce := randomNonce()
+	if nonce == 0 {
+		nonce = 1
+	}
+	now := time.Now()
+	b.punchNonceMu.Lock()
+	if b.punchNonces == nil {
+		b.punchNonces = make(map[punchNonceKey]time.Time)
+	}
+	if len(b.punchNonces) >= punchNoncePruneHigh {
+		cutoff := now.Add(-punchNonceTTL)
+		for k, ts := range b.punchNonces {
+			if ts.Before(cutoff) {
+				delete(b.punchNonces, k)
+			}
+		}
+		if len(b.punchNonces) >= punchNonceHardCap {
+			// Emergency cap: keep only very recent nonces (last 5s).
+			recentCutoff := now.Add(-5 * time.Second)
+			for k, ts := range b.punchNonces {
+				if ts.Before(recentCutoff) {
+					delete(b.punchNonces, k)
+				}
+			}
+		}
+	}
+	b.punchNonces[punchNonceKey{peerID: peerID, nonce: nonce}] = now
+	b.punchNonceMu.Unlock()
+
+	return protocol.EncodePunchFrame(protocol.PunchFrame{
+		IsPong:    false,
+		Nonce:     nonce,
+		SenderID:  senderID,
+		Timestamp: now.UnixNano(),
+	})
+}
+
+func (b *MagicBind) verifyPunchNonce(peerID, nonce uint64, now time.Time) (time.Duration, bool) {
+	if peerID == 0 || nonce == 0 {
+		return 0, false
+	}
+	b.punchNonceMu.Lock()
+	sent, ok := b.punchNonces[punchNonceKey{peerID: peerID, nonce: nonce}]
+	b.punchNonceMu.Unlock()
+	if !ok {
+		return 0, false
+	}
+	rtt := now.Sub(sent)
+	if rtt < 0 || rtt > punchNonceTTL {
+		return 0, false
+	}
+	return rtt, true
 }
 
 // NewRelayBind is an alias for NewMagicBind kept for backwards compatibility.
@@ -716,6 +787,7 @@ func (b *MagicBind) Open(_ uint16) ([]conn.ReceiveFunc, uint16, error) {
 	b.recvCh = make(chan incomingWG, 256)
 	b.closedCh = make(chan struct{})
 	b.opened = true
+	b.closed = false
 
 	recvCh := b.recvCh
 	closedCh := b.closedCh
@@ -838,12 +910,7 @@ func (b *MagicBind) handlePunchPing(src *net.UDPAddr, payload []byte) {
 	_ = b.sendToPeerDirect(pe, src, pong)
 
 	if needReciprocalPing {
-		ping := protocol.EncodePunchFrame(protocol.PunchFrame{
-			IsPong:    false,
-			Nonce:     randomNonce(),
-			SenderID:  localID,
-			Timestamp: time.Now().UnixNano(),
-		})
+		ping := b.newPunchPing(frame.SenderID, localID)
 		_ = b.sendToPeerDirect(pe, src, ping)
 	}
 }
@@ -863,11 +930,9 @@ func (b *MagicBind) handlePunchPong(src *net.UDPAddr, payload []byte) {
 	}
 
 	now := time.Now()
-	var rtt time.Duration
-	if frame.Timestamp > 0 {
-		if d := now.Sub(time.Unix(0, frame.Timestamp)); d >= 0 && d < 10*time.Second {
-			rtt = d
-		}
+	rtt, okNonce := b.verifyPunchNonce(frame.SenderID, frame.Nonce, now)
+	if !okNonce {
+		return
 	}
 
 	kind := ClassifyDirectAddr(src)
@@ -977,7 +1042,7 @@ func (b *MagicBind) promoteDirectConn(peerID uint64, uc udpConn, remote *net.UDP
 
 	b.mu.Lock()
 	pe, ok := b.peers[peerID]
-	if !ok || b.disablePunch {
+	if !ok || b.disablePunch || b.closed {
 		b.mu.Unlock()
 		dCancel()
 		return false
@@ -1003,6 +1068,26 @@ func (b *MagicBind) promoteDirectConn(peerID uint64, uc udpConn, remote *net.UDP
 	active := pe.state.UpdateCandidate(kind, remote, rtt, time.Now())
 	b.maybeNotifyPathChange(pe, active)
 	return true
+}
+
+func (b *MagicBind) clearPeerDirectConn(pe *peerEntry) {
+	if pe == nil {
+		return
+	}
+	b.mu.Lock()
+	dc := pe.directConn
+	cancel := pe.directCancel
+	pe.directConn = nil
+	pe.directRemote = nil
+	pe.directCancel = nil
+	b.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if dc != nil {
+		_ = dc.Close()
+	}
 }
 
 func (b *MagicBind) sendToPeerDirect(pe *peerEntry, dst *net.UDPAddr, data []byte) error {
@@ -1044,12 +1129,7 @@ func (b *MagicBind) sendPunchBurstFiltered(peerID uint64, skipAddr *net.UDPAddr)
 		return
 	}
 
-	ping := protocol.EncodePunchFrame(protocol.PunchFrame{
-		IsPong:    false,
-		Nonce:     randomNonce(),
-		SenderID:  localID,
-		Timestamp: time.Now().UnixNano(),
-	})
+	ping := b.newPunchPing(peerID, localID)
 	for _, dst := range targets {
 		if skipAddr != nil && dst != nil && dst.Port == skipAddr.Port && dst.IP.Equal(skipAddr.IP) {
 			continue
@@ -1087,6 +1167,10 @@ func (b *MagicBind) maybeNotifyPathChange(pe *peerEntry, active *Candidate) {
 	if pe == nil || active == nil {
 		return
 	}
+	var (
+		oldConn   udpConn
+		oldCancel context.CancelFunc
+	)
 	b.mu.Lock()
 	oldKind := pe.lastNotified
 	if oldKind == active.Kind {
@@ -1094,8 +1178,22 @@ func (b *MagicBind) maybeNotifyPathChange(pe *peerEntry, active *Candidate) {
 		return
 	}
 	pe.lastNotified = active.Kind
+	if oldKind == PathIPv4Direct && active.Kind != PathIPv4Direct && pe.directConn != nil {
+		oldConn = pe.directConn
+		oldCancel = pe.directCancel
+		pe.directConn = nil
+		pe.directRemote = nil
+		pe.directCancel = nil
+	}
 	cb := b.onPathChange
 	b.mu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if oldConn != nil {
+		_ = oldConn.Close()
+	}
 
 	if cb != nil {
 		addrStr := ""
@@ -1115,11 +1213,14 @@ func (b *MagicBind) maybeNotifyPathChange(pe *peerEntry, active *Candidate) {
 // Close stops receiving packets and unblocks wireguard-go receive goroutines.
 func (b *MagicBind) Close() error {
 	b.mu.Lock()
+	b.closed = true
 	var (
 		directConns   []udpConn
 		directCancels []context.CancelFunc
+		resetPeers    []*peerEntry
 	)
 	for _, pe := range b.peers {
+		hadDirect := pe.directConn != nil || pe.directCancel != nil
 		if pe.directCancel != nil {
 			directCancels = append(directCancels, pe.directCancel)
 			pe.directCancel = nil
@@ -1129,6 +1230,9 @@ func (b *MagicBind) Close() error {
 			pe.directConn = nil
 			pe.directRemote = nil
 		}
+		if hadDirect {
+			resetPeers = append(resetPeers, pe)
+		}
 	}
 	if !b.opened {
 		b.mu.Unlock()
@@ -1137,6 +1241,10 @@ func (b *MagicBind) Close() error {
 		}
 		for _, dc := range directConns {
 			_ = dc.Close()
+		}
+		now := time.Now()
+		for _, pe := range resetPeers {
+			pe.state.InvalidateKind(PathIPv4Direct, now)
 		}
 		return nil
 	}
@@ -1153,6 +1261,10 @@ func (b *MagicBind) Close() error {
 	}
 	for _, dc := range directConns {
 		_ = dc.Close()
+	}
+	now := time.Now()
+	for _, pe := range resetPeers {
+		pe.state.InvalidateKind(PathIPv4Direct, now)
 	}
 	if cancel != nil {
 		cancel()
@@ -1195,19 +1307,30 @@ func (b *MagicBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	token := b.sessionToken
 	b.mu.RUnlock()
 
+	remaining := bufs
 	if !disabled && pe != nil {
 		if active := pe.state.CurrentPath(); active != nil {
 			b.maybeNotifyPathChange(pe, active)
 			if active.Kind.IsDirect() && active.Addr != nil {
-				for _, buf := range bufs {
+				sentAll := true
+				for i, buf := range bufs {
 					if err := b.sendToPeerDirect(pe, active.Addr, buf); err != nil {
-						return err
+						if active.Kind == PathIPv4Direct {
+							b.clearPeerDirectConn(pe)
+						}
+						next := pe.state.InvalidateKind(active.Kind, time.Now())
+						b.maybeNotifyPathChange(pe, next)
+						remaining = bufs[i:]
+						sentAll = false
+						break
 					}
 					pe.txBytes.Add(uint64(len(buf)))
 					pe.txPackets.Add(1)
 					pe.directTxPackets.Add(1)
 				}
-				return nil
+				if sentAll {
+					return nil
+				}
 			}
 		}
 	}
@@ -1216,7 +1339,7 @@ func (b *MagicBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		return errors.New("relay not configured")
 	}
 
-	for _, buf := range bufs {
+	for _, buf := range remaining {
 		frame := protocol.EncodeRelayFrame(protocol.RelayFrame{
 			SessionToken: token,
 			TargetPeerID: lep.PeerID,

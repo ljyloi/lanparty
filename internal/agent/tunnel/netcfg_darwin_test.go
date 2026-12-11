@@ -92,4 +92,20 @@ default            192.168.1.1        UGScg                 en0
 	if !strings.Contains(err.Error(), "10.0.0.0/8") || !strings.Contains(err.Error(), "utun1") {
 		t.Fatalf("unexpected conflict error: %v", err)
 	}
+
+	// macOS 12 and earlier emit 6 columns: Destination Gateway Flags Refs Use Netif.
+	legacyCleanTable := `Routing tables
+
+Internet:
+Destination        Gateway            Flags        Refs      Use   Netif Expire
+default            192.168.1.1        UGScg          32        0     en0
+10.10.0/24         link#19            UCS             1        0   utun4
+127                127.0.0.1          UCS             0        0     lo0
+`
+	if err := checkDarwinRouteTableConflicts(legacyCleanTable, subnet, "utun4"); err != nil {
+		t.Fatalf("expected macOS <= 12 table with own utun4 to pass, got: %v", err)
+	}
+	if err := checkDarwinRouteTableConflicts(legacyCleanTable, subnet, "utun5"); err == nil || !strings.Contains(err.Error(), "utun4") {
+		t.Fatalf("expected conflict on utun4 for macOS <= 12 table, got: %v", err)
+	}
 }

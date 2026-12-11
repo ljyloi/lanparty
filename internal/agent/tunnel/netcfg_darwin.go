@@ -9,8 +9,14 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/ljyloi/lanparty/pkg/protocol"
+)
+
+var (
+	darwinRoutesMu             sync.Mutex
+	darwinAddedDiscoveryRoutes = make(map[string][]string)
 )
 
 // ConfigureAdapter assigns the virtual IPv4 address, MTU, subnet route, and
@@ -47,12 +53,18 @@ func ConfigureAdapter(cfg AdapterConfig) error {
 		return fmt.Errorf("add subnet route %s on %s: %w", subnet, cfg.Name, err)
 	}
 
+	var added []string
 	for _, prefix := range targetedBroadcastRoutes {
 		hostIP := strings.Split(prefix, "/")[0]
 		if err := runDarwinCmd("/sbin/route", "-n", "add", "-host", hostIP, "-interface", cfg.Name); err != nil {
 			log.Printf("[netcfg/darwin] warning: add discovery route %s on %s failed: %v", hostIP, cfg.Name, err)
+		} else {
+			added = append(added, hostIP)
 		}
 	}
+	darwinRoutesMu.Lock()
+	darwinAddedDiscoveryRoutes[cfg.Name] = added
+	darwinRoutesMu.Unlock()
 
 	if err := checkDarwinVirtualSubnetRoutes(subnet, cfg.Name); err != nil {
 		_ = CleanupAdapter(cfg.Name)
@@ -60,7 +72,7 @@ func ConfigureAdapter(cfg AdapterConfig) error {
 	}
 
 	log.Printf("[netcfg/darwin] configured adapter=%s ip=%s subnet=%s mtu=%d routes=%v",
-		cfg.Name, cfg.VirtualIP, subnet, cfg.MTU, targetedBroadcastRoutes)
+		cfg.Name, cfg.VirtualIP, subnet, cfg.MTU, added)
 	return nil
 }
 
@@ -70,8 +82,12 @@ func CleanupAdapter(name string) error {
 	if !isValidDarwinUTunName(name) {
 		return nil
 	}
-	for _, prefix := range targetedBroadcastRoutes {
-		hostIP := strings.Split(prefix, "/")[0]
+	darwinRoutesMu.Lock()
+	added := darwinAddedDiscoveryRoutes[name]
+	delete(darwinAddedDiscoveryRoutes, name)
+	darwinRoutesMu.Unlock()
+
+	for _, hostIP := range added {
 		_ = runDarwinCmd("/sbin/route", "-n", "delete", "-host", hostIP, "-interface", name)
 	}
 	_ = runDarwinCmd("/sbin/route", "-n", "delete", "-net", protocol.VirtualSubnetCIDR, "-interface", name)
