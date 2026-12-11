@@ -85,10 +85,9 @@
 
         <h3>Windows（amd64）</h3>
         <ol>
-          <li>下载并解压 <code>lanparty-gui-windows-amd64.zip</code>，得到 <code>lanparty-gui.exe</code>。</li>
-          <li>访问 <a href="https://www.wintun.net/" target="_blank" rel="noopener">wintun.net</a> 下载官方签名的 Wintun 压缩包，将其中的 <code>bin/amd64/wintun.dll</code> 复制到 <code>lanparty-gui.exe</code> 同级目录。</li>
-          <li>确认系统已安装 WebView2 Runtime（Windows 10/11 通常已预装）。</li>
-          <li>右键 <code>lanparty-gui.exe</code> →「<strong>以管理员身份运行</strong>」。程序启动后可在「节点设置 → 本机运行环境自检」看到管理员权限与 Wintun 均显示「已就绪」。</li>
+          <li><strong>推荐（安装版）</strong>：下载 <strong><code>LANParty-Setup-windows-amd64.exe</code></strong> 并双击运行向导，自动安装到 <code>C:\Program Files\LANParty</code>，内置官方签名 <code>wintun.dll</code> 与桌面/开始菜单快捷方式；后续可直接覆盖升级，或在 Windows「设置 → 应用」中一键卸载。</li>
+          <li><strong>便携（免安装版）</strong>：下载 <code>lanparty-gui-windows-amd64.zip</code>（同样已内置 <code>wintun.dll</code>），解压后直接双击 <code>lanparty-gui.exe</code>。</li>
+          <li><strong>一键提权</strong>：程序已嵌入 <code>requireAdministrator</code> 清单，双击即自动弹出 UAC 确认框，无需手动右键提权（若首次运行触发 SmartScreen 提示，点「更多信息 → 仍要运行」通过一次即可）。</li>
         </ol>
         <div class="callout ok">
           <strong>退出零残留</strong>

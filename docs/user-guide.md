@@ -21,12 +21,10 @@
 
 ### Windows（amd64）
 
-1. 下载并解压 `lanparty-gui-windows-amd64.zip`，得到 `lanparty-gui.exe`。
-2. 从 [wintun.net](https://www.wintun.net/) 下载官方签名的 Wintun 压缩包，把其中 `bin/amd64/wintun.dll` 复制到 `lanparty-gui.exe` 同级目录。
-3. 确保系统已安装 WebView2 Runtime（Windows 10/11 通常已自带）。
-4. 右键 `lanparty-gui.exe` → **以管理员身份运行**。
+- **推荐（安装版）**：下载 **`LANParty-Setup-windows-amd64.exe`** 双击安装到 `C:\Program Files\LANParty`。安装包已内置经 SHA-256 校验的官方签名 `wintun.dll`、应用图标与 UAC 自动提权清单，并自动创建桌面/开始菜单快捷方式；后续可直接覆盖升级，或在 Windows「设置 → 应用」中一键卸载。
+- **便携（免安装版）**：下载 `lanparty-gui-windows-amd64.zip`（同样已内置 `wintun.dll`），解压后直接双击 `lanparty-gui.exe` 即可弹出 UAC 提权启动。
 
-> 退出或断开连接时，LANParty 会自动清理临时广播路由并销毁 Wintun 虚拟网卡，不留系统残留。
+> 退出或断开连接时，LANParty 会自动清理临时广播路由并销毁 Wintun 虚拟网卡，不留系统残留。首次运行未商业签名的开源安装包若触发 SmartScreen 提示，点击「更多信息 → 仍要运行」即可。
 
 ### macOS（Apple Silicon & Intel）
 

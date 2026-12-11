@@ -9,8 +9,8 @@ permissions:
   contents: write
 
 jobs:
-  build-linux-windows:
-    name: Build Linux & Windows Artifacts
+  build-linux:
+    name: Build Linux Artifacts
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,9 +27,9 @@ jobs:
       - name: Install Linux GUI build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev zip
+          sudo apt-get install -y --no-install-recommends pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev
 
-      - name: Build Linux & Windows release artifacts
+      - name: Build Linux release artifacts
         run: |
           set -euo pipefail
           mkdir -p dist/work
@@ -53,27 +53,44 @@ jobs:
           # Linux Wails GUI (amd64)
           GOOS=linux GOARCH=amd64 go build -tags production,webkit2_41 -trimpath -ldflags "${BASE_LDFLAGS}" -o dist/work/lanparty-gui ./cmd/gui
           tar -C dist/work -czf dist/lanparty-gui-linux-amd64.tar.gz lanparty-gui
-          rm -f dist/work/lanparty-gui
-
-          # Windows server, agent, and portable GUI (amd64)
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "${BASE_LDFLAGS}" -o dist/work/lanparty-server.exe ./cmd/server
-          (cd dist/work && zip -q ../lanparty-server-windows-amd64.zip lanparty-server.exe)
-          rm -f dist/work/lanparty-server.exe
-
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "${BASE_LDFLAGS}" -o dist/work/lanparty-agent.exe ./cmd/agent
-          (cd dist/work && zip -q ../lanparty-agent-windows-amd64.zip lanparty-agent.exe)
-          rm -f dist/work/lanparty-agent.exe
-
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags production -trimpath -ldflags "-H=windowsgui ${BASE_LDFLAGS}" -o dist/work/lanparty-gui.exe ./cmd/gui
-          (cd dist/work && zip -q ../lanparty-gui-windows-amd64.zip lanparty-gui.exe)
           rm -rf dist/work
 
           ls -lh dist/
 
-      - name: Upload Linux & Windows artifacts
+      - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: dist-linux-windows
+          name: dist-linux
+          path: dist/*
+
+  build-windows:
+    name: Build Windows Installer & Portable Artifacts (amd64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Verify Windows tests before release
+        shell: pwsh
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Build Windows Setup installer and wintun-bundled portable zips
+        shell: pwsh
+        run: |
+          .\deploy\windows\package-windows.ps1 `
+            -Version $env:GITHUB_REF_NAME `
+            -Commit $env:GITHUB_SHA.Substring(0,7) `
+            -OutDir "dist"
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
           path: dist/*
 
   build-macos:
@@ -132,7 +149,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [build-linux-windows, build-macos]
+    needs: [build-linux, build-windows, build-macos]
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -146,8 +163,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          (cd dist-all && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
+          (cd dist-all && sha256sum *.tar.gz *.zip *.exe > SHA256SUMS.txt)
           ls -lh dist-all/
-          gh release create "${GITHUB_REF_NAME}" dist-all/*.tar.gz dist-all/*.zip dist-all/SHA256SUMS.txt \
+          gh release create "${GITHUB_REF_NAME}" dist-all/*.tar.gz dist-all/*.zip dist-all/*.exe dist-all/SHA256SUMS.txt \
             --title "LANParty ${GITHUB_REF_NAME}" \
             --generate-notes

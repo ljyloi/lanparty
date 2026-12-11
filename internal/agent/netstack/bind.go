@@ -805,9 +805,12 @@ func (b *MagicBind) handlePunchPing(src *net.UDPAddr, payload []byte) {
 
 	b.mu.Lock()
 	pe, ok := b.peers[frame.SenderID]
+	needReciprocalPing := false
 	if ok {
 		b.addrToPeer[src.String()] = frame.SenderID
 		pe.candidates = mergeUDPAddrs(pe.candidates, []*net.UDPAddr{src})
+		active := pe.state.CurrentPath()
+		needReciprocalPing = active == nil || active.Kind == PathRelay
 	}
 	b.mu.Unlock()
 
@@ -823,6 +826,16 @@ func (b *MagicBind) handlePunchPing(src *net.UDPAddr, payload []byte) {
 		Timestamp: frame.Timestamp,
 	})
 	_ = b.sendToPeerDirect(pe, src, pong)
+
+	if needReciprocalPing {
+		ping := protocol.EncodePunchFrame(protocol.PunchFrame{
+			IsPong:    false,
+			Nonce:     randomNonce(),
+			SenderID:  localID,
+			Timestamp: time.Now().UnixNano(),
+		})
+		_ = b.sendToPeerDirect(pe, src, ping)
+	}
 }
 
 func (b *MagicBind) handlePunchPong(src *net.UDPAddr, payload []byte) {

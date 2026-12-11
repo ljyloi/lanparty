@@ -26,7 +26,7 @@
 
 从 [GitHub Releases](https://github.com/ljyloi/lanparty/releases/latest) 下载对应系统的便携版 GUI（约 4 MB）：
 
-- **Windows (amd64)**：解压 `lanparty-gui.exe`，同目录放入官方签名 amd64 [`wintun.dll`](https://www.wintun.net/)，右键**以管理员身份运行**。
+- **Windows (amd64)**：下载 **`LANParty-Setup-windows-amd64.exe`** 双击安装（已内置官方签名 `wintun.dll` 与 UAC 提权清单，自动创建桌面/开始菜单快捷方式，可在「设置 → 应用」干净卸载）；也提供同样内置 `wintun.dll` 的免安装绿色版 `lanparty-gui-windows-amd64.zip`。
 - **macOS (Apple Silicon / Intel)**：解压 `LANParty.app`（无需额外驱动），终端执行：
   ```bash
   xattr -dr com.apple.quarantine ./LANParty.app

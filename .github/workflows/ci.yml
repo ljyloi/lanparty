@@ -106,3 +106,26 @@ jobs:
             CGO_LDFLAGS="-arch x86_64 -mmacosx-version-min=12.0" \
             go build -tags production -o /tmp/lanparty-gui-amd64 ./cmd/gui
           ./deploy/package-macos-app.sh /tmp/lanparty-gui-amd64 /tmp/LANParty-amd64.app dev
+
+  build-windows:
+    name: Test & Build Windows Installer (amd64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Run Windows vet and tests
+        shell: pwsh
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Build Windows portable zips and Setup installer
+        shell: pwsh
+        run: |
+          .\deploy\windows\package-windows.ps1 -Version "v0.0.0-ci" -Commit "$($env:GITHUB_SHA.Substring(0,7))" -OutDir "dist"
+          if (-not (Test-Path "dist\LANParty-Setup-windows-amd64.exe")) { throw "Setup installer missing" }
+          if (-not (Test-Path "dist\lanparty-gui-windows-amd64.zip")) { throw "Portable GUI zip missing" }

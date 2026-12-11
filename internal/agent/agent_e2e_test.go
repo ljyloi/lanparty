@@ -746,15 +746,15 @@ func TestInTunnelVirtualLANPingAndTelemetry(t *testing.T) {
 	defer closeHost()
 	_, guestABind, guestAEng, closeA := startPeer(protocol.RoleGuest, "Bob")
 	defer closeA()
-	guestBResp, _, _, closeB := startPeer(protocol.RoleGuest, "Charlie")
+	guestBResp, _, guestBEng, closeB := startPeer(protocol.RoleGuest, "Charlie")
 	defer closeB()
 
 	// Warm up both WireGuard Noise handshakes (Guest A <-> Host and Guest B <-> Host)
 	// before asserting 0% packet loss on the multi-packet ping probes.
-	waitPingReady := func(targetIP string) {
+	waitPingReady := func(eng tunnel.Engine, targetIP string) {
 		deadline := time.Now().Add(6 * time.Second)
 		for time.Now().Before(deadline) {
-			res, err := guestAEng.PingVirtualIP(ctx, targetIP, 1, 800*time.Millisecond)
+			res, err := eng.PingVirtualIP(ctx, targetIP, 1, 800*time.Millisecond)
 			if err == nil && res.Received == 1 {
 				return
 			}
@@ -762,8 +762,9 @@ func TestInTunnelVirtualLANPingAndTelemetry(t *testing.T) {
 		}
 		t.Fatalf("timeout warming up encrypted tunnel to %s", targetIP)
 	}
-	waitPingReady(hostResp.AssignedIP)
-	waitPingReady(guestBResp.AssignedIP)
+	waitPingReady(guestAEng, hostResp.AssignedIP)
+	waitPingReady(guestBEng, hostResp.AssignedIP)
+	waitPingReady(guestAEng, guestBResp.AssignedIP)
 
 	// 1. Guest A pings Host (10.10.0.1) directly through the encrypted WireGuard tunnel.
 	hostPing, err := guestAEng.PingVirtualIP(ctx, hostResp.AssignedIP, 3, 2*time.Second)
