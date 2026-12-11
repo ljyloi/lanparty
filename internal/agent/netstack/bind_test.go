@@ -93,7 +93,8 @@ func TestMagicBindDirectIPv6PunchAndFallback(t *testing.T) {
 		t.Fatalf("bindA PeerPath = %+v, want %v", path, wantKind)
 	}
 
-	// Simulate direct path loss -> immediate fallback to VPS Relay.
+	// Simulate direct path loss (peer B stops responding on direct UDP) -> immediate fallback to VPS Relay.
+	_ = muxB.Close()
 	bindA.InvalidatePeerDirect(202)
 	if path := bindA.PeerPath(202); path == nil || path.Kind != PathRelay {
 		t.Fatalf("expected fallback to PathRelay after invalidation, got %+v", path)
