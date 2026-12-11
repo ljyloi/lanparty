@@ -5,9 +5,26 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
+	"time"
 
 	"github.com/ljyloi/lanparty/pkg/protocol"
 )
+
+// udpConn is the minimal UDP socket interface satisfied by *net.UDPConn in production
+// and by in-process simulated NAT sockets in tests.
+type udpConn interface {
+	ReadFromUDP(b []byte) (int, *net.UDPAddr, error)
+	WriteToUDP(b []byte, addr *net.UDPAddr) (int, error)
+	LocalAddr() net.Addr
+	SetReadDeadline(t time.Time) error
+	Close() error
+}
+
+// ttlUDPConn is optionally implemented by test sockets to observe low-TTL pre-open packets.
+type ttlUDPConn interface {
+	WriteToUDPWithTTL(b []byte, addr *net.UDPAddr, ttl int) (int, error)
+}
 
 // PacketHandler receives classified non-WireGuard or WireGuard packets from the socket mux.
 type PacketHandler func(kind protocol.PacketKind, src *net.UDPAddr, payload []byte)
@@ -16,8 +33,9 @@ type PacketHandler func(kind protocol.PacketKind, src *net.UDPAddr, payload []by
 // Keeping v4 and v6 sockets separate avoids Windows IPV6_V6ONLY quirks while still
 // guaranteeing per-family single-socket port consistency for NAT/firewall punching.
 type DualStackMux struct {
-	v4Conn *net.UDPConn
-	v6Conn *net.UDPConn
+	v4Conn   udpConn
+	v6Conn   udpConn
+	v4SendMu sync.RWMutex
 }
 
 // ListenDualStack binds ephemeral or specified UDP ports on IPv4 and IPv6 independently.
@@ -76,13 +94,60 @@ func (m *DualStackMux) SendTo(dst *net.UDPAddr, data []byte) error {
 		if m.v4Conn == nil {
 			return errors.New("ipv4 socket unavailable")
 		}
+		m.v4SendMu.RLock()
 		_, err := m.v4Conn.WriteToUDP(data, dst)
+		m.v4SendMu.RUnlock()
 		return err
 	}
 	if m.v6Conn == nil {
 		return errors.New("ipv6 socket unavailable")
 	}
 	_, err := m.v6Conn.WriteToUDP(data, dst)
+	return err
+}
+
+// SendToWithV4TTL writes a single IPv4 UDP datagram with a temporary IP_TTL value
+// (used for Wei et al. 2008 / Tobe et al. 2010 low-TTL NAT pre-opening), then restores
+// the original TTL while holding the write lock so normal traffic is never affected.
+func (m *DualStackMux) SendToWithV4TTL(dst *net.UDPAddr, data []byte, ttl int) error {
+	if dst == nil || dst.IP.To4() == nil {
+		return errors.New("ipv4 destination required")
+	}
+	if m.v4Conn == nil {
+		return errors.New("ipv4 socket unavailable")
+	}
+	if ttl <= 0 {
+		return m.SendTo(dst, data)
+	}
+
+	if tc, ok := m.v4Conn.(ttlUDPConn); ok {
+		m.v4SendMu.RLock()
+		_, err := tc.WriteToUDPWithTTL(data, dst, ttl)
+		m.v4SendMu.RUnlock()
+		return err
+	}
+
+	rawConn, ok := m.v4Conn.(*net.UDPConn)
+	if !ok {
+		return m.SendTo(dst, data)
+	}
+
+	m.v4SendMu.Lock()
+	defer m.v4SendMu.Unlock()
+
+	origTTL, err := getIPv4TTL(rawConn)
+	if err != nil || origTTL <= 0 {
+		origTTL = 64
+	}
+	if err := setIPv4TTL(rawConn, ttl); err != nil {
+		// Best-effort fallback if the platform rejects IP_TTL.
+		_, wErr := rawConn.WriteToUDP(data, dst)
+		return wErr
+	}
+	defer func() {
+		_ = setIPv4TTL(rawConn, origTTL)
+	}()
+	_, err = rawConn.WriteToUDP(data, dst)
 	return err
 }
 
@@ -112,7 +177,7 @@ func (m *DualStackMux) RunDispatch(ctx context.Context, handler PacketHandler) {
 	}
 }
 
-func dispatchLoop(ctx context.Context, conn *net.UDPConn, handler PacketHandler) {
+func dispatchLoop(ctx context.Context, conn udpConn, handler PacketHandler) {
 	buf := make([]byte, 2048)
 	for {
 		n, src, err := conn.ReadFromUDP(buf)

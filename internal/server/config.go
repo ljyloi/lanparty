@@ -24,7 +24,9 @@ type Config struct {
 	TLSCertFile         string
 	TLSKeyFile          string
 	UDPAddr             string
+	UDPAddr2            string // Secondary UDP Echo address for dual-port NAT type detection ("off" disables, "" auto-derives port+1 or :0)
 	PublicRelay         string
+	PublicEcho2         string // Public host:port advertised for secondary Echo (optional; auto-derived from PublicRelay + UDPAddr2 port)
 	GroupSecret         string
 	SubnetCIDR          string
 	MTU                 int

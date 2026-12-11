@@ -1,0 +1,1773 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LANParty · 穿透与隧道原理交互式图解</title>
+  <style>
+    :root {
+      --bg: #0b0d12;
+      --bg-elev: #11151d;
+      --card: #151a24;
+      --card-2: #1a2130;
+      --border: #263042;
+      --border-strong: #35435c;
+      --fg: #e7edf6;
+      --muted: #93a1b8;
+      --dim: #64748b;
+      --green: #34d399;
+      --green-soft: rgba(52, 211, 153, 0.14);
+      --cyan: #38bdf8;
+      --cyan-soft: rgba(56, 189, 248, 0.14);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.14);
+      --rose: #fb7185;
+      --rose-soft: rgba(251, 113, 133, 0.14);
+      --violet: #a78bfa;
+      --violet-soft: rgba(167, 139, 250, 0.14);
+      --grid-line: rgba(148, 163, 184, 0.08);
+      --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+      --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+
+    html[data-theme="light"], html.light {
+      --bg: #f5f7fb;
+      --bg-elev: #eef2f8;
+      --card: #ffffff;
+      --card-2: #f8fafd;
+      --border: #dce3ee;
+      --border-strong: #c2cde0;
+      --fg: #111827;
+      --muted: #4b5563;
+      --dim: #6b7280;
+      --green: #059669;
+      --green-soft: rgba(5, 150, 105, 0.11);
+      --cyan: #0284c7;
+      --cyan-soft: rgba(2, 132, 199, 0.11);
+      --amber: #d97706;
+      --amber-soft: rgba(217, 119, 6, 0.12);
+      --rose: #e11d48;
+      --rose-soft: rgba(225, 29, 72, 0.11);
+      --violet: #7c3aed;
+      --violet-soft: rgba(124, 58, 237, 0.11);
+      --grid-line: rgba(15, 23, 42, 0.07);
+      --shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      background-image:
+        linear-gradient(var(--grid-line) 1px, transparent 1px),
+        linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+      background-size: 32px 32px;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      backdrop-filter: blur(12px);
+      background: color-mix(in srgb, var(--bg) 86%, transparent);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+    }
+
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      background: linear-gradient(135deg, var(--green), var(--cyan));
+      display: grid;
+      place-items: center;
+      color: #061310;
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 800;
+    }
+
+    .nav-links {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .nav-links a {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 12px;
+      padding: 5px 10px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      transition: all 0.15s ease;
+    }
+
+    .nav-links a:hover {
+      color: var(--fg);
+      background: var(--card);
+      border-color: var(--border);
+    }
+
+    .theme-btn {
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 6px 11px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--fg);
+      cursor: pointer;
+    }
+
+    .theme-btn:hover { border-color: var(--border-strong); }
+
+    main {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 28px 20px 64px;
+      display: flex;
+      flex-direction: column;
+      gap: 28px;
+    }
+
+    .hero {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 26px 28px;
+      box-shadow: var(--shadow);
+      position: relative;
+      overflow: hidden;
+    }
+
+    .hero::after {
+      content: "";
+      position: absolute;
+      inset: 0 0 auto 0;
+      height: 2px;
+      background: linear-gradient(90deg, var(--green), var(--cyan), var(--violet));
+    }
+
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .chip {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--card-2);
+      color: var(--muted);
+    }
+
+    .chip.green { color: var(--green); border-color: color-mix(in srgb, var(--green) 40%, transparent); background: var(--green-soft); }
+    .chip.cyan { color: var(--cyan); border-color: color-mix(in srgb, var(--cyan) 40%, transparent); background: var(--cyan-soft); }
+    .chip.amber { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 40%, transparent); background: var(--amber-soft); }
+    .chip.violet { color: var(--violet); border-color: color-mix(in srgb, var(--violet) 40%, transparent); background: var(--violet-soft); }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: 24px;
+      letter-spacing: -0.02em;
+    }
+
+    .hero p {
+      margin: 0;
+      color: var(--muted);
+      max-width: 820px;
+    }
+
+    section.panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px 24px;
+      box-shadow: var(--shadow);
+    }
+
+    .sec-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-bottom: 16px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .sec-num {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--cyan);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      margin-bottom: 3px;
+    }
+
+    h2 {
+      margin: 0;
+      font-size: 18px;
+      letter-spacing: -0.01em;
+    }
+
+    .sec-sub {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+
+    .pill-btn {
+      font-family: var(--sans);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 7px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--card-2);
+      color: var(--muted);
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .pill-btn:hover { color: var(--fg); border-color: var(--border-strong); }
+    .pill-btn.active {
+      color: var(--fg);
+      border-color: var(--cyan);
+      background: var(--cyan-soft);
+    }
+
+    .action-btn {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 7px 13px;
+      border-radius: 8px;
+      border: 1px solid color-mix(in srgb, var(--green) 55%, transparent);
+      background: var(--green-soft);
+      color: var(--green);
+      cursor: pointer;
+    }
+    .action-btn:hover { filter: brightness(1.1); }
+    .action-btn.secondary {
+      border-color: var(--border-strong);
+      background: var(--card-2);
+      color: var(--fg);
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+      gap: 18px;
+      align-items: start;
+    }
+
+    .grid-equal {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+      align-items: start;
+    }
+
+    @media (max-width: 860px) {
+      .grid-2, .grid-equal { grid-template-columns: 1fr; }
+    }
+
+    .stage-box {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      overflow-x: auto;
+    }
+
+    .info-box {
+      background: var(--card-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .kv {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+    }
+
+    .kv-label {
+      font-size: 11px;
+      color: var(--dim);
+      font-family: var(--mono);
+      text-transform: uppercase;
+    }
+
+    .kv-val {
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 700;
+      margin-top: 2px;
+      word-break: break-word;
+    }
+
+    .pkt-stack {
+      display: flex;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      text-align: center;
+    }
+
+    .pkt-seg {
+      padding: 8px 6px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      border-right: 1px solid rgba(0, 0, 0, 0.25);
+    }
+    .pkt-seg:last-child { border-right: none; }
+
+    .hex-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 10px 0;
+    }
+
+    .hex-block {
+      border-radius: 7px;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      min-width: 78px;
+    }
+
+    .hex-bytes {
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .hex-meta {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .controls-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .ctrl {
+      background: var(--card-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 11px;
+    }
+
+    .ctrl-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+
+    .ctrl-val {
+      font-family: var(--mono);
+      font-weight: 700;
+      color: var(--fg);
+    }
+
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--cyan);
+      cursor: pointer;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      border-radius: 8px;
+      background: var(--bg);
+    }
+
+    .formula-box {
+      font-family: var(--mono);
+      font-size: 12px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      color: var(--fg);
+      line-height: 1.7;
+    }
+
+    .status-banner {
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+    }
+    .status-banner.ok { background: var(--green-soft); border-color: color-mix(in srgb, var(--green) 45%, transparent); color: var(--green); }
+    .status-banner.warn { background: var(--amber-soft); border-color: color-mix(in srgb, var(--amber) 45%, transparent); color: var(--amber); }
+    .status-banner.info { background: var(--cyan-soft); border-color: color-mix(in srgb, var(--cyan) 45%, transparent); color: var(--cyan); }
+
+    .matrix-selectors {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    @media (max-width: 640px) { .matrix-selectors { grid-template-columns: 1fr; } }
+
+    .nat-group {
+      background: var(--card-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+    }
+
+    .nat-group-title {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+
+    .ref-list {
+      margin: 0;
+      padding-left: 18px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .ref-list li { margin-bottom: 6px; }
+    .ref-list code {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--cyan);
+      background: var(--bg-elev);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+
+    svg text { font-family: var(--mono); }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark">LP</div>
+        <span>LANParty · 穿透与隧道原理交互式图解</span>
+      </div>
+      <nav class="nav-links">
+        <a href="#topo">1. 拓扑与封装</a>
+        <a href="#mux">2. 字节分流</a>
+        <a href="#antidiag">3. 双端对称反对角</a>
+        <a href="#birthday">4. 生日悖论</a>
+        <a href="#matrix">5. 策略矩阵</a>
+      </nav>
+      <button id="themeToggle" class="theme-btn" type="button">☀ 浅色模式</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="hero">
+      <div class="chips">
+        <span class="chip green">HUB-AND-SPOKE</span>
+        <span class="chip cyan">4-OVER-6 · MTU 1280</span>
+        <span class="chip amber">WIREGUARD-GO · MAGICBIND</span>
+        <span class="chip violet">RFC 4787 SYMMETRIC NAT</span>
+      </div>
+      <h1>从 WireGuard 用户态隧道到双端对称 NAT 穿透</h1>
+      <p>
+        本页将 LANParty 的核心网络机制做成可实时调节参数的交互式实验室：点击切换路径观察数据包如何绕开中继实现 4-over-6 直连与局域网广播透传；拖动步长与背景抖动滑块，亲眼验证 Wei (2008) / Tobe (2010) 反对角双轮扫描与 Tailscale 生日悖论为何能打穿严格对称型 NAT。
+      </p>
+    </div>
+
+    <!-- SECTION 1: TOPOLOGY & ENCAPSULATION -->
+    <section id="topo" class="panel">
+      <div class="sec-head">
+        <div>
+          <div class="sec-num">01 / ARCHITECTURE &amp; HAPPY EYEBALLS</div>
+          <h2>星型拓扑、4-over-6 封装与广播透传</h2>
+          <p class="sec-sub">切换下方场景，观察数据流向、协议栈封装开销，以及 <code>LogicalEndpoint</code> 如何接管 WireGuard 选路。</p>
+        </div>
+      </div>
+
+      <div id="sceneButtons" class="btn-row"></div>
+
+      <div class="grid-2">
+        <div class="stage-box">
+          <svg id="topoSvg" viewBox="0 0 640 310" width="100%" style="min-width:480px;height:auto;">
+            <defs>
+              <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+                <feGaussianBlur stdDeviation="3" result="b" />
+                <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
+              </filter>
+            </defs>
+
+            <!-- Static connection rails -->
+            <path id="rail-host-vps" d="M 160 175 Q 240 85 320 72" fill="none" stroke="var(--border-strong)" stroke-width="2" stroke-dasharray="5 5" />
+            <path id="rail-guest1-vps" d="M 480 175 Q 400 85 320 72" fill="none" stroke="var(--border-strong)" stroke-width="2" stroke-dasharray="5 5" />
+            <path id="rail-direct" d="M 160 190 L 480 190" fill="none" stroke="var(--border-strong)" stroke-width="2.5" stroke-dasharray="6 5" />
+            <path id="rail-guest2-host" d="M 160 212 Q 320 285 480 264" fill="none" stroke="var(--border-strong)" stroke-width="2" stroke-dasharray="5 5" />
+
+            <!-- Active highlighted paths -->
+            <path id="active-path-1" d="" fill="none" stroke="var(--green)" stroke-width="3.2" filter="url(#glow)" />
+            <path id="active-path-2" d="" fill="none" stroke="var(--cyan)" stroke-width="3.2" filter="url(#glow)" />
+
+            <!-- VPS Node -->
+            <g transform="translate(230, 18)">
+              <rect width="180" height="62" rx="10" fill="var(--card)" stroke="var(--border-strong)" stroke-width="1.5" />
+              <text x="90" y="23" text-anchor="middle" font-size="12" font-weight="700" fill="var(--amber)">公网 VPS 控制面 + 兜底中继</text>
+              <text x="90" y="40" text-anchor="middle" font-size="11" fill="var(--muted)">WSS 信令 · Echo1 :3478</text>
+              <text x="90" y="54" text-anchor="middle" font-size="11" fill="var(--dim)">Echo2 :3479 (NAT 分类)</text>
+            </g>
+
+            <!-- Host Node -->
+            <g transform="translate(20, 145)">
+              <rect width="145" height="92" rx="10" fill="var(--card)" stroke="var(--green)" stroke-width="1.8" />
+              <text x="72" y="22" text-anchor="middle" font-size="12" font-weight="700" fill="var(--green)">房主 HUB</text>
+              <text x="72" y="40" text-anchor="middle" font-size="12" fill="var(--fg)">10.10.0.1</text>
+              <text x="72" y="58" text-anchor="middle" font-size="11" fill="var(--muted)">InterceptTUN</text>
+              <text x="72" y="75" text-anchor="middle" font-size="11" fill="var(--dim)">MagicBind (v4/v6)</text>
+            </g>
+
+            <!-- Guest 1 Node -->
+            <g transform="translate(475, 145)">
+              <rect width="145" height="72" rx="10" fill="var(--card)" stroke="var(--cyan)" stroke-width="1.8" />
+              <text x="72" y="22" text-anchor="middle" font-size="12" font-weight="700" fill="var(--cyan)">玩家 A (Spoke)</text>
+              <text x="72" y="40" text-anchor="middle" font-size="12" fill="var(--fg)">10.10.0.2</text>
+              <text x="72" y="58" text-anchor="middle" font-size="11" fill="var(--muted)">AllowedIPs /24</text>
+            </g>
+
+            <!-- Guest 2 Node -->
+            <g transform="translate(475, 232)">
+              <rect width="145" height="62" rx="10" fill="var(--card)" stroke="var(--violet)" stroke-width="1.5" />
+              <text x="72" y="22" text-anchor="middle" font-size="12" font-weight="700" fill="var(--violet)">玩家 B (Spoke)</text>
+              <text x="72" y="40" text-anchor="middle" font-size="12" fill="var(--fg)">10.10.0.3</text>
+              <text x="72" y="54" text-anchor="middle" font-size="11" fill="var(--dim)">经房主用户态 L3 互访</text>
+            </g>
+
+            <!-- Animated Particles -->
+            <circle id="dot1" r="5.5" fill="var(--green)" filter="url(#glow)" />
+            <circle id="dot2" r="5.5" fill="var(--cyan)" filter="url(#glow)" />
+
+            <!-- Badge label -->
+            <g transform="translate(215, 204)">
+              <rect x="0" y="0" width="210" height="24" rx="6" fill="var(--card)" stroke="var(--border)" />
+              <text id="topoBadge" x="105" y="16" text-anchor="middle" font-size="11" font-weight="700" fill="var(--green)"></text>
+            </g>
+          </svg>
+        </div>
+
+        <div class="info-box">
+          <div id="sceneTitle" style="font-weight:700;font-size:15px;"></div>
+          <div id="sceneDesc" style="color:var(--muted);font-size:13px;"></div>
+          <div>
+            <div class="kv-label" style="margin-bottom:6px;">外层 → 内层协议栈封装（MTU 1280 预算）</div>
+            <div id="pktStack" class="pkt-stack"></div>
+          </div>
+          <div class="kv-grid">
+            <div class="kv">
+              <div class="kv-label">Happy Eyeballs 优先级</div>
+              <div id="scenePrio" class="kv-val"></div>
+            </div>
+            <div class="kv">
+              <div class="kv-label">VPS 可见内容</div>
+              <div id="scenePrivacy" class="kv-val"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 2: SINGLE-SOCKET PACKET CLASSIFIER -->
+    <section id="mux" class="panel">
+      <div class="sec-head">
+        <div>
+          <div class="sec-num">02 / SINGLE-SOCKET MULTIPLEXING</div>
+          <h2>单 Socket 零拷贝字节分流器（<code>pkg/protocol/udp.go</code>）</h2>
+          <p class="sec-sub">探测、打洞、加密中继与原生 WireGuard 共享同一个 <code>udp4</code>/<code>udp6</code> 端口，确保 NAT 映射完全一致。</p>
+        </div>
+      </div>
+
+      <div id="frameButtons" class="btn-row"></div>
+      <div id="hexStrip" class="hex-strip"></div>
+      <div id="frameExplain" class="formula-box"></div>
+    </section>
+
+    <!-- SECTION 3: ANTI-DIAGONAL SYMMETRIC-TO-SYMMETRIC SIMULATOR -->
+    <section id="antidiag" class="panel">
+      <div class="sec-head">
+        <div>
+          <div class="sec-num">03 / SYMMETRIC ↔ SYMMETRIC (WEI 2008 / TOBE 2010)</div>
+          <h2>双端对称型 NAT：反对角多洞 + 低 TTL 2D 端口平面模拟器</h2>
+          <p class="sec-sub">
+            A 向上扫目的口 <code>pB + (1+k)ΔB</code>，B 向下扫目的口 <code>pA + (W-m)ΔA</code>；拖动独立背景抖动 <code>εA / εB</code> 观察奇偶互补两轮如何保证必然相交。
+          </p>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="adPlayBtn" class="action-btn" type="button">▶ 播放低 TTL + 双轮打洞动画</button>
+          <button id="adRandBtn" class="action-btn secondary" type="button">🎲 随机抖动</button>
+        </div>
+      </div>
+
+      <div class="controls-grid">
+        <div class="ctrl">
+          <div class="ctrl-top"><span>A 端步长 ΔA</span><span id="valDa" class="ctrl-val">+1</span></div>
+          <input id="slDa" type="range" min="-2" max="4" step="1" value="1" />
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>B 端步长 ΔB</span><span id="valDb" class="ctrl-val">+2</span></div>
+          <input id="slDb" type="range" min="-2" max="4" step="1" value="2" />
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>A 端背景抖动 εA</span><span id="valEa" class="ctrl-val">3</span></div>
+          <input id="slEa" type="range" min="0" max="18" step="1" value="3" />
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>B 端背景抖动 εB</span><span id="valEb" class="ctrl-val">4</span></div>
+          <input id="slEb" type="range" min="0" max="18" step="1" value="4" />
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>基准偶数窗口 W</span><span id="valW" class="ctrl-val">48</span></div>
+          <input id="slW" type="range" min="24" max="60" step="2" value="48" />
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="stage-box">
+          <canvas id="antiDiagCanvas" height="390"></canvas>
+        </div>
+        <div class="info-box">
+          <div id="adBanner" class="status-banner ok"></div>
+          <div id="adFormula" class="formula-box"></div>
+          <div class="kv-grid">
+            <div class="kv">
+              <div class="kv-label">Pass 1 低 TTL 预打洞</div>
+              <div id="adTTLInfo" class="kv-val" style="color:var(--amber);">IP_TTL = 4（过己方 NAT 即过期）</div>
+            </div>
+            <div class="kv">
+              <div class="kv-label">最终命中 4 元组端口</div>
+              <div id="adPortPair" class="kv-val" style="color:var(--green);">-</div>
+            </div>
+          </div>
+          <div style="font-size:12px;color:var(--muted);">
+            <strong>为什么低 TTL 不会打乱步长？</strong><br />
+            对称型 NAT 按四元组 <code>(local, dstIP:dstPort) → extPort</code> 分配映射。Pass 1 用 <code>IP_TTL=4</code> 建立己方端口表后在公网中途丢弃；35ms 后 Pass 2 发完全相同的目的端口列表，严格复用己方原外网端口，精准穿过对端刚打开的洞。
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: BIRTHDAY PARADOX SIMULATOR -->
+    <section id="birthday" class="panel">
+      <div class="sec-head">
+        <div>
+          <div class="sec-num">04 / CONE ↔ SYMMETRIC-RANDOM (BIRTHDAY PARADOX)</div>
+          <h2>单端随机对称 NAT：生日悖论碰撞实验室</h2>
+          <p class="sec-sub">
+            对称随机端开 <code>M</code> 个临时 Socket，Cone 端分波次发射 <code>N</code> 个不重复随机端口，在 64,512 端口空间内高速碰撞。
+          </p>
+        </div>
+        <button id="bdRunBtn" class="action-btn" type="button">▶ 运行一次随机打洞实验</button>
+      </div>
+
+      <div class="controls-grid">
+        <div class="ctrl">
+          <div class="ctrl-top"><span>Opener 开洞 Socket 数 M</span><span id="valM" class="ctrl-val">128</span></div>
+          <input id="slM" type="range" min="32" max="384" step="16" value="128" />
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>Scanner 每轮发包 N</span><span id="valN" class="ctrl-val">256</span></div>
+          <input id="slN" type="range" min="64" max="512" step="32" value="256" />
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>扫描波次数 waves</span><span id="valWaves" class="ctrl-val">4</span></div>
+          <input id="slWaves" type="range" min="1" max="6" step="1" value="4" />
+        </div>
+      </div>
+
+      <div class="grid-equal">
+        <div class="stage-box">
+          <div class="kv-label" style="margin-bottom:8px;">理论碰撞概率曲线 P = 1 - exp(-M·N_total / 64512)</div>
+          <canvas id="bdCurveCanvas" height="270"></canvas>
+          <div class="kv-grid" style="margin-top:10px;">
+            <div class="kv">
+              <div class="kv-label">理论命中概率</div>
+              <div id="bdProb" class="kv-val" style="color:var(--green);">-</div>
+            </div>
+            <div class="kv">
+              <div class="kv-label">最大发包流量开销</div>
+              <div id="bdTraffic" class="kv-val" style="color:var(--cyan);">-</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="stage-box">
+          <div class="kv-label" style="margin-bottom:8px;">64,512 临时端口空间（256 × 252）实时随机实验</div>
+          <canvas id="bdGridCanvas" height="270"></canvas>
+          <div id="bdExpBanner" class="status-banner info" style="margin-top:10px;">
+            点击右上角「运行一次随机打洞实验」观察绿色开洞点与蓝色探测点碰撞过程。
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 5: STRATEGY NEGOTIATION MATRIX -->
+    <section id="matrix" class="panel">
+      <div class="sec-head">
+        <div>
+          <div class="sec-num">05 / SERVER NEGOTIATION MATRIX</div>
+          <h2>服务端策略自动协商器（<code>negotiatePunchStrategy</code>）</h2>
+          <p class="sec-sub">选择房主与玩家的实际网络类型，查看服务端下发的精确打洞策略组合。</p>
+        </div>
+      </div>
+
+      <div class="matrix-selectors">
+        <div class="nat-group">
+          <div class="nat-group-title">房主 HUB 网络环境</div>
+          <div id="hostNatBtns" class="btn-row" style="margin-bottom:0;"></div>
+        </div>
+        <div class="nat-group">
+          <div class="nat-group-title">玩家 SPOKE 网络环境</div>
+          <div id="guestNatBtns" class="btn-row" style="margin-bottom:0;"></div>
+        </div>
+      </div>
+
+      <div class="info-box">
+        <div id="matrixBanner" class="status-banner ok"></div>
+        <div class="kv-grid">
+          <div class="kv">
+            <div class="kv-label">房主执行策略</div>
+            <div id="matHostStrat" class="kv-val"></div>
+          </div>
+          <div class="kv">
+            <div class="kv-label">玩家执行策略</div>
+            <div id="matGuestStrat" class="kv-val"></div>
+          </div>
+        </div>
+        <div id="matExplain" style="font-size:13px;color:var(--muted);"></div>
+      </div>
+    </section>
+
+    <!-- REFERENCES -->
+    <section class="panel">
+      <div class="sec-head">
+        <div>
+          <div class="sec-num">06 / PAPERS &amp; SOURCE REFERENCES</div>
+          <h2>参考论文与核心代码索引</h2>
+        </div>
+      </div>
+      <ol class="ref-list">
+        <li>Y. Wei, D. Yamada, S. Yoshida, S. Goto, <em>"A New Method for Symmetric NAT Traversal in UDP and TCP"</em>, APAN Network Research Workshop, 2008.</li>
+        <li>Y. Tobe, T. Shimoda, S. Goto, <em>"Extended UDP Multiple Hole Punching Method to Traverse Large Scale NATs"</em>, APAN Network Research Workshop, 2010.</li>
+        <li>Y. Takeda, <em>"Symmetric NAT Traversal using STUN"</em>, IETF Draft <code>draft-takeda-symmetric-nat-traversal-00</code>.</li>
+        <li>Tailscale Engineering, <em>"How NAT traversal works"</em> — Birthday Paradox for Cone ↔ Symmetric-Random NAT.</li>
+        <li>LANParty 实现文件：<code>pkg/protocol/udp.go</code> · <code>internal/server/signaling.go</code> · <code>internal/agent/netstack/nat.go</code> · <code>internal/agent/netstack/punch_symmetric.go</code> · <code>internal/agent/netstack/symmetric_test.go</code></li>
+      </ol>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      'use strict';
+
+      // ---------- Theme Management ----------
+      const htmlEl = document.documentElement;
+      const themeBtn = document.getElementById('themeToggle');
+
+      function isLight() {
+        return htmlEl.getAttribute('data-theme') === 'light' || htmlEl.classList.contains('light');
+      }
+
+      function syncThemeBtn() {
+        themeBtn.textContent = isLight() ? '☾ 深色模式' : '☀ 浅色模式';
+      }
+
+      function applyTheme(mode) {
+        htmlEl.setAttribute('data-theme', mode);
+        htmlEl.classList.toggle('light', mode === 'light');
+        try { localStorage.setItem('lanparty_docs_theme', mode); } catch (_) {}
+        syncThemeBtn();
+        redrawAllCanvases();
+      }
+
+      try {
+        const saved = localStorage.getItem('lanparty_docs_theme');
+        if (saved === 'light' || saved === 'dark') {
+          htmlEl.setAttribute('data-theme', saved);
+          htmlEl.classList.toggle('light', saved === 'light');
+        }
+      } catch (_) {}
+      syncThemeBtn();
+
+      themeBtn.addEventListener('click', () => {
+        applyTheme(isLight() ? 'dark' : 'light');
+      });
+
+      window.addEventListener('themechange', () => {
+        if (htmlEl.classList.contains('light')) {
+          htmlEl.setAttribute('data-theme', 'light');
+        } else {
+          htmlEl.setAttribute('data-theme', 'dark');
+        }
+        syncThemeBtn();
+        redrawAllCanvases();
+      });
+
+      function cssVar(name) {
+        return getComputedStyle(htmlEl).getPropertyValue(name).trim();
+      }
+
+      // ---------- Section 1: Interactive Topology ----------
+      const scenes = [
+        {
+          id: 'lan',
+          label: 'LAN 直连 (<2ms)',
+          title: 'Priority 1 · 同局域网 / 校园网直连',
+          desc: '通过本机私网 IP CANDIDATE 探测，直接走局域网二层/三层通信，绕开公网 NAT 与 VPS 中继，延迟通常 < 2ms。',
+          badge: 'LAN DIRECT · <2ms',
+          prio: '#1 最高优先级',
+          privacy: '零流量经过 VPS',
+          path1: 'M 165 190 L 475 190',
+          path2: 'M 475 190 L 165 190',
+          color1: '--green',
+          color2: '--green',
+          stack: [
+            { txt: 'IPv4 LAN 20B', bg: '#166534', fg: '#dcfce7', w: 18 },
+            { txt: 'UDP 8B', bg: '#0e7490', fg: '#cffafe', w: 12 },
+            { txt: 'WG 32B', bg: '#5b21b6', fg: '#ede9fe', w: 18 },
+            { txt: '虚拟 IPv4 (10.10.0.x) 游戏载荷 ≤ 1280B', bg: '#1e3a5f', fg: '#e0f2fe', w: 52 }
+          ]
+        },
+        {
+          id: 'v6',
+          label: 'IPv6 4-over-6 直连',
+          title: 'Priority 2 · 4-over-6 原生 IPv6 公网直连',
+          desc: '内层游戏永远使用兼容性最好的 IPv4（10.10.0.0/24），外层经由 udp6 Socket 探测到的 RFC 4941 隐私地址同时打洞穿透光猫状态防火墙，无 NAT 端口焦虑。',
+          badge: '4-OVER-6 DIRECT · 无 NAT',
+          prio: '#2 次高优先级（优先于 IPv4）',
+          privacy: '仅信令握手上行，零游戏流量过 VPS',
+          path1: 'M 165 190 L 475 190',
+          path2: 'M 475 190 L 165 190',
+          color1: '--cyan',
+          color2: '--cyan',
+          stack: [
+            { txt: 'IPv6 40B', bg: '#0369a1', fg: '#e0f2fe', w: 22 },
+            { txt: 'UDP 8B', bg: '#0e7490', fg: '#cffafe', w: 11 },
+            { txt: 'WG 32B', bg: '#5b21b6', fg: '#ede9fe', w: 17 },
+            { txt: '虚拟 IPv4 (10.10.0.x) ≤ 1280B（总计 ≤ 1360B）', bg: '#1e3a5f', fg: '#e0f2fe', w: 50 }
+          ]
+        },
+        {
+          id: 'v4',
+          label: 'IPv4 NAT 打洞',
+          title: 'Priority 3 · IPv4 NAT 穿透（标准 / 端口预测 / 生日悖论 / 反对角）',
+          desc: '根据双端口 Echo 分类结果自动执行对应打洞策略。即使经过 Birthday Paradox 获胜临时 Socket，MagicBind 也会无缝切换底层物理口，上层 WireGuard 零感知。',
+          badge: 'IPv4 NAT DIRECT · 策略协商',
+          prio: '#3 优于中继，低于 IPv6',
+          privacy: '打洞后零流量经过 VPS',
+          path1: 'M 165 190 L 475 190',
+          path2: 'M 475 190 L 165 190',
+          color1: '--green',
+          color2: '--cyan',
+          stack: [
+            { txt: 'IPv4 NAT 20B', bg: '#15803d', fg: '#dcfce7', w: 18 },
+            { txt: 'UDP 8B', bg: '#0e7490', fg: '#cffafe', w: 12 },
+            { txt: 'WG 32B', bg: '#5b21b6', fg: '#ede9fe', w: 18 },
+            { txt: '虚拟 IPv4 (10.10.0.x) 游戏载荷 ≤ 1280B', bg: '#1e3a5f', fg: '#e0f2fe', w: 52 }
+          ]
+        },
+        {
+          id: 'relay',
+          label: 'VPS 加密中继兜底',
+          title: 'Priority 4 · 端到端加密 UDP 中继（1.5s 零等待兜底）',
+          desc: '双端均为随机对称 NAT 或强防火墙时，立即经由 VPS 转发外层带有 18B RelayFrame 头的 WireGuard 密文；VPS 仅校验 SessionToken 与令牌桶限流，无法解密内容，后台每 4s 持续探测升级直连。',
+          badge: 'VPS RELAY · 端到端加密',
+          prio: '#4 兜底保障（12s 断连自动回落）',
+          privacy: '仅见 WireGuard 密文（无法解密）',
+          path1: 'M 160 175 Q 240 85 320 72 Q 400 85 480 175',
+          path2: 'M 480 175 Q 400 85 320 72 Q 240 85 160 175',
+          color1: '--amber',
+          color2: '--amber',
+          stack: [
+            { txt: 'IP 20/40B', bg: '#92400e', fg: '#fef3c7', w: 16 },
+            { txt: 'UDP 8B', bg: '#0e7490', fg: '#cffafe', w: 10 },
+            { txt: 'Relay 18B', bg: '#b45309', fg: '#fef3c7', w: 16 },
+            { txt: 'WG 32B', bg: '#5b21b6', fg: '#ede9fe', w: 16 },
+            { txt: '虚拟 IPv4 ≤ 1280B', bg: '#1e3a5f', fg: '#e0f2fe', w: 42 }
+          ]
+        },
+        {
+          id: 'bcast',
+          label: '文明 6 / MC 广播透传',
+          title: 'InterceptTUN · 局域网广播/组播捕获与单播注入',
+          desc: 'WireGuard 是三层隧道无法直接路由 255.255.255.255 或 224.0.2.60。房主 InterceptTUN 截获游戏发现包后，将源 IP 改写为 10.10.0.1 并重算 IPv4/UDP 校验和，复制单播推送给全部玩家注入本地虚拟网卡。',
+          badge: 'BCAST → UNICAST 加密透传',
+          prio: '房主侧自动拦截，无需驱动抓包',
+          privacy: '全程走 WireGuard 加密通道',
+          path1: 'M 165 190 L 475 190',
+          path2: 'M 160 212 Q 320 285 480 264',
+          color1: '--green',
+          color2: '--violet',
+          stack: [
+            { txt: '外层直连/中继', bg: '#065f46', fg: '#d1fae5', w: 24 },
+            { txt: 'WG 加密', bg: '#5b21b6', fg: '#ede9fe', w: 16 },
+            { txt: '10.10.0.1 → 10.10.0.x (单播封装原广播载荷)', bg: '#4c1d95', fg: '#f3e8ff', w: 60 }
+          ]
+        },
+        {
+          id: 'l3fwd',
+          label: '玩家间 L3 转发',
+          title: '星型 Hub 用户态三层转发（10.10.0.2 → 10.10.0.3）',
+          desc: '部分联机游戏存在玩家间状态互访。由于 Spoke 将 10.10.0.0/24 全路由给房主，房主 InterceptTUN 收到目的 IP 属于其他玩家的包时，直接在用户态回注 WireGuard 转发，无需修改 Windows 宿主机路由表。',
+          badge: '10.10.0.2 → HUB → 10.10.0.3',
+          prio: 'O(N) 星型建连复杂度',
+          privacy: '两段独立 WireGuard 密钥加密',
+          path1: 'M 475 190 L 165 190',
+          path2: 'M 160 212 Q 320 285 480 264',
+          color1: '--cyan',
+          color2: '--violet',
+          stack: [
+            { txt: 'Spoke A → Hub', bg: '#0369a1', fg: '#e0f2fe', w: 26 },
+            { txt: 'InterceptTUN 查表回注', bg: '#047857', fg: '#d1fae5', w: 30 },
+            { txt: 'Hub → Spoke B (10.10.0.3)', bg: '#6d28d9', fg: '#ede9fe', w: 44 }
+          ]
+        }
+      ];
+
+      let activeScene = scenes[1];
+      const sceneButtons = document.getElementById('sceneButtons');
+      const activePath1 = document.getElementById('active-path-1');
+      const activePath2 = document.getElementById('active-path-2');
+      const dot1 = document.getElementById('dot1');
+      const dot2 = document.getElementById('dot2');
+
+      function renderScene(sc) {
+        activeScene = sc;
+        Array.from(sceneButtons.children).forEach(btn => {
+          btn.classList.toggle('active', btn.dataset.id === sc.id);
+        });
+        document.getElementById('sceneTitle').textContent = sc.title;
+        document.getElementById('sceneDesc').textContent = sc.desc;
+        document.getElementById('scenePrio').textContent = sc.prio;
+        document.getElementById('scenePrivacy').textContent = sc.privacy;
+        document.getElementById('topoBadge').textContent = sc.badge;
+
+        activePath1.setAttribute('d', sc.path1);
+        activePath1.setAttribute('stroke', `var(${sc.color1})`);
+        activePath2.setAttribute('d', sc.path2);
+        activePath2.setAttribute('stroke', `var(${sc.color2})`);
+        dot1.setAttribute('fill', `var(${sc.color1})`);
+        dot2.setAttribute('fill', `var(${sc.color2})`);
+
+        const stackEl = document.getElementById('pktStack');
+        stackEl.innerHTML = '';
+        sc.stack.forEach(s => {
+          const d = document.createElement('div');
+          d.className = 'pkt-seg';
+          d.style.width = s.w + '%';
+          d.style.background = s.bg;
+          d.style.color = s.fg;
+          d.textContent = s.txt;
+          stackEl.appendChild(d);
+        });
+      }
+
+      scenes.forEach(sc => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'pill-btn';
+        b.dataset.id = sc.id;
+        b.textContent = sc.label;
+        b.addEventListener('click', () => renderScene(sc));
+        sceneButtons.appendChild(b);
+      });
+      renderScene(scenes[1]);
+
+      let topoPhase = 0;
+      function tickTopo() {
+        topoPhase = (topoPhase + 0.008) % 1;
+        try {
+          const l1 = activePath1.getTotalLength();
+          const l2 = activePath2.getTotalLength();
+          const p1 = activePath1.getPointAtLength(l1 * topoPhase);
+          const p2 = activePath2.getPointAtLength(l2 * ((topoPhase + 0.5) % 1));
+          dot1.setAttribute('cx', p1.x);
+          dot1.setAttribute('cy', p1.y);
+          dot2.setAttribute('cx', p2.x);
+          dot2.setAttribute('cy', p2.y);
+        } catch (_) {}
+        requestAnimationFrame(tickTopo);
+      }
+      requestAnimationFrame(tickTopo);
+
+      // ---------- Section 2: Byte Classifier Inspector ----------
+      const frames = [
+        {
+          id: 'echo',
+          label: 'EchoReq / EchoResp (0xFE 01/02)',
+          blocks: [
+            { hex: '0xFE', meta: 'Byte 0 · CustomMagic', color: '--amber' },
+            { hex: '0x01 / 0x02', meta: 'Byte 1 · EchoReq/Resp', color: '--cyan' },
+            { hex: '"203.0.113.5:41002"', meta: 'EchoResp 携带观测公网 IP:Port', color: '--green' }
+          ],
+          explain: '判断规则：payload[0] == 0xFE && payload[1] ∈ {0x01, 0x02}。\n用途：同一个 udp4 Socket 先发 Echo1(:3478) 得 p1，再发 Echo2(:3479) 得 p2，两端口差值 Δ=p2-p1 立即分类 Cone / 对称线性 / 对称随机。'
+        },
+        {
+          id: 'punch',
+          label: 'PunchPing / Pong (0xFE 03/04)',
+          blocks: [
+            { hex: '0xFE', meta: 'Byte 0 · CustomMagic', color: '--amber' },
+            { hex: '0x03 / 0x04', meta: 'Byte 1 · Ping / Pong', color: '--cyan' },
+            { hex: 'uint64 Nonce', meta: 'Bytes 2..9 · 随机防重放', color: '--violet' },
+            { hex: 'uint64 SenderID', meta: 'Bytes 10..17 · 房间 PeerID', color: '--green' },
+            { hex: 'int64 Timestamp', meta: 'Bytes 18..25 · 纳秒 RTT 测量', color: '--muted' }
+          ],
+          explain: '总长固定 26 字节，极低带宽开销（256 发随机扫描仅 ~6.6KB 载荷）。\n收到 PunchPing 校验 SenderID 在本房间内后，按原通道（普通 mux 或 Birthday 获胜 directConn）立刻回 PunchPong 升级路径。'
+        },
+        {
+          id: 'relay',
+          label: 'RelayData 加密中继帧 (0xFE 10)',
+          blocks: [
+            { hex: '0xFE', meta: 'Byte 0 · CustomMagic', color: '--amber' },
+            { hex: '0x10', meta: 'Byte 1 · FrameRelayData', color: '--cyan' },
+            { hex: 'uint64 SessionToken', meta: 'Bytes 2..9 · 会话鉴权令牌', color: '--rose' },
+            { hex: 'uint64 TargetPeerID', meta: 'Bytes 10..17 · 目标 PeerID', color: '--green' },
+            { hex: 'WireGuard 密文...', meta: 'Bytes 18..N · 端到端加密', color: '--violet' }
+          ],
+          explain: '仅 18 字节转发头。VPS 校验 SessionToken 归属同一房间并通过单会话令牌桶限流后，将 TargetPeerID 改写为发送方 PeerID 原样转发，服务端完全无法解密内层载荷。'
+        },
+        {
+          id: 'stun',
+          label: 'RFC 5389 STUN 兼容识别',
+          blocks: [
+            { hex: '0b00xxxxxx', meta: 'Byte 0 · 高两位为 00', color: '--cyan' },
+            { hex: 'Type & Len', meta: 'Bytes 1..3 · STUN 头', color: '--muted' },
+            { hex: '21 12 A4 42', meta: 'Bytes 4..7 · Magic Cookie', color: '--amber' },
+            { hex: 'TxID (12B)', meta: 'Bytes 8..19 · 事务 ID', color: '--violet' }
+          ],
+          explain: '防碰撞设计：STUN Binding Response 首字节为 0x01 0x01，与 WireGuard Handshake (0x01 0x00 0x00 0x00) 同以 0x01 开头。\n分类器先检查长度 >= 20 且字节 [4:8] == 0x2112A442，彻底杜绝把 STUN 包误判为 WireGuard。'
+        },
+        {
+          id: 'wg',
+          label: '原生 WireGuard 帧 (Type 1~4)',
+          blocks: [
+            { hex: '0x01..0x04', meta: 'Byte 0 · WG 消息类型', color: '--green' },
+            { hex: '00 00 00', meta: 'Bytes 1..3 · 保留零字节', color: '--cyan' },
+            { hex: 'Noise_IKpsk2 密文', meta: 'ChaCha20-Poly1305', color: '--violet' }
+          ],
+          explain: '匹配条件：payload[0] ∈ {1,2,3,4} 且 payload[1..3] 全为 0。\n直连收到后由 MagicBind 反查 addrToPeer 封装为 LogicalEndpoint("peer:<ID>") 递交给 wireguard-go，彻底隔离物理地址变化。'
+        }
+      ];
+
+      const frameButtons = document.getElementById('frameButtons');
+      function renderFrame(f) {
+        Array.from(frameButtons.children).forEach(b => b.classList.toggle('active', b.dataset.id === f.id));
+        const strip = document.getElementById('hexStrip');
+        strip.innerHTML = '';
+        f.blocks.forEach(bl => {
+          const div = document.createElement('div');
+          div.className = 'hex-block';
+          div.style.borderColor = `color-mix(in srgb, var(${bl.color}) 45%, var(--border))`;
+          div.innerHTML = `<div class="hex-bytes" style="color:var(${bl.color})">${bl.hex}</div><div class="hex-meta">${bl.meta}</div>`;
+          strip.appendChild(div);
+        });
+        document.getElementById('frameExplain').textContent = f.explain;
+      }
+      frames.forEach(f => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'pill-btn';
+        b.dataset.id = f.id;
+        b.textContent = f.label;
+        b.addEventListener('click', () => renderFrame(f));
+        frameButtons.appendChild(b);
+      });
+      renderFrame(frames[0]);
+
+      // ---------- Section 3: Anti-Diagonal 2D Simulator ----------
+      const slDa = document.getElementById('slDa');
+      const slDb = document.getElementById('slDb');
+      const slEa = document.getElementById('slEa');
+      const slEb = document.getElementById('slEb');
+      const slW = document.getElementById('slW');
+      const adCanvas = document.getElementById('antiDiagCanvas');
+      let adAnimProgress = 1.0; // 0..1 full animation progress
+      let adAnimReq = null;
+
+      function shiftPort(base, delta) {
+        const min = 1024, span = 64512;
+        let off = (base - min + delta) % span;
+        if (off < 0) off += span;
+        return min + off;
+      }
+
+      function getAdParams() {
+        let da = parseInt(slDa.value, 10);
+        let db = parseInt(slDb.value, 10);
+        if (da === 0) da = 1;
+        if (db === 0) db = 1;
+        const ea = parseInt(slEa.value, 10);
+        const eb = parseInt(slEb.value, 10);
+        const evenW = parseInt(slW.value, 10);
+        const oddW = evenW + 1;
+        return { da, db, ea, eb, evenW, oddW };
+      }
+
+      function solveAntiDiag(p) {
+        // Round 1: oddW, baseShift = 0
+        // 2k = W1 - 1 - ea + eb, 2m = W1 - 1 - ea - eb
+        const n1k = p.oddW - 1 - p.ea + p.eb;
+        const n1m = p.oddW - 1 - p.ea - p.eb;
+        const r1Hit = (n1k >= 0 && n1m >= 0 && n1k % 2 === 0 && n1m % 2 === 0 && (n1k / 2) < p.oddW && (n1m / 2) < p.oddW);
+
+        // Round 2: evenW, baseShift = oddW
+        const n2k = p.evenW - 1 - p.ea + p.eb;
+        const n2m = p.evenW - 1 - p.ea - p.eb;
+        const r2Hit = (!r1Hit) && (n2k >= 0 && n2m >= 0 && n2k % 2 === 0 && n2m % 2 === 0 && (n2k / 2) < p.evenW && (n2m / 2) < p.evenW);
+
+        return {
+          r1Hit,
+          r1k: n1k / 2,
+          r1m: n1m / 2,
+          r2Hit,
+          r2k: n2k / 2,
+          r2m: n2m / 2
+        };
+      }
+
+      function drawAntiDiag() {
+        const p = getAdParams();
+        document.getElementById('valDa').textContent = (p.da > 0 ? '+' : '') + p.da;
+        document.getElementById('valDb').textContent = (p.db > 0 ? '+' : '') + p.db;
+        document.getElementById('valEa').textContent = p.ea;
+        document.getElementById('valEb').textContent = p.eb;
+        document.getElementById('valW').textContent = `${p.evenW} (R1=${p.oddW})`;
+
+        const sol = solveAntiDiag(p);
+        const baseA = 44000, baseB = 51000;
+
+        // Setup HiDPI Canvas
+        const dpr = window.devicePixelRatio || 1;
+        const cssW = adCanvas.clientWidth || 540;
+        const cssH = 390;
+        adCanvas.width = Math.round(cssW * dpr);
+        adCanvas.height = Math.round(cssH * dpr);
+        const ctx = adCanvas.getContext('2d');
+        ctx.scale(dpr, dpr);
+
+        const bg = cssVar('--bg');
+        const fg = cssVar('--fg');
+        const muted = cssVar('--muted');
+        const border = cssVar('--border');
+        const green = cssVar('--green');
+        const cyan = cssVar('--cyan');
+        const amber = cssVar('--amber');
+        const rose = cssVar('--rose');
+
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, cssW, cssH);
+
+        const padL = 52, padR = 24, padT = 28, padB = 42;
+        const plotW = cssW - padL - padR;
+        const plotH = cssH - padT - padB;
+
+        const maxStep = p.oddW + p.evenW + Math.max(p.ea, p.eb) + 4;
+        const toX = s => padL + (s / maxStep) * plotW;
+        const toY = s => padT + plotH - (s / maxStep) * plotH;
+
+        // Grid
+        ctx.strokeStyle = border;
+        ctx.lineWidth = 1;
+        ctx.font = '11px ' + cssVar('--mono');
+        ctx.fillStyle = muted;
+        const tickStep = maxStep > 100 ? 25 : 20;
+        for (let s = 0; s <= maxStep; s += tickStep) {
+          const x = toX(s), y = toY(s);
+          ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + plotH); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + plotW, y); ctx.stroke();
+          ctx.textAlign = 'center';
+          ctx.fillText('+' + s, x, padT + plotH + 16);
+          ctx.textAlign = 'right';
+          ctx.fillText('+' + s, padL - 7, y + 4);
+        }
+
+        // Axis titles
+        ctx.fillStyle = fg;
+        ctx.textAlign = 'center';
+        ctx.fillText('A 侧外网端口步数偏移 (×ΔA)', padL + plotW / 2, cssH - 8);
+        ctx.save();
+        ctx.translate(15, padT + plotH / 2);
+        ctx.rotate(-Math.PI / 2);
+        ctx.fillText('B 侧外网端口步数偏移 (×ΔB)', 0, 0);
+        ctx.restore();
+
+        // Phase split for animation:
+        // 0.00..0.25: Round 1 Low-TTL pre-open (dashed)
+        // 0.25..0.55: Round 1 Normal-TTL lines
+        // 0.55..1.00: Round 2 (if needed)
+        const r1TTLProg = Math.min(1, adAnimProgress / 0.25);
+        const r1NormProg = Math.max(0, Math.min(1, (adAnimProgress - 0.25) / 0.30));
+        const r2Prog = Math.max(0, Math.min(1, (adAnimProgress - 0.55) / 0.45));
+
+        function drawSeg(ax0, ay0, ax1, ay1, color, prog, dashed, width) {
+          if (prog <= 0) return;
+          ctx.save();
+          ctx.strokeStyle = color;
+          ctx.lineWidth = width;
+          if (dashed) ctx.setLineDash([5, 4]);
+          ctx.beginPath();
+          ctx.moveTo(toX(ax0), toY(ay0));
+          ctx.lineTo(toX(ax0 + (ax1 - ax0) * prog), toY(ay0 + (ay1 - ay0) * prog));
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Round 1 coordinates:
+        // A sends k=0..W1-1: x = 1 + ea + k, y = 1 + k
+        // B sends m=0..W1-1: x = W1 - m,     y = 1 + eb + m
+        const a1x0 = 1 + p.ea, a1y0 = 1, a1x1 = 1 + p.ea + (p.oddW - 1), a1y1 = p.oddW;
+        const b1x0 = p.oddW, b1y0 = 1 + p.eb, b1x1 = 1, b1y1 = 1 + p.eb + (p.oddW - 1);
+
+        // Pass 1 Low TTL ghost lines
+        drawSeg(a1x0, a1y0, a1x1, a1y1, amber, r1TTLProg, true, 1.8);
+        drawSeg(b1x0, b1y0, b1x1, b1y1, amber, r1TTLProg, true, 1.8);
+        // Pass 2 Normal TTL solid lines
+        drawSeg(a1x0, a1y0, a1x1, a1y1, green, r1NormProg, false, 2.8);
+        drawSeg(b1x0, b1y0, b1x1, b1y1, cyan, r1NormProg, false, 2.8);
+
+        // Round 1 Hit or Parity Miss
+        if (r1NormProg >= 0.98) {
+          if (sol.r1Hit) {
+            const hx = 1 + p.ea + sol.r1k;
+            const hy = 1 + sol.r1k;
+            drawHitMarker(ctx, toX(hx), toY(hy), green, `R1 命中 (k=${sol.r1k}, m=${sol.r1m})`);
+          } else if (p.ea + p.eb < p.oddW) {
+            // Draw parity half-step near miss
+            const hx = 1 + p.ea + sol.r1k;
+            const hy = 1 + sol.r1k;
+            ctx.save();
+            ctx.strokeStyle = rose;
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            ctx.arc(toX(hx), toY(hy), 8, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.fillStyle = rose;
+            ctx.textAlign = 'left';
+            ctx.fillText('R1 奇偶错开 0.5 格', toX(hx) + 12, toY(hy) + 4);
+            ctx.restore();
+          }
+        }
+
+        // Round 2 if R1 didn't hit
+        if (!sol.r1Hit && r2Prog > 0) {
+          const sh = p.oddW;
+          const a2x0 = sh + 1 + p.ea, a2y0 = sh + 1;
+          const a2x1 = sh + 1 + p.ea + (p.evenW - 1), a2y1 = sh + p.evenW;
+          const b2x0 = sh + p.evenW, b2y0 = sh + 1 + p.eb;
+          const b2x1 = sh + 1, b2y1 = sh + 1 + p.eb + (p.evenW - 1);
+
+          drawSeg(a2x0, a2y0, a2x1, a2y1, green, r2Prog, false, 2.8);
+          drawSeg(b2x0, b2y0, b2x1, b2y1, cyan, r2Prog, false, 2.8);
+
+          if (r2Prog >= 0.98 && sol.r2Hit) {
+            const hx = sh + 1 + p.ea + sol.r2k;
+            const hy = sh + 1 + sol.r2k;
+            drawHitMarker(ctx, toX(hx), toY(hy), green, `R2 命中 (k=${sol.r2k}, m=${sol.r2m})`);
+          }
+        }
+
+        // Legend top-left inside plot
+        ctx.fillStyle = green; ctx.fillRect(padL + 10, padT + 8, 12, 3);
+        ctx.fillStyle = fg; ctx.textAlign = 'left'; ctx.fillText('A 向上扫 (Up)', padL + 26, padT + 13);
+        ctx.fillStyle = cyan; ctx.fillRect(padL + 126, padT + 8, 12, 3);
+        ctx.fillStyle = fg; ctx.fillText('B 向下扫 (Down)', padL + 142, padT + 13);
+        ctx.fillStyle = amber; ctx.fillRect(padL + 258, padT + 8, 12, 3);
+        ctx.fillStyle = muted; ctx.fillText('TTL=4 预开洞', padL + 274, padT + 13);
+
+        // Update side info panel
+        const banner = document.getElementById('adBanner');
+        const formula = document.getElementById('adFormula');
+        const portPair = document.getElementById('adPortPair');
+
+        if (sol.r1Hit) {
+          const stepA = 1 + p.ea + sol.r1k;
+          const stepB = 1 + sol.r1k;
+          const pA = shiftPort(baseA, stepA * p.da);
+          const pB = shiftPort(baseB, stepB * p.db);
+          banner.className = 'status-banner ok';
+          banner.textContent = `✓ Round 1（奇数窗口 W₁=${p.oddW}）一次精准命中！`;
+          formula.textContent =
+            `εA - εB = ${p.ea - p.eb}（偶数）→ 匹配奇数窗口 W₁=${p.oddW}\n` +
+            `k = (W₁ - 1 - εA + εB) / 2 = (${p.oddW - 1} - ${p.ea} + ${p.eb}) / 2 = ${sol.r1k}\n` +
+            `m = (W₁ - 1 - εA - εB) / 2 = (${p.oddW - 1} - ${p.ea} - ${p.eb}) / 2 = ${sol.r1m}\n` +
+            `验算：A 发出第 ${sol.r1k} 包 → 源口 +${stepA}ΔA，目的口 +${stepB}ΔB；B 发出第 ${sol.r1m} 包 → 源口 +${1 + p.eb + sol.r1m}ΔB，目的口 +${p.oddW - sol.r1m}ΔA`;
+          portPair.textContent = `A:${pA} ⇄ B:${pB}`;
+        } else if (sol.r2Hit) {
+          const sh = p.oddW;
+          const stepA = sh + 1 + p.ea + sol.r2k;
+          const stepB = sh + 1 + sol.r2k;
+          const pA = shiftPort(baseA, stepA * p.da);
+          const pB = shiftPort(baseB, stepB * p.db);
+          banner.className = 'status-banner ok';
+          banner.textContent = `✓ Round 1 奇偶差错开 0.5 格 → Round 2（平移 +${sh}，W₂=${p.evenW}）必然命中！`;
+          formula.textContent =
+            `εA - εB = ${p.ea - p.eb}（奇数）→ Round 1 擦肩，Round 2 切换偶数窗口 W₂=${p.evenW}\n` +
+            `k = (W₂ - 1 - εA + εB) / 2 = (${p.evenW - 1} - ${p.ea} + ${p.eb}) / 2 = ${sol.r2k}\n` +
+            `m = (W₂ - 1 - εA - εB) / 2 = (${p.evenW - 1} - ${p.ea} - ${p.eb}) / 2 = ${sol.r2m}\n` +
+            `双方基址同步平移 +${sh} 步 → A 源口 +${stepA}ΔA 精确对接 B 源口 +${stepB}ΔB`;
+          portPair.textContent = `A:${pA} ⇄ B:${pB}`;
+        } else {
+          banner.className = 'status-banner warn';
+          banner.textContent = `⚠ 背景抖动之和 εA+εB=${p.ea + p.eb} 超出窗口容量，需增大 W 或回落加密中继`;
+          formula.textContent = `约束条件：需要 εA + εB < W（当前 εA+εB=${p.ea + p.eb}，W₂=${p.evenW}）。\n增大窗口 W 可直接覆盖更剧烈的并发流量抖动。`;
+          portPair.textContent = '回落 VPS Relay';
+        }
+      }
+
+      function drawHitMarker(ctx, x, y, color, label) {
+        ctx.save();
+        ctx.fillStyle = color;
+        ctx.globalAlpha = 0.22;
+        ctx.beginPath(); ctx.arc(x, y, 13, 0, Math.PI * 2); ctx.fill();
+        ctx.globalAlpha = 1;
+        ctx.beginPath(); ctx.arc(x, y, 5.5, 0, Math.PI * 2); ctx.fill();
+        ctx.font = 'bold 11px ' + cssVar('--mono');
+        ctx.textAlign = x > 320 ? 'right' : 'left';
+        ctx.fillText(label, x + (x > 320 ? -15 : 15), y - 8);
+        ctx.restore();
+      }
+
+      function playAntiDiagAnim() {
+        if (adAnimReq) cancelAnimationFrame(adAnimReq);
+        adAnimProgress = 0;
+        const start = performance.now();
+        const dur = 2400;
+        function step(now) {
+          adAnimProgress = Math.min(1, (now - start) / dur);
+          drawAntiDiag();
+          if (adAnimProgress < 1) {
+            adAnimReq = requestAnimationFrame(step);
+          }
+        }
+        adAnimReq = requestAnimationFrame(step);
+      }
+
+      [slDa, slDb, slEa, slEb, slW].forEach(el => {
+        el.addEventListener('input', () => {
+          adAnimProgress = 1;
+          drawAntiDiag();
+        });
+      });
+      document.getElementById('adPlayBtn').addEventListener('click', playAntiDiagAnim);
+      document.getElementById('adRandBtn').addEventListener('click', () => {
+        slEa.value = Math.floor(Math.random() * 16);
+        slEb.value = Math.floor(Math.random() * 16);
+        const strides = [-2, -1, 1, 2, 3];
+        slDa.value = strides[Math.floor(Math.random() * strides.length)];
+        slDb.value = strides[Math.floor(Math.random() * strides.length)];
+        playAntiDiagAnim();
+      });
+
+      // ---------- Section 4: Birthday Paradox Lab ----------
+      const slM = document.getElementById('slM');
+      const slN = document.getElementById('slN');
+      const slWaves = document.getElementById('slWaves');
+      const bdCurveCanvas = document.getElementById('bdCurveCanvas');
+      const bdGridCanvas = document.getElementById('bdGridCanvas');
+
+      let bdState = { openers: [], probes: [], hitPort: -1, hitIndex: -1, timer: null };
+
+      function drawBdCurve() {
+        const M = parseInt(slM.value, 10);
+        const N = parseInt(slN.value, 10);
+        const waves = parseInt(slWaves.value, 10);
+        const totalN = N * waves;
+
+        document.getElementById('valM').textContent = M;
+        document.getElementById('valN').textContent = N;
+        document.getElementById('valWaves').textContent = waves;
+
+        const prob = 1 - Math.exp(-(M * totalN) / 64512);
+        const kb = (((M + totalN) * 54) / 1024).toFixed(1);
+        document.getElementById('bdProb').textContent = (prob * 100).toFixed(1) + '%';
+        document.getElementById('bdTraffic').textContent = `${totalN} 包（~${kb} KB）`;
+
+        const dpr = window.devicePixelRatio || 1;
+        const cssW = bdCurveCanvas.clientWidth || 480;
+        const cssH = 270;
+        bdCurveCanvas.width = Math.round(cssW * dpr);
+        bdCurveCanvas.height = Math.round(cssH * dpr);
+        const ctx = bdCurveCanvas.getContext('2d');
+        ctx.scale(dpr, dpr);
+
+        const bg = cssVar('--bg');
+        const fg = cssVar('--fg');
+        const muted = cssVar('--muted');
+        const border = cssVar('--border');
+        const green = cssVar('--green');
+        const cyan = cssVar('--cyan');
+
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, cssW, cssH);
+
+        const padL = 46, padR = 18, padT = 18, padB = 34;
+        const pw = cssW - padL - padR;
+        const ph = cssH - padT - padB;
+        const maxX = Math.max(2048, totalN + 256);
+
+        ctx.strokeStyle = border;
+        ctx.lineWidth = 1;
+        ctx.font = '11px ' + cssVar('--mono');
+        ctx.fillStyle = muted;
+
+        for (let pct = 0; pct <= 100; pct += 25) {
+          const y = padT + ph - (pct / 100) * ph;
+          ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
+          ctx.textAlign = 'right';
+          ctx.fillText(pct + '%', padL - 6, y + 4);
+        }
+        for (let xVal = 0; xVal <= maxX; xVal += 512) {
+          const x = padL + (xVal / maxX) * pw;
+          ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + ph); ctx.stroke();
+          ctx.textAlign = 'center';
+          ctx.fillText(xVal, x, padT + ph + 16);
+        }
+
+        // Curve
+        ctx.strokeStyle = cyan;
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        for (let i = 0; i <= 120; i++) {
+          const n = (i / 120) * maxX;
+          const pVal = 1 - Math.exp(-(M * n) / 64512);
+          const x = padL + (n / maxX) * pw;
+          const y = padT + ph - pVal * ph;
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+
+        // Current working point
+        const curX = padL + (totalN / maxX) * pw;
+        const curY = padT + ph - prob * ph;
+        ctx.save();
+        ctx.strokeStyle = green;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath(); ctx.moveTo(curX, padT + ph); ctx.lineTo(curX, curY); ctx.lineTo(padL, curY); ctx.stroke();
+        ctx.restore();
+
+        ctx.fillStyle = green;
+        ctx.beginPath(); ctx.arc(curX, curY, 5.5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = fg;
+        ctx.textAlign = curX > cssW - 120 ? 'right' : 'left';
+        ctx.fillText(`N=${totalN} → ${(prob * 100).toFixed(1)}%`, curX + (curX > cssW - 120 ? -10 : 10), Math.max(padT + 14, curY - 8));
+      }
+
+      function drawBdGrid() {
+        const dpr = window.devicePixelRatio || 1;
+        const cssW = bdGridCanvas.clientWidth || 480;
+        const cssH = 270;
+        bdGridCanvas.width = Math.round(cssW * dpr);
+        bdGridCanvas.height = Math.round(cssH * dpr);
+        const ctx = bdGridCanvas.getContext('2d');
+        ctx.scale(dpr, dpr);
+
+        const bg = cssVar('--bg');
+        const green = cssVar('--green');
+        const cyan = cssVar('--cyan');
+        const amber = cssVar('--amber');
+        const muted = cssVar('--muted');
+
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, cssW, cssH);
+
+        const cols = 256, rows = 252;
+        const pad = 10;
+        const gw = cssW - pad * 2;
+        const gh = cssH - pad * 2 - 18;
+
+        const portToXY = idx => ({
+          x: pad + ((idx % cols) / cols) * gw,
+          y: pad + (Math.floor(idx / cols) / rows) * gh
+        });
+
+        // Draw Opener ports (green)
+        ctx.fillStyle = green;
+        for (const p of bdState.openers) {
+          const pt = portToXY(p);
+          ctx.fillRect(pt.x - 1.5, pt.y - 1.5, 3, 3);
+        }
+
+        // Draw Scanner probes (cyan)
+        ctx.fillStyle = cyan;
+        for (const p of bdState.probes) {
+          const pt = portToXY(p);
+          ctx.fillRect(pt.x - 1, pt.y - 1, 2.2, 2.2);
+        }
+
+        // Highlight Hit
+        if (bdState.hitPort >= 0) {
+          const pt = portToXY(bdState.hitPort);
+          ctx.save();
+          ctx.fillStyle = amber;
+          ctx.globalAlpha = 0.28;
+          ctx.beginPath(); ctx.arc(pt.x, pt.y, 14, 0, Math.PI * 2); ctx.fill();
+          ctx.globalAlpha = 1;
+          ctx.beginPath(); ctx.arc(pt.x, pt.y, 5, 0, Math.PI * 2); ctx.fill();
+          ctx.restore();
+        }
+
+        ctx.font = '11px ' + cssVar('--mono');
+        ctx.fillStyle = green; ctx.fillRect(pad, cssH - 13, 8, 8);
+        ctx.fillStyle = muted; ctx.textAlign = 'left'; ctx.fillText(`Opener 开放口 (${bdState.openers.length})`, pad + 12, cssH - 5);
+        ctx.fillStyle = cyan; ctx.fillRect(pad + 150, cssH - 13, 8, 8);
+        ctx.fillStyle = muted; ctx.fillText(`Scanner 探测 (${bdState.probes.length})`, pad + 162, cssH - 5);
+      }
+
+      function runBirthdayExperiment() {
+        if (bdState.timer) clearInterval(bdState.timer);
+        const M = parseInt(slM.value, 10);
+        const N = parseInt(slN.value, 10);
+        const waves = parseInt(slWaves.value, 10);
+        const totalN = N * waves;
+
+        const openerSet = new Set();
+        while (openerSet.size < M) {
+          openerSet.add(Math.floor(Math.random() * 64512));
+        }
+        const probeSet = new Set();
+        const probeList = [];
+        while (probeList.length < totalN) {
+          const r = Math.floor(Math.random() * 64512);
+          if (!probeSet.has(r)) {
+            probeSet.add(r);
+            probeList.push(r);
+          }
+        }
+
+        bdState = { openers: Array.from(openerSet), probes: [], hitPort: -1, hitIndex: -1, timer: null };
+        const banner = document.getElementById('bdExpBanner');
+        banner.className = 'status-banner info';
+        banner.textContent = `已打开 ${M} 个临时 Socket，正在发射随机探测波次...`;
+        drawBdGrid();
+
+        let cursor = 0;
+        const batch = Math.max(12, Math.floor(totalN / 35));
+        bdState.timer = setInterval(() => {
+          for (let i = 0; i < batch && cursor < probeList.length; i++, cursor++) {
+            const p = probeList[cursor];
+            bdState.probes.push(p);
+            if (openerSet.has(p)) {
+              bdState.hitPort = p;
+              bdState.hitIndex = cursor + 1;
+              clearInterval(bdState.timer);
+              bdState.timer = null;
+              const hitWave = Math.floor(cursor / N) + 1;
+              banner.className = 'status-banner ok';
+              banner.textContent = `✓ 第 ${bdState.hitIndex} 发命中端口 ${1024 + p}（第 ${hitWave} 轮）！获胜 Socket 提升为 directConn，其余 ${M - 1} 个 Socket 立即关闭。`;
+              drawBdGrid();
+              return;
+            }
+          }
+          drawBdGrid();
+          if (cursor >= probeList.length) {
+            clearInterval(bdState.timer);
+            bdState.timer = null;
+            banner.className = 'status-banner warn';
+            banner.textContent = `本次 ${totalN} 发未撞中（概率小事件）；实际运行会无缝维持 VPS 加密中继并等待下次刷新重打。再试一次！`;
+          }
+        }, 30);
+      }
+
+      [slM, slN, slWaves].forEach(el => el.addEventListener('input', drawBdCurve));
+      document.getElementById('bdRunBtn').addEventListener('click', runBirthdayExperiment);
+
+      // ---------- Section 5: Strategy Matrix ----------
+      const natTypes = [
+        { id: 'v6', label: '原生 IPv6' },
+        { id: 'cone', label: 'IPv4 Cone NAT' },
+        { id: 'seq', label: 'IPv4 对称 · 线性步长' },
+        { id: 'rand', label: 'IPv4 对称 · 随机端口' }
+      ];
+      let hostNat = 'seq', guestNat = 'seq';
+
+      function evaluateMatrix(a, b) {
+        if (a === 'v6' && b === 'v6') {
+          return {
+            cls: 'ok',
+            banner: '4-over-6 原生 IPv6 直连（无需 IPv4 NAT 打洞）',
+            host: 'standard (IPv6 同时打洞)',
+            guest: 'standard (IPv6 同时打洞)',
+            explain: '双端直接通过 RFC 4941 IPv6 公网隐私地址同时互发 PunchPing，1~2 个 RTT 即可穿透家庭光猫/路由器状态防火墙，内层继续封装 IPv4 10.10.0.0/24 游戏流量。'
+          };
+        }
+        const normA = a === 'v6' ? 'cone' : a;
+        const normB = b === 'v6' ? 'cone' : b;
+        if (normA === 'cone' && normB === 'cone') {
+          return {
+            cls: 'ok',
+            banner: '标准双向同时打洞（IPv4 Cone ↔ Cone）',
+            host: 'PunchStandard',
+            guest: 'PunchStandard',
+            explain: '两端外网端口固定不变（Endpoint-Independent Mapping），按服务端 StartAtMs 对齐同时发包即可直连。'
+          };
+        }
+        if (normA === 'seq' && normB === 'seq') {
+          return {
+            cls: 'ok',
+            banner: '双端对称反对角多洞 + 低 TTL 预打洞（Wei 2008 / Tobe 2010）',
+            host: 'PunchAntiDiagUp (W₁=49, W₂=48, TTL=4)',
+            guest: 'PunchAntiDiagDown (W₁=49, W₂=48, TTL=4)',
+            explain: '房主向上扫描、玩家向下扫描，先发 IP_TTL=4 本地预开洞再发正常包。Round 1 奇数窗口解决零抖动与偶差抖动，Round 2 平移偶数窗口解决奇差抖动。'
+          };
+        }
+        if (normA === 'cone' && normB === 'seq') {
+          return {
+            cls: 'ok',
+            banner: '端口步长窗口预测打洞（Cone ↔ Symmetric-Seq）',
+            host: 'PunchPortPredict ([p-4Δ, p+24Δ])',
+            guest: 'PunchStandard',
+            explain: '对称端向房主固定 Cone 端口发包；房主根据玩家步长 Δ 扫描预测窗口，最多 29 个包即可覆盖多达 23 条并发背景流量抖动。'
+          };
+        }
+        if (normA === 'seq' && normB === 'cone') {
+          return {
+            cls: 'ok',
+            banner: '端口步长窗口预测打洞（Symmetric-Seq ↔ Cone）',
+            host: 'PunchStandard',
+            guest: 'PunchPortPredict ([p-4Δ, p+24Δ])',
+            explain: '房主（对称端）向玩家固定 Cone 端口发包；玩家扫描房主的预测步长窗口命中新映射端口。'
+          };
+        }
+        if (normA === 'cone' && normB === 'rand') {
+          return {
+            cls: 'ok',
+            banner: 'Tailscale Birthday Paradox 生日悖论打洞（Cone ↔ Symmetric-Rand）',
+            host: 'PunchBirthdayScanner (4×256 随机口)',
+            guest: 'PunchBirthdayOpener (128 临时 Socket)',
+            explain: '玩家开 128 个临时 Socket 向房主 Cone 端口开洞，房主分 4 轮发射不重复随机端口，理论命中率 ~87%，命中后玩家将获胜 Socket 提升为 directConn。'
+          };
+        }
+        if (normA === 'rand' && normB === 'cone') {
+          return {
+            cls: 'ok',
+            banner: 'Tailscale Birthday Paradox 生日悖论打洞（Symmetric-Rand ↔ Cone）',
+            host: 'PunchBirthdayOpener (128 临时 Socket)',
+            guest: 'PunchBirthdayScanner (4×256 随机口)',
+            explain: '房主开 128 个临时 Socket 向玩家 Cone 端口开洞，玩家分波次随机扫描碰撞，成功后立即关闭其余 127 个临时 Socket。'
+          };
+        }
+        return {
+          cls: 'warn',
+          banner: '双端随机对称 / 混合不可预测 → 跳过无效扫端口，无缝走 VPS 加密中继',
+          host: 'PunchStandard (仅 LAN/IPv6 + Relay)',
+          guest: 'PunchStandard (仅 LAN/IPv6 + Relay)',
+          explain: '双端端口同时不可预测时，随机碰撞概率降至 MN/64512² ≈ 0。服务端主动避免浪费带宽与路由器状态表，直接提供零感知的端到端加密 VPS 中继（若双方恰有 LAN 或 IPv6 仍会照常直连）。'
+        };
+      }
+
+      function renderMatrix() {
+        document.querySelectorAll('#hostNatBtns button').forEach(b => b.classList.toggle('active', b.dataset.id === hostNat));
+        document.querySelectorAll('#guestNatBtns button').forEach(b => b.classList.toggle('active', b.dataset.id === guestNat));
+        const res = evaluateMatrix(hostNat, guestNat);
+        const banner = document.getElementById('matrixBanner');
+        banner.className = 'status-banner ' + res.cls;
+        banner.textContent = res.banner;
+        document.getElementById('matHostStrat').textContent = res.host;
+        document.getElementById('matGuestStrat').textContent = res.guest;
+        document.getElementById('matExplain').textContent = res.explain;
+      }
+
+      function initNatButtons(containerId, setter) {
+        const box = document.getElementById(containerId);
+        natTypes.forEach(nt => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'pill-btn';
+          b.dataset.id = nt.id;
+          b.textContent = nt.label;
+          b.addEventListener('click', () => { setter(nt.id); renderMatrix(); });
+          box.appendChild(b);
+        });
+      }
+      initNatButtons('hostNatBtns', v => { hostNat = v; });
+      initNatButtons('guestNatBtns', v => { guestNat = v; });
+      renderMatrix();
+
+      function redrawAllCanvases() {
+        drawAntiDiag();
+        drawBdCurve();
+        drawBdGrid();
+      }
+
+      window.addEventListener('resize', redrawAllCanvases);
+      redrawAllCanvases();
+      // Auto-run one birthday demo softly on initial load so the grid looks alive
+      runBirthdayExperiment();
+    })();
+  </script>
+</body>
+</html>

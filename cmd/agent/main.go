@@ -158,7 +158,11 @@ func terminalField(value string) string {
 
 func writeNetworkReport(out io.Writer, report agent.NetworkReport) error {
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintf(w, "UDP relay: %s\n\n", terminalField(report.Relay))
+	fmt.Fprintf(w, "UDP relay: %s\n", terminalField(report.Relay))
+	if report.IPv4NATType != protocol.NATUnknown {
+		fmt.Fprintf(w, "IPv4 NAT:  %s\n", terminalField(netstack.NATTypeLabel(report.IPv4NATType, report.IPv4PortStride)))
+	}
+	fmt.Fprintln(w)
 	fmt.Fprintln(w, "PATH\tRTT\tLOCAL ENDPOINT\tOBSERVED ENDPOINT\tRESULT")
 	writeMeasurement(w, "IPv4", report.IPv4)
 	writeMeasurement(w, "IPv6", report.IPv6)
@@ -167,7 +171,18 @@ func writeNetworkReport(out io.Writer, report agent.NetworkReport) error {
 	case report.IPv6.Observed.Addr().Is6():
 		fmt.Fprintln(w, "Host preference: IPv6 UDP available.")
 	case report.IPv4.Observed.Addr().Is4():
-		fmt.Fprintln(w, "Host preference: IPv4 UDP available.")
+		switch report.IPv4NATType {
+		case protocol.NATPublic:
+			fmt.Fprintln(w, "Host preference: Direct Public IPv4 (no NAT) available (ideal host candidate).")
+		case protocol.NATCone:
+			fmt.Fprintln(w, "Host preference: IPv4 Cone NAT available (good host candidate).")
+		case protocol.NATSymmetricSeq:
+			fmt.Fprintf(w, "Host preference: IPv4 Symmetric NAT (stride %+d); prefers IPv6/Public/Cone host, or uses predicted/anti-diagonal punching.\n", report.IPv4PortStride)
+		case protocol.NATSymmetricRand:
+			fmt.Fprintln(w, "Host preference: IPv4 Symmetric NAT (random ports); prefers IPv6/Public/Cone host (supports Birthday Paradox vs Cone).")
+		default:
+			fmt.Fprintln(w, "Host preference: IPv4 UDP available.")
+		}
 	case report.IPv6.Observed.IsValid():
 		fmt.Fprintln(w, "Host preference: IPv6 UDP available via translation to IPv4.")
 	case report.IPv4.Observed.IsValid():

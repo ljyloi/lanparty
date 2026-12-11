@@ -9,6 +9,8 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ljyloi/lanparty/pkg/protocol"
@@ -20,6 +22,7 @@ type Server struct {
 	startedAt time.Time
 	lobby     *Lobby
 	relay     *RelayServer
+	echo2     *RelayServer // optional secondary UDP Echo port for dual-port symmetric NAT detection
 	hub       *signalingHub
 }
 
@@ -50,6 +53,12 @@ func (s *Server) Handler() http.Handler {
 // RelayAddr returns the active bound UDP relay address (useful when UDPAddr is ":0").
 func (s *Server) RelayAddr() string {
 	return s.advertisedRelayAddr()
+}
+
+// Echo2Addr returns the active secondary UDP Echo address used for dual-port NAT detection,
+// or empty string if disabled.
+func (s *Server) Echo2Addr() string {
+	return s.advertisedEcho2Addr()
 }
 
 // RelayForwardedPackets returns total WireGuard packets forwarded through the UDP relay.
@@ -94,12 +103,39 @@ func (s *Server) Start(ctx context.Context) (httpAddr, udpAddr string, done <-ch
 		return "", "", nil, err
 	}
 
+	var echo2Conn *net.UDPConn
+	if echo2Bind, explicit := deriveEcho2Addr(s.cfg.UDPAddr, s.cfg.UDPAddr2); echo2Bind != "" {
+		echo2Srv := NewRelayServer(echo2Bind)
+		c, eErr := echo2Srv.Listen()
+		if eErr != nil {
+			if explicit {
+				_ = udpConn.Close()
+				_ = httpLn.Close()
+				return "", "", nil, fmt.Errorf("listen secondary UDP echo %s: %w", echo2Bind, eErr)
+			}
+			log.Printf("[echo2] optional secondary UDP Echo on %s unavailable (%v); symmetric NAT detection disabled", echo2Bind, eErr)
+		} else {
+			s.echo2 = echo2Srv
+			echo2Conn = c
+			log.Printf("[echo2] listening on UDP %s (dual-port NAT detection)", echo2Conn.LocalAddr())
+		}
+	}
+
 	errCh := make(chan error, 2)
 	doneCh := make(chan error, 1)
 
 	go func() {
 		errCh <- s.relay.Serve(ctx, udpConn)
 	}()
+
+	if echo2Conn != nil {
+		echo2Srv := s.echo2
+		go func() {
+			if err := echo2Srv.Serve(ctx, echo2Conn); err != nil {
+				log.Printf("[echo2] stopped: %v", err)
+			}
+		}()
+	}
 
 	go func() {
 		var err error
@@ -131,6 +167,31 @@ func (s *Server) Start(ctx context.Context) (httpAddr, udpAddr string, done <-ch
 	return httpLn.Addr().String(), udpConn.LocalAddr().String(), doneCh, nil
 }
 
+// deriveEcho2Addr resolves the secondary UDP Echo listen address.
+// "off" disables it; an explicit value is required to bind; empty auto-derives
+// an ephemeral port (when primary uses :0) or primaryPort+1 (best-effort).
+func deriveEcho2Addr(primaryAddr, configured string) (addr string, explicit bool) {
+	trimmed := strings.TrimSpace(configured)
+	if strings.EqualFold(trimmed, "off") || strings.EqualFold(trimmed, "none") {
+		return "", false
+	}
+	if trimmed != "" {
+		return trimmed, true
+	}
+	host, portStr, err := net.SplitHostPort(primaryAddr)
+	if err != nil {
+		return "", false
+	}
+	if portStr == "" || portStr == "0" {
+		return net.JoinHostPort(host, "0"), false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port >= 65535 {
+		return "", false
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port+1)), false
+}
+
 // Run starts both the HTTP signaling server and the UDP relay server until ctx is canceled.
 func (s *Server) Run(ctx context.Context) error {
 	_, _, done, err := s.Start(ctx)
@@ -147,11 +208,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	info := map[string]any{
 		"relay_addr":  s.advertisedRelayAddr(),
 		"subnet_cidr": s.cfg.SubnetCIDR,
 		"mtu":         s.cfg.MTU,
-	})
+	}
+	if echo2 := s.advertisedEcho2Addr(); echo2 != "" {
+		info["echo2_addr"] = echo2
+	}
+	_ = json.NewEncoder(w).Encode(info)
 }
 
 func (s *Server) handleListRooms(w http.ResponseWriter, r *http.Request) {
