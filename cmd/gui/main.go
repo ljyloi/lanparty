@@ -31,6 +31,7 @@ func main() {
 		},
 		BackgroundColour: options.NewRGB(18, 24, 32),
 		OnStartup:        app.startup,
+		OnBeforeClose:    app.beforeClose,
 		OnShutdown:       app.shutdown,
 		Mac: &mac.Options{
 			TitleBar: mac.TitleBarDefault(),
