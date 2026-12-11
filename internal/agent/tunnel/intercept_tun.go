@@ -1,16 +1,31 @@
 package tunnel
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.zx2c4.com/wireguard/tun"
 )
 
 const interceptTunnelOffset = 16
+
+// PingResult summarizes an in-tunnel encrypted virtual-LAN ICMP ping test.
+type PingResult struct {
+	TargetIP string
+	Sent     int
+	Received int
+	LossPct  float64
+	MinRTT   time.Duration
+	AvgRTT   time.Duration
+	MaxRTT   time.Duration
+	Jitter   time.Duration
+}
 
 // InterceptTUN wraps an underlying tun.Device (Wintun or MemoryTUN) between the OS
 // and wireguard-go to provide two LAN-game essentials transparently in user space:
@@ -22,6 +37,8 @@ const interceptTunnelOffset = 16
 //  2. Host user-space L3 forwarding: on the Host Hub, packets decrypted from Guest A
 //     destined for Guest B (10.10.0.x -> 10.10.0.y) are TTL-decremented and re-injected
 //     into wireguard-go without touching Windows system routing tables.
+//  3. Built-in virtual-LAN ping prober/responder (id 0x4C50) for firewall-independent
+//     end-to-end tunnel latency and packet-loss diagnostics.
 type InterceptTUN struct {
 	inner   tun.Device
 	localIP net.IP
@@ -35,6 +52,10 @@ type InterceptTUN struct {
 	mu      sync.RWMutex
 	peerIPs map[string]net.IP // keyed by base64 public key
 
+	pingMu      sync.Mutex
+	pingSeq     atomic.Uint32
+	pingWaiters map[uint16]chan time.Time
+
 	broadcastSent      atomic.Uint64
 	broadcastInjected  atomic.Uint64
 	hostL3ForwardedCnt atomic.Uint64
@@ -46,17 +67,133 @@ func NewInterceptTUN(inner tun.Device, virtualIP, subnetCIDR string, isHost bool
 	_, subnet, _ := net.ParseCIDR(subnetCIDR)
 
 	it := &InterceptTUN{
-		inner:   inner,
-		localIP: localIP,
-		subnet:  subnet,
-		isHost:  isHost,
-		toWG:    make(chan []byte, 512),
-		closed:  make(chan struct{}),
-		peerIPs: make(map[string]net.IP),
+		inner:       inner,
+		localIP:     localIP,
+		subnet:      subnet,
+		isHost:      isHost,
+		toWG:        make(chan []byte, 512),
+		closed:      make(chan struct{}),
+		peerIPs:     make(map[string]net.IP),
+		pingWaiters: make(map[uint16]chan time.Time),
 	}
 
 	go it.pumpInner()
 	return it
+}
+
+// PingVirtualIP sends count encrypted ICMP Echo Requests through the live WireGuard
+// tunnel to targetIP and measures end-to-end RTT, jitter, and packet loss.
+func (it *InterceptTUN) PingVirtualIP(ctx context.Context, targetIP string, count int, timeout time.Duration) (PingResult, error) {
+	dst := net.ParseIP(targetIP).To4()
+	if dst == nil {
+		return PingResult{}, fmt.Errorf("invalid target IPv4 %q", targetIP)
+	}
+	if it.localIP == nil {
+		return PingResult{}, errors.New("local virtual IP not configured")
+	}
+	if count <= 0 {
+		count = 4
+	}
+	if timeout <= 0 {
+		timeout = 1200 * time.Millisecond
+	}
+	res := PingResult{
+		TargetIP: dst.String(),
+		Sent:     count,
+	}
+	if dst.Equal(it.localIP) {
+		res.Received = count
+		return res, nil
+	}
+
+	samples := make([]time.Duration, 0, count)
+	for i := 0; i < count; i++ {
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
+		seq := uint16(it.pingSeq.Add(1))
+		req, ok := BuildICMPEchoRequest(it.localIP, dst, lanpartyPingID, seq, []byte("lanparty-ping"))
+		if !ok {
+			return res, errors.New("failed to construct ICMP echo request")
+		}
+
+		waitCh := make(chan time.Time, 1)
+		it.pingMu.Lock()
+		it.pingWaiters[seq] = waitCh
+		it.pingMu.Unlock()
+
+		sentAt := time.Now()
+		it.enqueueToWG(req)
+
+		timer := time.NewTimer(timeout)
+		select {
+		case recvAt := <-waitCh:
+			if rtt := recvAt.Sub(sentAt); rtt >= 0 {
+				samples = append(samples, rtt)
+			}
+		case <-timer.C:
+		case <-it.closed:
+			timer.Stop()
+			it.removePingWaiter(seq)
+			return res, os.ErrClosed
+		case <-ctx.Done():
+			timer.Stop()
+			it.removePingWaiter(seq)
+			return res, ctx.Err()
+		}
+		timer.Stop()
+		it.removePingWaiter(seq)
+
+		if i < count-1 {
+			gap := time.NewTimer(120 * time.Millisecond)
+			select {
+			case <-gap.C:
+			case <-it.closed:
+				gap.Stop()
+				return res, os.ErrClosed
+			case <-ctx.Done():
+				gap.Stop()
+				return res, ctx.Err()
+			}
+		}
+	}
+
+	res.Received = len(samples)
+	if res.Sent > 0 {
+		res.LossPct = float64(res.Sent-res.Received) * 100 / float64(res.Sent)
+	}
+	if len(samples) > 0 {
+		var sum, jitterSum time.Duration
+		res.MinRTT = samples[0]
+		res.MaxRTT = samples[0]
+		for i, rtt := range samples {
+			sum += rtt
+			if rtt < res.MinRTT {
+				res.MinRTT = rtt
+			}
+			if rtt > res.MaxRTT {
+				res.MaxRTT = rtt
+			}
+			if i > 0 {
+				d := rtt - samples[i-1]
+				if d < 0 {
+					d = -d
+				}
+				jitterSum += d
+			}
+		}
+		res.AvgRTT = sum / time.Duration(len(samples))
+		if len(samples) > 1 {
+			res.Jitter = jitterSum / time.Duration(len(samples)-1)
+		}
+	}
+	return res, nil
+}
+
+func (it *InterceptTUN) removePingWaiter(seq uint16) {
+	it.pingMu.Lock()
+	delete(it.pingWaiters, seq)
+	it.pingMu.Unlock()
 }
 
 // AddPeerIP registers a remote peer's virtual IPv4 address as a target for broadcast fan-out.
@@ -218,7 +355,32 @@ func (it *InterceptTUN) Write(bufs [][]byte, offset int) (int, error) {
 			continue
 		}
 
-		// 3. Normal packet destined to local OS.
+		// 3. Built-in virtual-LAN ping probe (id 0x4C50): auto-reply in user space so
+		// connectivity checks work even when Windows Firewall blocks inbound ICMP.
+		if icmpType, _, dstIP, id, seq, ok := ParseICMPEcho(pkt); ok && id == lanpartyPingID && it.localIP != nil && dstIP.Equal(it.localIP) {
+			if icmpType == 8 {
+				if reply, ok := BuildICMPEchoReply(pkt); ok {
+					it.enqueueToWG(reply)
+				}
+				handled++
+				continue
+			}
+			if icmpType == 0 {
+				it.pingMu.Lock()
+				ch := it.pingWaiters[seq]
+				it.pingMu.Unlock()
+				if ch != nil {
+					select {
+					case ch <- time.Now():
+					default:
+					}
+					handled++
+					continue
+				}
+			}
+		}
+
+		// 4. Normal packet destined to local OS.
 		out := make([]byte, interceptTunnelOffset+len(pkt))
 		copy(out[interceptTunnelOffset:], pkt)
 		deliver = append(deliver, out)

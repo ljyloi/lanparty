@@ -14,9 +14,18 @@ import (
 	"github.com/ljyloi/lanparty/internal/agent"
 	"github.com/ljyloi/lanparty/internal/agent/netstack"
 	"github.com/ljyloi/lanparty/internal/agent/signaling"
+	"github.com/ljyloi/lanparty/internal/agent/tunnel"
 	"github.com/ljyloi/lanparty/pkg/protocol"
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
+
+type peerRateSnap struct {
+	at      time.Time
+	txBytes uint64
+	rxBytes uint64
+	txBps   float64
+	rxBps   float64
+}
 
 type App struct {
 	ctx         context.Context
@@ -24,9 +33,11 @@ type App struct {
 	cancel      context.CancelFunc
 	done        chan struct{}
 	bind        *netstack.MagicBind
+	engine      tunnel.Engine
 	localPeerID uint64
 	localRole   protocol.Role
 	roster      []protocol.RoomMember
+	prevStats   map[uint64]peerRateSnap
 	status      SessionStatus
 }
 
@@ -34,6 +45,7 @@ type SessionStatus struct {
 	Running        bool   `json:"running"`
 	Role           string `json:"role,omitempty"`
 	RoomCode       string `json:"room_code,omitempty"`
+	InviteCode     string `json:"invite_code,omitempty"`
 	AssignedIP     string `json:"assigned_ip,omitempty"`
 	HostIP         string `json:"host_ip,omitempty"`
 	PeerID         string `json:"peer_id,omitempty"`
@@ -65,6 +77,24 @@ type MemberView struct {
 	PunchStrategy string  `json:"punch_strategy,omitempty"`
 	RTTms         float64 `json:"rtt_ms"`
 	HasRTT        bool    `json:"has_rtt"`
+	JitterMs      float64 `json:"jitter_ms"`
+	HasJitter     bool    `json:"has_jitter"`
+	TxBps         float64 `json:"tx_bps"`
+	RxBps         float64 `json:"rx_bps"`
+	TxBytes       uint64  `json:"tx_bytes"`
+	RxBytes       uint64  `json:"rx_bytes"`
+	DirectPct     int     `json:"direct_pct"`
+}
+
+type PingMemberResult struct {
+	TargetIP string  `json:"target_ip"`
+	Sent     int     `json:"sent"`
+	Received int     `json:"received"`
+	LossPct  float64 `json:"loss_pct"`
+	MinMs    float64 `json:"min_ms"`
+	AvgMs    float64 `json:"avg_ms"`
+	MaxMs    float64 `json:"max_ms"`
+	JitterMs float64 `json:"jitter_ms"`
 }
 
 type SignalingEvent struct {
@@ -157,6 +187,40 @@ func (a *App) Preflight() PreflightStatus {
 	return status
 }
 
+func (a *App) ParseInvite(code string) (protocol.InvitePayload, error) {
+	return protocol.DecodeInvite(code)
+}
+
+func (a *App) PingMember(virtualIP string) (PingMemberResult, error) {
+	virtualIP = strings.TrimSpace(virtualIP)
+	if virtualIP == "" {
+		return PingMemberResult{}, errors.New("目标虚拟 IP 不能为空")
+	}
+	a.mu.Lock()
+	eng := a.engine
+	a.mu.Unlock()
+	if eng == nil {
+		return PingMemberResult{}, errors.New("隧道尚未就绪，请先加入或创建房间")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	res, err := eng.PingVirtualIP(ctx, virtualIP, 4, 1200*time.Millisecond)
+	if err != nil {
+		return PingMemberResult{}, err
+	}
+	return PingMemberResult{
+		TargetIP: res.TargetIP,
+		Sent:     res.Sent,
+		Received: res.Received,
+		LossPct:  res.LossPct,
+		MinMs:    float64(res.MinRTT) / float64(time.Millisecond),
+		AvgMs:    float64(res.AvgRTT) / float64(time.Millisecond),
+		MaxMs:    float64(res.MaxRTT) / float64(time.Millisecond),
+		JitterMs: float64(res.Jitter) / float64(time.Millisecond),
+	}, nil
+}
+
 func (a *App) Members() []MemberView {
 	a.mu.Lock()
 	bind := a.bind
@@ -168,12 +232,52 @@ func (a *App) Members() []MemberView {
 	var (
 		paths      map[uint64]netstack.Candidate
 		strategies map[uint64]protocol.PunchStrategy
+		stats      map[uint64]netstack.PeerStats
+		rates      map[uint64][2]float64
 	)
 	if bind != nil {
 		paths = bind.AllPeerPaths()
 		strategies = bind.AllPeerStrategies()
+		stats = bind.AllPeerStats()
+		rates = a.computePeerRates(stats, time.Now())
 	}
-	return buildMemberViews(roster, localID, localRole, paths, strategies)
+	return buildMemberViews(roster, localID, localRole, paths, strategies, stats, rates)
+}
+
+func (a *App) computePeerRates(stats map[uint64]netstack.PeerStats, now time.Time) map[uint64][2]float64 {
+	if len(stats) == 0 {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.prevStats == nil {
+		a.prevStats = make(map[uint64]peerRateSnap, len(stats))
+	}
+	out := make(map[uint64][2]float64, len(stats))
+	for pid, st := range stats {
+		prev, ok := a.prevStats[pid]
+		if !ok {
+			a.prevStats[pid] = peerRateSnap{at: now, txBytes: st.TxBytes, rxBytes: st.RxBytes}
+			continue
+		}
+		dt := now.Sub(prev.at).Seconds()
+		if dt >= 0.4 {
+			var dtx, drx uint64
+			if st.TxBytes >= prev.txBytes {
+				dtx = st.TxBytes - prev.txBytes
+			}
+			if st.RxBytes >= prev.rxBytes {
+				drx = st.RxBytes - prev.rxBytes
+			}
+			txBps := float64(dtx) / dt
+			rxBps := float64(drx) / dt
+			a.prevStats[pid] = peerRateSnap{at: now, txBytes: st.TxBytes, rxBytes: st.RxBytes, txBps: txBps, rxBps: rxBps}
+			out[pid] = [2]float64{txBps, rxBps}
+		} else {
+			out[pid] = [2]float64{prev.txBps, prev.rxBps}
+		}
+	}
+	return out
 }
 
 func (a *App) GenerateRoomCode() (string, error) {
@@ -260,6 +364,16 @@ func (a *App) StartAgent(req ConnectRequest) error {
 	if err != nil {
 		return err
 	}
+	inviteCode, _ := protocol.EncodeInvite(protocol.InvitePayload{
+		ServerURL:   cfg.ServerURL,
+		GroupSecret: cfg.GroupSecret,
+		RoomCode:    cfg.RoomCode,
+		RoomPass:    cfg.RoomPass,
+		RelayAddr:   cfg.RelayAddr,
+		Game:        cfg.Game,
+		Title:       cfg.Title,
+		GamePort:    cfg.GamePort,
+	})
 
 	a.mu.Lock()
 	if a.cancel != nil {
@@ -274,14 +388,17 @@ func (a *App) StartAgent(req ConnectRequest) error {
 	a.cancel = cancel
 	a.done = make(chan struct{})
 	a.bind = nil
+	a.engine = nil
 	a.localPeerID = 0
 	a.localRole = cfg.Role
 	a.roster = nil
+	a.prevStats = nil
 	done := a.done
 	a.status = SessionStatus{
 		Running:        true,
 		Role:           string(cfg.Role),
 		RoomCode:       cfg.RoomCode,
+		InviteCode:     inviteCode,
 		SignalingState: "connecting",
 		Message:        "正在连接",
 	}
@@ -294,6 +411,11 @@ func (a *App) StartAgent(req ConnectRequest) error {
 		agent.WithBindObserver(func(bind *netstack.MagicBind) {
 			a.mu.Lock()
 			a.bind = bind
+			a.mu.Unlock()
+		}),
+		agent.WithEngineObserver(func(eng tunnel.Engine) {
+			a.mu.Lock()
+			a.engine = eng
 			a.mu.Unlock()
 		}),
 		agent.WithOnReady(func(resp protocol.RoomJoinedResponse) {
@@ -382,9 +504,12 @@ func (a *App) StartAgent(req ConnectRequest) error {
 		a.cancel = nil
 		a.done = nil
 		a.bind = nil
+		a.engine = nil
 		a.localPeerID = 0
 		a.roster = nil
+		a.prevStats = nil
 		a.status.Running = false
+		a.status.InviteCode = ""
 		a.status.SignalingState = "disconnected"
 		if runErr != nil && !errors.Is(runErr, context.Canceled) {
 			a.status.LastError = runErr.Error()
@@ -427,6 +552,8 @@ func buildMemberViews(
 	localRole protocol.Role,
 	paths map[uint64]netstack.Candidate,
 	strategies map[uint64]protocol.PunchStrategy,
+	stats map[uint64]netstack.PeerStats,
+	rates map[uint64][2]float64,
 ) []MemberView {
 	views := make([]MemberView, 0, len(roster))
 	for _, m := range roster {
@@ -444,9 +571,27 @@ func buildMemberViews(
 			IsSelf:       localPeerID != 0 && m.PeerID == localPeerID,
 			NetworkLabel: netLabel,
 			NetworkTier:  netTier,
+			DirectPct:    -1,
 		}
 		if strategies != nil && !v.IsSelf {
 			v.PunchStrategy = formatPunchStrategy(strategies[m.PeerID])
+		}
+		if stats != nil && !v.IsSelf {
+			if st, ok := stats[m.PeerID]; ok {
+				v.TxBytes = st.TxBytes
+				v.RxBytes = st.RxBytes
+				totalPkts := st.DirectTxPackets + st.RelayTxPackets + st.DirectRxPackets + st.RelayRxPackets
+				if totalPkts > 0 {
+					directPkts := st.DirectTxPackets + st.DirectRxPackets
+					v.DirectPct = int((directPkts * 100) / totalPkts)
+				}
+			}
+		}
+		if rates != nil && !v.IsSelf {
+			if r, ok := rates[m.PeerID]; ok {
+				v.TxBps = r[0]
+				v.RxBps = r[1]
+			}
 		}
 		switch {
 		case v.IsSelf:
@@ -461,6 +606,10 @@ func buildMemberViews(
 				if cand.RTT > 0 {
 					v.RTTms = float64(cand.RTT) / float64(time.Millisecond)
 					v.HasRTT = true
+				}
+				if cand.Jitter > 0 {
+					v.JitterMs = float64(cand.Jitter) / float64(time.Millisecond)
+					v.HasJitter = true
 				}
 			} else if localRole == protocol.RoleGuest && m.Role == protocol.RoleGuest {
 				v.PathKind = "经房主转发"

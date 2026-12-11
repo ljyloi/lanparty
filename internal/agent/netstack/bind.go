@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ljyloi/lanparty/pkg/protocol"
@@ -18,6 +19,18 @@ import (
 )
 
 const logicalEndpointPrefix = "peer:"
+
+// PeerStats holds lock-free WireGuard traffic counters for one peer.
+type PeerStats struct {
+	TxBytes         uint64
+	RxBytes         uint64
+	TxPackets       uint64
+	RxPackets       uint64
+	DirectTxPackets uint64
+	RelayTxPackets  uint64
+	DirectRxPackets uint64
+	RelayRxPackets  uint64
+}
 
 // FormatPeerEndpoint formats a logical WireGuard endpoint string parsed by MagicBind.
 func FormatPeerEndpoint(peerID uint64) string {
@@ -88,6 +101,15 @@ type peerEntry struct {
 	directConn   udpConn
 	directRemote *net.UDPAddr
 	directCancel context.CancelFunc
+
+	txBytes         atomic.Uint64
+	rxBytes         atomic.Uint64
+	txPackets       atomic.Uint64
+	rxPackets       atomic.Uint64
+	directTxPackets atomic.Uint64
+	relayTxPackets  atomic.Uint64
+	directRxPackets atomic.Uint64
+	relayRxPackets  atomic.Uint64
 }
 
 // MagicBind implements wireguard-go's conn.Bind over DualStackMux with:
@@ -588,6 +610,26 @@ func (b *MagicBind) AllPeerStrategies() map[uint64]protocol.PunchStrategy {
 	return out
 }
 
+// AllPeerStats returns a snapshot of per-peer WireGuard TX/RX byte and packet counters.
+func (b *MagicBind) AllPeerStats() map[uint64]PeerStats {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	out := make(map[uint64]PeerStats, len(b.peers))
+	for pid, pe := range b.peers {
+		out[pid] = PeerStats{
+			TxBytes:         pe.txBytes.Load(),
+			RxBytes:         pe.rxBytes.Load(),
+			TxPackets:       pe.txPackets.Load(),
+			RxPackets:       pe.rxPackets.Load(),
+			DirectTxPackets: pe.directTxPackets.Load(),
+			RelayTxPackets:  pe.relayTxPackets.Load(),
+			DirectRxPackets: pe.directRxPackets.Load(),
+			RelayRxPackets:  pe.relayRxPackets.Load(),
+		}
+	}
+	return out
+}
+
 // InvalidatePeerDirect forces a peer to drop its cached direct paths and fall back to Relay.
 func (b *MagicBind) InvalidatePeerDirect(peerID uint64) {
 	b.mu.Lock()
@@ -850,6 +892,9 @@ func (b *MagicBind) handleDirectWireGuard(src *net.UDPAddr, payload []byte) {
 		b.maybeNotifyPathChange(pe, active)
 	}
 
+	pe.rxBytes.Add(uint64(len(payload)))
+	pe.rxPackets.Add(1)
+	pe.directRxPackets.Add(1)
 	b.deliverWG(peerID, payload)
 }
 
@@ -860,6 +905,14 @@ func (b *MagicBind) handleRelayedWireGuard(payload []byte) {
 	}
 	if protocol.ClassifyPacket(frame.Payload) != protocol.PacketWireGuard {
 		return
+	}
+	b.mu.RLock()
+	pe := b.peers[frame.TargetPeerID]
+	b.mu.RUnlock()
+	if pe != nil {
+		pe.rxBytes.Add(uint64(len(frame.Payload)))
+		pe.rxPackets.Add(1)
+		pe.relayRxPackets.Add(1)
 	}
 	b.deliverWG(frame.TargetPeerID, frame.Payload)
 }
@@ -1127,6 +1180,9 @@ func (b *MagicBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 					if err := b.sendToPeerDirect(pe, active.Addr, buf); err != nil {
 						return err
 					}
+					pe.txBytes.Add(uint64(len(buf)))
+					pe.txPackets.Add(1)
+					pe.directTxPackets.Add(1)
 				}
 				return nil
 			}
@@ -1145,6 +1201,11 @@ func (b *MagicBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		})
 		if err := b.mux.SendTo(relayAddr, frame); err != nil {
 			return err
+		}
+		if pe != nil {
+			pe.txBytes.Add(uint64(len(buf)))
+			pe.txPackets.Add(1)
+			pe.relayTxPackets.Add(1)
 		}
 	}
 	return nil

@@ -63,6 +63,7 @@ type Candidate struct {
 	Kind     PathKind
 	Addr     *net.UDPAddr
 	RTT      time.Duration
+	Jitter   time.Duration
 	LastSeen time.Time
 }
 
@@ -74,6 +75,8 @@ type PeerPathState struct {
 	PeerID       uint64
 	WGPubKey     string
 	staleTimeout time.Duration
+	lastRTT      time.Duration
+	jitter       time.Duration
 	Active       *Candidate
 	Candidates   map[PathKind]*Candidate
 }
@@ -103,10 +106,23 @@ func (p *PeerPathState) UpdateCandidate(kind PathKind, addr *net.UDPAddr, rtt ti
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if rtt > 0 {
+		if p.lastRTT > 0 {
+			diff := rtt - p.lastRTT
+			if diff < 0 {
+				diff = -diff
+			}
+			// RFC 3550-style smoothed jitter estimator (alpha = 1/4 for responsive telemetry).
+			p.jitter += (diff - p.jitter) / 4
+		}
+		p.lastRTT = rtt
+	}
+
 	c := &Candidate{
 		Kind:     kind,
 		Addr:     addr,
 		RTT:      rtt,
+		Jitter:   p.jitter,
 		LastSeen: now,
 	}
 	p.Candidates[kind] = c

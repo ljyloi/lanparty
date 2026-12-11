@@ -110,12 +110,12 @@
             <span id="statusRole" class="metric-sub">待分配</span>
           </div>
           <div class="metric-cell">
-            <span class="metric-label">房主 HUB IP <button id="copyHostIP" class="copy-mini" disabled>复制</button></span>
+            <span class="metric-label">房主 HUB IP <button id="copyHostIP" class="copy-mini" disabled>复制</button> <button id="pingHostBtn" class="copy-mini" disabled>测速</button></span>
             <span id="statusHostIP" class="metric-value">-</span>
             <span class="metric-sub">游戏直连目标地址</span>
           </div>
           <div class="metric-cell">
-            <span class="metric-label">当前房间 <button id="copyRoomCode" class="copy-mini" disabled>复制</button></span>
+            <span class="metric-label">当前房间 <button id="copyRoomCode" class="copy-mini" disabled>复制号</button> <button id="copyInviteCode" class="copy-mini accent" disabled>复制口令</button></span>
             <span id="statusRoom" class="metric-value">-</span>
             <span id="statusPeerID" class="metric-sub">Peer -</span>
           </div>
@@ -145,6 +145,8 @@
               <button class="chip-btn" data-preset-game="Minecraft" data-preset-port="25565">Minecraft <span class="port">25565</span></button>
               <button class="chip-btn" data-preset-game="Palworld" data-preset-port="8211">幻兽帕鲁 <span class="port">8211</span></button>
               <button class="chip-btn" data-preset-game="Stardew Valley" data-preset-port="24642">星露谷 <span class="port">24642</span></button>
+              <button class="chip-btn" data-preset-game="Terraria" data-preset-port="7777">泰拉瑞亚 <span class="port">7777</span></button>
+              <button class="chip-btn" data-preset-game="Don't Starve Together" data-preset-port="10999">饥荒 <span class="port">10999</span></button>
             </div>
             <div class="form-grid three">
               <div class="field">
@@ -178,6 +180,12 @@
           </div>
 
           <div id="guestFormWrap" hidden>
+            <div class="invite-bar">
+              <span class="preset-label">邀请口令</span>
+              <input id="inviteInput" class="mono-input" placeholder="粘贴房主发来的邀请口令 (LP1-...)，自动填入服务器与房间信息">
+              <button id="applyInvite" class="btn btn-sm" type="button">解析填入</button>
+              <button id="applyAndJoinInvite" class="btn btn-primary btn-sm" type="button">一键加入</button>
+            </div>
             <div class="form-grid three">
               <div class="field">
                 <label for="joinRoomCode">房间号</label>
@@ -219,13 +227,14 @@
             <div class="panel-header">
               <div class="panel-title">
                 <h3>房间成员与链路质量</h3>
+                <span id="trafficSummary" class="panel-kicker"></span>
               </div>
               <span id="memberSummary" class="panel-kicker">0 ONLINE</span>
             </div>
             <div class="table-wrap">
               <table>
                 <thead>
-                  <tr><th>玩家</th><th>角色</th><th>虚拟 IP</th><th>网络类型</th><th>状态</th><th>传输路径</th><th>RTT</th></tr>
+                  <tr><th>玩家</th><th>虚拟 IP</th><th>网络类型</th><th>状态</th><th>传输路径</th><th>延迟 / 抖动</th><th>流量 · 测速</th></tr>
                 </thead>
                 <tbody id="membersBody">
                   <tr><td colspan="7" class="muted">加入或创建房间后显示在线成员、网络类型与实时链路</td></tr>

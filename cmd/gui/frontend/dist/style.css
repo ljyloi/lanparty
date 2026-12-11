@@ -898,6 +898,50 @@ tbody tr[data-room]:hover {
 .nat-tag.hard { color: var(--danger, #fb7185); background: color-mix(in srgb, var(--danger, #fb7185) 12%, transparent); border-color: color-mix(in srgb, var(--danger, #fb7185) 35%, var(--border)); }
 .nat-tag.muted { color: var(--text-muted); background: var(--surface); border-color: var(--border); }
 
+.copy-mini.accent {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+}
+
+.invite-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border);
+  background: var(--surface-subtle);
+}
+.invite-bar input { flex: 1; min-width: 180px; }
+
+.role-chip {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  vertical-align: middle;
+}
+.role-chip.hub { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
+
+.traffic-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+.traffic-rate {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
 .rtt-good { color: var(--ok); }
 .rtt-mid { color: var(--v6); }
 .rtt-slow { color: var(--warn); }
