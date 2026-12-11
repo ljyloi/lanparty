@@ -1,0 +1,25 @@
+LANParty Third-Party Licenses & Notices
+=======================================
+
+1. Wintun (0.14.1)
+   Copyright (C) 2018-2021 WireGuard LLC. All Rights Reserved.
+   Source: https://www.wintun.net/builds/wintun-0.14.1.zip
+   Archive SHA-256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
+   amd64/wintun.dll SHA-256: e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce
+
+   This package distributes the unmodified, officially signed WireGuard LLC
+   prebuilt wintun.dll binary alongside LANParty, which interacts with Wintun
+   solely via its documented permitted API (through wireguard-go).
+   Full license terms are included in WINTUN-LICENSE.txt.
+
+2. wireguard-go
+   Copyright (C) 2017-2023 WireGuard LLC. MIT License.
+   https://git.zx2c4.com/wireguard-go
+
+3. Wails v2
+   Copyright (C) 2019-present Lea Anthony. MIT License.
+   https://github.com/wailsapp/wails
+
+4. gorilla/websocket
+   BSD-2-Clause License.
+   https://github.com/gorilla/websocket
