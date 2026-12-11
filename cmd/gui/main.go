@@ -4,6 +4,7 @@ import (
 	"embed"
 	"log"
 
+	"github.com/ljyloi/lanparty/internal/version"
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
@@ -14,8 +15,12 @@ var assets embed.FS
 
 func main() {
 	app := NewApp()
+	title := "LANParty"
+	if version.Version != "" && version.Version != "dev" {
+		title = "LANParty " + version.Version
+	}
 	err := wails.Run(&options.App{
-		Title:     "LANParty",
+		Title:     title,
 		Width:     1080,
 		Height:    760,
 		MinWidth:  860,

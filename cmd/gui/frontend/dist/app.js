@@ -903,6 +903,12 @@ function init() {
 
   backend().Status().then(updateStatus).catch(function () {});
   backend().Members().then(renderMembers).catch(function () {});
+  if (typeof backend().Version === 'function') {
+    backend().Version().then(function (v) {
+      const sub = $('brandSub');
+      if (sub && v) sub.textContent = v + ' · 10.10.0.0/24';
+    }).catch(function () {});
+  }
 }
 
 function waitForWails() {

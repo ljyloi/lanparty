@@ -1,32 +1,34 @@
 # LANParty
 
-面向游戏玩家的轻量级、可自托管虚拟局域网 P2P 联机工具（基于用户态 WireGuard），专为《文明 6》《Minecraft》《幻兽帕鲁》《星露谷物语》等局域网派对游戏打造。
+面向游戏玩家的轻量级、可自托管虚拟局域网 P2P 联机工具（基于用户态 WireGuard），专为《文明 6》《Minecraft》《幻兽帕鲁》《星露谷物语》《泰拉瑞亚》《饥荒联机版》等局域网派对游戏打造。
 
 ## 核心特点
 
 - **房主中心星型拓扑（Hub-and-Spoke）**：替代复杂全互联 Mesh，建连复杂度从 O(N²) 降为 O(N)，玩家端仅需配置 1 个 Peer（房主）。
-- **4-over-6 优先 + Happy Eyeballs 择优**：虚拟内网统一 `10.10.0.0/24`（兼容只认 IPv4 的老游戏），外层自动择优：`LAN 直连 > IPv6 公网直连 (4-over-6) > IPv4 NAT 打洞 > VPS 加密中继兜底`。
+- **4-over-6 优先 + 对称型 NAT 穿透 + Happy Eyeballs 择优**：虚拟内网统一 `10.10.0.0/24`（兼容只认 IPv4 的老游戏），外层自动择优：`LAN 直连 > IPv6 公网直连 (4-over-6) > 公网 IPv4 / NAT 打洞（支持端口预测、生日悖论、双端对称反对角预打洞） > VPS 加密中继兜底`。
+- **一键邀请口令 + 实时链路遥测**：房主一键复制 `LP1-...` 房间邀请口令，朋友粘贴即可免填服务器、群密钥与房间密码一键入房；工作台实时展示各玩家网络类型（公网 IPv4 / IPv6 / Cone / 对称步长）、延迟与抖动、实时收发速率、直连包占比及隧道内一键加密测速。
 - **深度局域网游戏适配**：
   - 广播/组播捕获与单播透传（支持《文明 6》`255.255.255.255` 与《Minecraft》`224.0.2.60`）。
   - 房主用户态三层转发（`10.10.0.x -> 10.10.0.y`），兼容玩家间状态互访，不污染系统路由表。
   - Windows 虚拟网卡自动调优（MTU `1280`、Interface Metric `1`、专用网络 `Private`、退出零残留）。
-- **极轻自托管 VPS**：服务端单二进制，内存维护游戏大厅、WebSocket 信令、公网地址探测与端到端加密 UDP 中继（服务器无法解密游戏流量）。
+- **极轻自托管 VPS**：服务端单二进制，内存维护游戏大厅、WebSocket 信令、双端口公网地址探测与端到端加密 UDP 中继（服务器无法解密游戏流量）。
 
 ## 项目结构
 
 ```text
 lanparty/
 ├── cmd/
-│   ├── server/                 # 公网轻量 VPS 服务端（大厅 + 信令 + 地址探测 + UDP 加密中继）
-│   ├── agent/                  # 客户端 Agent CLI
+│   ├── server/                 # 公网轻量 VPS 服务端（大厅 + 信令 + 双端口探测 + UDP 加密中继）
+│   ├── agent/                  # 客户端 Agent CLI（支持 -invite 口令加入、-list、-net-check、-version）
 │   └── gui/                    # Wails 便携 GUI（内嵌前端资产，复用 Agent）
 ├── pkg/
-│   └── protocol/               # 共享信令 JSON 协议、UDP 包分类器、Relay/Punch 帧编解码
+│   └── protocol/               # 信令 JSON 协议、UDP 包分类器、Relay/Punch 编解码、LP1 邀请口令
 ├── internal/
-│   ├── server/                 # 服务端核心：内存大厅、房间/IP 管理、UDP 中继
+│   ├── server/                 # 服务端核心：内存大厅、NAT 策略协商、房间/IP 管理、UDP 中继限流
+│   ├── version/                # 构建版本与提交号注入元数据
 │   └── agent/
-│       ├── netstack/           # 双栈独立 Socket 复用、Happy Eyeballs 路径择优
-│       └── tunnel/             # WireGuard 引擎抽象、InterceptTUN 拦截规则、Windows 网卡配置
+│       ├── netstack/           # 双栈独立 Socket 复用、双端口 NAT 分类、对称打洞、Happy Eyeballs 择优与流量统计
+│       └── tunnel/             # WireGuard 引擎抽象、InterceptTUN 拦截规则、隧道内 ICMP 测速、网卡配置
 └── docs/
     ├── design.md               # 详细架构与协议设计文档
     ├── nat-traversal.md        # 穿透原理、对称型 NAT 算法数学推导与论文参考
@@ -36,12 +38,12 @@ lanparty/
 ## 快速开始
 
 ```bash
-# 运行全部单元测试与 Phase 1 端到端 WireGuard 中继互通测试
-go test -v ./...
+# 运行全部单元测试与端到端 WireGuard 互通 / 隧道内测速测试
+go test -race ./...
 
 # 构建服务端与客户端 CLI
-go build -o bin/lanparty-server.exe ./cmd/server
-go build -o bin/lanparty-agent.exe ./cmd/agent
+go build -o bin/lanparty-server ./cmd/server
+go build -o bin/lanparty-agent ./cmd/agent
 
 # 构建 GUI（前端已嵌入二进制，无需 npm）
 go build -tags production -o bin/lanparty-gui ./cmd/gui
@@ -49,20 +51,20 @@ go build -tags production -o bin/lanparty-gui ./cmd/gui
 
 ### Wails 便携 GUI
 
-GUI 集成了游戏大厅、创建/加入房间、房主网络体检、运行环境预检（管理员权限 / `wintun.dll` / `CAP_NET_ADMIN`）、房间实时成员列表（含传输路径徽章与 RTT 延迟）、快捷复制房间号/房主 IP，以及信令断线自动重连状态提示。Windows 交叉构建不显示控制台窗口的单文件版本：
+GUI 集成了深色/白天/自动主题、6 款热门游戏快速预设、一键复制/解析 `LP1-...` 邀请口令、游戏大厅搜索、房主双栈网络体检、运行环境预检（管理员权限 / `wintun.dll` / `CAP_NET_ADMIN`）、星型拓扑可视化、房间实时成员监控（各玩家网络类型徽章、传输路径与打洞策略、延迟 ± 抖动、实时速率与直连包占比）、隧道内一键加密测速，以及信令断线自动重连保护。Windows 交叉构建不显示控制台窗口的单文件版本：
 
 ```bash
 GOOS=windows GOARCH=amd64 go build -tags production -ldflags "-H=windowsgui" -o bin/lanparty-gui.exe ./cmd/gui
 ```
 
-Windows 运行房间连接时仍需把官方签名的 amd64 `wintun.dll` 放到 `lanparty-gui.exe` 同级目录，并以**管理员权限**运行；系统还需安装 WebView2 Runtime（多数 Windows 10/11 已预装）。`wintun.dll` 只由系统动态加载，GUI 的界面和前端资源已经嵌入可执行文件。在 Linux 上编译 GUI 需要 GTK/WebKitGTK 开发包，例如 `pkg-config libgtk-3-dev libwebkit2gtk-4.0-dev`。
+Windows 运行房间连接时仍需把官方签名的 amd64 `wintun.dll` 放到 `lanparty-gui.exe` 同级目录，并以**管理员权限**运行；系统还需安装 WebView2 Runtime（多数 Windows 10/11 已预装）。`wintun.dll` 只由系统动态加载，GUI 的界面和前端资源已经嵌入可执行文件。在 Linux 上编译 GUI 需要 GTK/WebKitGTK 开发包，例如 `pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev`（构建时加上 `-tags production,webkit2_41`）。
 
 ### 在 Linux 上联机
 
 Linux 客户端需要可用的 `/dev/net/tun`。使用 GUI 建房或加房前，可给本地构建的客户端可执行文件授予 `CAP_NET_ADMIN`，再以普通桌面用户启动。重新构建后需重新设置权限。
 
 ```bash
-go build -tags production -o bin/lanparty-gui ./cmd/gui
+go build -tags production,webkit2_41 -o bin/lanparty-gui ./cmd/gui
 sudo setcap cap_net_admin=ep bin/lanparty-gui
 ./bin/lanparty-gui
 ```
@@ -77,7 +79,7 @@ go build -o bin/lanparty-agent ./cmd/agent
 sudo python3 internal/agent/linux_game_smoke.py bin/lanparty-server bin/lanparty-agent
 ```
 
-### Phase 1 实机运行（Windows）
+### 实机运行（Windows / CLI）
 
 在 Windows 上启用真实虚拟网卡需要将官方签名的 `wintun.dll`（amd64，可从 [wintun.net](https://www.wintun.net/) 下载）放到 `lanparty-agent.exe` 同级目录，并以**管理员权限**运行：
 
@@ -87,14 +89,14 @@ sudo python3 internal/agent/linux_game_smoke.py bin/lanparty-server bin/lanparty
 # 1. 启动公网信令（HTTPS 和 WSS）与 UDP 加密中继
 .\bin\lanparty-server.exe -http :8443 -tls-cert fullchain.pem -tls-key privkey.pem -udp :3478 -public-relay party.example.com:3478 -secret myparty
 
-# 2. 房主建房（获得虚拟 IP 10.10.0.1）
+# 2. 房主建房（获得虚拟 IP 10.10.0.1，启动后日志会输出一键邀请口令 LP1-...）
 .\bin\lanparty-agent.exe -server wss://party.example.com:8443/ws -secret myparty -room 8848 -role host -name Alice -game "Civilization VI" -title "Friday Night" -game-port 62900 -password civ6
 
-# 3. 玩家入房（获得虚拟 IP 10.10.0.2，随后可直接 ping 10.10.0.1）
-.\bin\lanparty-agent.exe -server wss://party.example.com:8443/ws -secret myparty -room 8848 -role guest -name Bob -password civ6
+# 3. 玩家入房（直接粘贴房主的邀请口令，或手动指定 -server / -room / -password）
+.\bin\lanparty-agent.exe -invite "LP1-..." -name Bob
 ```
 
-也可以由同机反向代理提供 HTTPS 和 WSS，把 HTTP 请求和 WebSocket 升级转发到默认的 `127.0.0.1:8080`。UDP 中继需要开放 `3478/udp`；若同时开放 `3479/udp`（服务端默认自动在主端口 `+1` 监听第二 Echo 端口，可通过 `-udp-echo2` 自定义或设为 `off` 关闭），客户端将自动执行双端口 NAT 类型检测（Cone / 对称线性步长 / 对称随机），并由服务端协商对称型 NAT 进阶打洞策略（端口预测、Birthday Paradox 生日悖论、双端对称反对角多洞 + 低 TTL 预打洞）。单机调试可以用 `ws://127.0.0.1:8080/ws`。服务端默认提供 `25s` 的断线重连宽限期（可通过 `-reconnect-grace` 调整，如 `-reconnect-grace 30s`），房主或玩家网络抖动时客户端会自动保活隧道并重连恢复原虚拟 IP，主动断开时则立即释放。
+也可以由同机反向代理提供 HTTPS 和 WSS，把 HTTP 请求和 WebSocket 升级转发到默认的 `127.0.0.1:8080`。UDP 中继需要开放 `3478/udp`；若同时开放 `3479/udp`（服务端默认自动在主端口 `+1` 监听第二 Echo 端口，可通过 `-udp-echo2` 自定义或设为 `off` 关闭），客户端将自动执行双端口 NAT 类型检测（公网 IPv4 / Cone / 对称线性步长 / 对称随机），并由服务端协商对称型 NAT 进阶打洞策略（端口预测、Birthday Paradox 生日悖论、双端对称反对角多洞 + 低 TTL 预打洞）。单机调试可以用 `ws://127.0.0.1:8080/ws`。服务端默认提供 `25s` 的断线重连宽限期（可通过 `-reconnect-grace` 调整，如 `-reconnect-grace 30s`），房主或玩家网络抖动时客户端会自动保活隧道并重连恢复原虚拟 IP，主动断开时则立即释放。
 
 ### 游戏大厅列表
 
@@ -120,7 +122,7 @@ curl -H "X-LANParty-Secret: myparty" https://party.example.com:8443/api/rooms
 .\bin\lanparty-agent.exe -server wss://party.example.com:8443/ws -net-check
 ```
 
-已知中继地址时，可以用 `-relay party.example.com:3478 -net-check` 直接测量。输出显示本地端点、中继观察到的端点以及检测到的 IPv4 NAT 类型（Cone / 对称型端口递增及步长 / 对称型随机端口）。选房主时可优先考虑原生 IPv6 UDP 可达的玩家，其次是 IPv4 Cone NAT 玩家；若存在对称型 NAT 玩家，服务端会自动按双方 NAT 组合协商端口预测、生日悖论或反对角打洞策略。
+已知中继地址时，可以用 `-relay party.example.com:3478 -net-check` 直接测量。输出显示本地端点、中继观察到的端点以及检测到的 IPv4 NAT 类型（公网 IPv4 / Cone / 对称型端口递增及步长 / 对称型随机端口）。选房主时可优先考虑原生 IPv6 UDP 可达或公网 IPv4 的玩家，其次是 IPv4 Cone NAT 玩家；若存在对称型 NAT 玩家，服务端会自动按双方 NAT 组合协商端口预测、生日悖论或反对角打洞策略。
 
 ## VPS 一键部署与自动发版
 
@@ -141,12 +143,12 @@ curl -H "X-LANParty-Secret: myparty" https://party.example.com/api/stats
 
 ### GitHub 自动发布二进制（Release）
 
-推送 `v*` 格式标签（如 `git tag v0.1.0 && git push origin v0.1.0`）将自动触发 [.github/workflows/release.yml](.github/workflows/release.yml)，在全量 `-race` 测试通过后编译并发布 Linux/Windows 服务端、客户端 CLI、便携 GUI 及 `SHA256SUMS.txt`。
+推送 `v*` 格式标签（如 `git tag v0.1.0 && git push origin v0.1.0`）将自动触发 [.github/workflows/release.yml](.github/workflows/release.yml)，在全量 `-race` 测试通过后注入构建版本号并编译发布 Linux/Windows 服务端、客户端 CLI、便携 GUI 及 `SHA256SUMS.txt`。
 
 ## 迭代路线图
 
 - [x] **Phase 0（骨架）**：初始化仓库、共享协议与分流器、服务端内存大厅/UDP 中继骨架、客户端网络栈与 TUN 拦截规则。
 - [x] **Phase 1（通网）**：接入 WebSocket 信令与 `wireguard-go` + `wintun`，实现自定义 `RelayBind`（逻辑 Peer Endpoint），跑通 `10.10.0.1 ↔ 10.10.0.2` 端到端加密中继互通。
-- [x] **Phase 2（直连）**：实现同 Socket 公网双栈 Echo 探测（IPv4 NAT + IPv6 RFC 4941 隐私地址）、`punch_start` 同时打洞、`MagicBind` Happy Eyeballs 无缝升级 P2P 裸直连与断线自动回落中继。
+- [x] **Phase 2（直连与对称穿透）**：实现同 Socket 公网双栈 Echo 探测（公网 IPv4 / IPv4 NAT 分类 + IPv6 RFC 4941 隐私地址）、`punch_start` 同时打洞、对称 NAT 进阶策略（端口预测 / 生日悖论 / 双端对称反对角低 TTL 预打洞）、`MagicBind` Happy Eyeballs 无缝升级 P2P 裸直连与断线自动回落中继。
 - [x] **Phase 3（游戏适配）**：落地 `InterceptTUN` 广播/组播加密透传（《文明 6》`255.255.255.255` + 《Minecraft》`224.0.2.60`）、房主用户态三层转发（`10.10.0.x -> 10.10.0.y`）、Windows `Private` 专用网络与广播路由自动配置及退出清理。
-- [x] **Phase 4（体验打磨）**：Wails 便携单文件 GUI（深色/白天双主题 + 实时星型拓扑 + 房间成员与路径延迟 + 运行环境预检）、游戏大厅列表、「谁最适合当房主」网络体检、信令断线保活重连与房主闪断宽限期、双栈中继择优与动态端点刷新自愈、中继防滥用限流与 Docker/Caddy 一键部署及自动 Release 流水线。
+- [x] **Phase 4（体验打磨与可观测性）**：Wails 便携单文件 GUI（深色/白天双主题 + 实时星型拓扑 + 成员网络类型徽章 + 延迟/抖动/实时速率/直连包占比 + 隧道内一键加密测速 + 运行环境预检）、`LP1-...` 一键邀请口令、游戏大厅列表、「谁最适合当房主」网络体检、信令断线保活重连与房主闪断宽限期、双栈中继择优、中继防滥用限流与 Docker/Caddy 一键部署及自动 Release 流水线。

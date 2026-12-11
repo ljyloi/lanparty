@@ -15,6 +15,7 @@ import (
 	"github.com/ljyloi/lanparty/internal/agent/netstack"
 	"github.com/ljyloi/lanparty/internal/agent/signaling"
 	"github.com/ljyloi/lanparty/internal/agent/tunnel"
+	"github.com/ljyloi/lanparty/internal/version"
 	"github.com/ljyloi/lanparty/pkg/protocol"
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -185,6 +186,10 @@ func (a *App) Preflight() PreflightStatus {
 		status.Warnings = []string{}
 	}
 	return status
+}
+
+func (a *App) Version() string {
+	return version.String()
 }
 
 func (a *App) ParseInvite(code string) (protocol.InvitePayload, error) {

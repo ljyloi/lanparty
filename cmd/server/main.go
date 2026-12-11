@@ -3,16 +3,19 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
 	"syscall"
 
 	"github.com/ljyloi/lanparty/internal/server"
+	"github.com/ljyloi/lanparty/internal/version"
 )
 
 func main() {
 	cfg := server.DefaultConfig()
+	var showVersion bool
 	flag.StringVar(&cfg.HTTPAddr, "http", cfg.HTTPAddr, "HTTP/WebSocket signaling listen address")
 	flag.StringVar(&cfg.TLSCertFile, "tls-cert", "", "PEM certificate chain for HTTPS and WSS")
 	flag.StringVar(&cfg.TLSKeyFile, "tls-key", "", "PEM private key for HTTPS and WSS")
@@ -25,8 +28,15 @@ func main() {
 	flag.DurationVar(&cfg.ReconnectGrace, "reconnect-grace", cfg.ReconnectGrace, "Grace period to retain disconnected members and host rooms before teardown")
 	flag.IntVar(&cfg.RelayMaxPPS, "relay-max-pps", cfg.RelayMaxPPS, "Per-peer UDP relay packet rate limit (packets/sec, 0 to disable)")
 	flag.IntVar(&cfg.RelayMaxBytesPerSec, "relay-max-bytes-per-sec", cfg.RelayMaxBytesPerSec, "Per-peer UDP relay bandwidth limit (bytes/sec, 0 to disable)")
+	flag.BoolVar(&showVersion, "version", false, "Print build version and exit")
 	flag.Parse()
 
+	if showVersion {
+		fmt.Printf("lanparty-server %s\n", version.String())
+		return
+	}
+
+	log.Printf("lanparty-server %s starting", version.String())
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
