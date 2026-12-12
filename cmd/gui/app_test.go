@@ -73,6 +73,17 @@ func TestGUIListRoomsAndCheckNetwork(t *testing.T) {
 	if network.IPv4.Error != "" || !network.IPv4.Reachable || network.Preference == "" {
 		t.Fatalf("unexpected network result: %+v", network)
 	}
+
+	connRes := app.ConnectSignaling(serverURL, "", "")
+	if !connRes.Connected || connRes.Error != "" || connRes.RoomsError != "" {
+		t.Fatalf("unexpected ConnectSignaling result: %+v", connRes)
+	}
+	if connRes.Network == nil || !connRes.Network.IPv4.Reachable {
+		t.Fatalf("expected ConnectSignaling to include reachable network diagnostics: %+v", connRes.Network)
+	}
+	if app.Status().Running {
+		t.Fatal("ConnectSignaling should not start the TUN agent before entering a room")
+	}
 }
 
 func TestMeasurementResult(t *testing.T) {

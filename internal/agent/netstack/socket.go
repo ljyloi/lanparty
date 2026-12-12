@@ -36,14 +36,26 @@ type PacketHandler func(kind protocol.PacketKind, src *net.UDPAddr, payload []by
 // Keeping v4 and v6 sockets separate avoids Windows IPV6_V6ONLY quirks while still
 // guaranteeing per-family single-socket port consistency for NAT/firewall punching.
 type DualStackMux struct {
-	v4Conn   udpConn
-	v6Conn   udpConn
-	v4SendMu sync.RWMutex
+	v4Conn       udpConn
+	v6Conn       udpConn
+	v4SendMu     sync.RWMutex
+	uplink       PhysicalUplink
+	v4BoundIfIdx uint32
+	v6BoundIfIdx uint32
+	v4BypassedIf string
+	v6BypassedIf string
 }
 
 // ListenDualStack binds ephemeral or specified UDP ports on IPv4 and IPv6 independently.
 func ListenDualStack(v4Addr, v6Addr string) (*DualStackMux, error) {
-	mux := &DualStackMux{}
+	return ListenDualStackWithBypass(v4Addr, v6Addr, PhysicalUplink{})
+}
+
+// ListenDualStackWithBypass binds IPv4 and IPv6 UDP sockets and, when a system proxy TUN
+// (such as Clash/Mihomo Meta) is hijacking the default route, pins outbound packets to the
+// host's real physical uplink interface so P2P hole punching and IPv6 4-over-6 bypass the TUN.
+func ListenDualStackWithBypass(v4Addr, v6Addr string, uplink PhysicalUplink) (*DualStackMux, error) {
+	mux := &DualStackMux{uplink: uplink}
 
 	if v4Addr != "" {
 		addr, err := net.ResolveUDPAddr("udp4", v4Addr)
@@ -56,6 +68,12 @@ func ListenDualStack(v4Addr, v6Addr string) (*DualStackMux, error) {
 		}
 		_ = conn.SetReadBuffer(clientUDPSocketBufBytes)
 		_ = conn.SetWriteBuffer(clientUDPSocketBufBytes)
+		if uplink.V4ProxyTUN && uplink.V4IfIndex != 0 && (addr.IP == nil || addr.IP.IsUnspecified()) {
+			if err := bindUDPSocketToInterfaceV4(conn, uplink.V4IfIndex); err == nil {
+				mux.v4BoundIfIdx = uplink.V4IfIndex
+				mux.v4BypassedIf = uplink.V4IfName
+			}
+		}
 		mux.v4Conn = conn
 	}
 
@@ -65,8 +83,35 @@ func ListenDualStack(v4Addr, v6Addr string) (*DualStackMux, error) {
 			_ = mux.Close()
 			return nil, fmt.Errorf("resolve udp6 %q: %w", v6Addr, err)
 		}
-		// IPv6 is best-effort: hosts without IPv6 stack still work via IPv4 / Relay.
-		if conn, err := net.ListenUDP("udp6", addr); err == nil {
+		var conn *net.UDPConn
+		// When a proxy TUN hijacks ::/0 and we have a Preferred physical global IPv6,
+		// bind directly to that IPv6 address + IPV6_UNICAST_IF so outbound 4-over-6 punches
+		// leave via the physical NIC with exact source IP & port consistency.
+		if uplink.V6ProxyTUN && uplink.V6IfIndex != 0 && uplink.V6IP != nil && (addr.IP == nil || addr.IP.IsUnspecified()) {
+			physAddr := &net.UDPAddr{IP: uplink.V6IP, Port: addr.Port}
+			if c, lErr := net.ListenUDP("udp6", physAddr); lErr == nil {
+				if bErr := bindUDPSocketToInterfaceV6(c, uplink.V6IfIndex); bErr == nil {
+					conn = c
+					mux.v6BoundIfIdx = uplink.V6IfIndex
+					mux.v6BypassedIf = uplink.V6IfName
+				} else {
+					_ = c.Close()
+				}
+			}
+		}
+		if conn == nil {
+			// IPv6 is best-effort: hosts without IPv6 stack still work via IPv4 / Relay.
+			if c, lErr := net.ListenUDP("udp6", addr); lErr == nil {
+				if uplink.V6ProxyTUN && uplink.V6IfIndex != 0 && (addr.IP == nil || addr.IP.IsUnspecified()) {
+					if bErr := bindUDPSocketToInterfaceV6(c, uplink.V6IfIndex); bErr == nil {
+						mux.v6BoundIfIdx = uplink.V6IfIndex
+						mux.v6BypassedIf = uplink.V6IfName
+					}
+				}
+				conn = c
+			}
+		}
+		if conn != nil {
 			_ = conn.SetReadBuffer(clientUDPSocketBufBytes)
 			_ = conn.SetWriteBuffer(clientUDPSocketBufBytes)
 			mux.v6Conn = conn
@@ -74,6 +119,37 @@ func ListenDualStack(v4Addr, v6Addr string) (*DualStackMux, error) {
 	}
 
 	return mux, nil
+}
+
+// BypassedInterfaces returns the physical interface names pinned for IPv4/IPv6 proxy TUN bypass.
+func (m *DualStackMux) BypassedInterfaces() (v4If, v6If string) {
+	m.v4SendMu.RLock()
+	v4If = m.v4BypassedIf
+	v6If = m.v6BypassedIf
+	m.v4SendMu.RUnlock()
+	return v4If, v6If
+}
+
+// ClearV4InterfaceBypass removes the IPv4 IP_UNICAST_IF pin so traffic falls back to the OS default route
+// (used automatically when the relay VPS is only reachable through the active proxy TUN).
+func (m *DualStackMux) ClearV4InterfaceBypass() error {
+	m.v4SendMu.Lock()
+	defer m.v4SendMu.Unlock()
+	if m.v4BoundIfIdx == 0 {
+		return nil
+	}
+	rawConn, ok := m.v4Conn.(*net.UDPConn)
+	if !ok || rawConn == nil {
+		m.v4BoundIfIdx = 0
+		m.v4BypassedIf = ""
+		return nil
+	}
+	err := bindUDPSocketToInterfaceV4(rawConn, 0)
+	if err == nil {
+		m.v4BoundIfIdx = 0
+		m.v4BypassedIf = ""
+	}
+	return err
 }
 
 // V4LocalAddr returns the bound IPv4 UDP address, if available.

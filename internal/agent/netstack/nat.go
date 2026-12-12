@@ -125,9 +125,23 @@ func NATTypeLabel(t protocol.NATType, stride int) string {
 // MeasureIPv4NAT probes primaryTarget and (when provided) secondaryTarget sequentially
 // from a single unbound udp4 socket to measure IPv4 UDP latency and classify NAT behavior.
 func MeasureIPv4NAT(ctx context.Context, primaryTarget, secondaryTarget string) (UDPMeasurement, protocol.NATType, int) {
-	p1Addr, err := net.ResolveUDPAddr("udp4", primaryTarget)
+	m, natType, stride, _ := MeasureIPv4NATWithUplink(ctx, primaryTarget, secondaryTarget, PhysicalUplink{})
+	return m, natType, stride
+}
+
+// MeasureIPv4NATWithUplink probes IPv4 latency and NAT behavior, bypassing a hijacking proxy TUN
+// via IP_UNICAST_IF when possible and gracefully falling back to the OS default route if needed.
+func MeasureIPv4NATWithUplink(ctx context.Context, primaryTarget, secondaryTarget string, uplink PhysicalUplink) (UDPMeasurement, protocol.NATType, int, bool) {
+	p1Addr, err := resolveUDPAddrForUplink(ctx, "udp4", primaryTarget, uplink)
 	if err != nil {
-		return UDPMeasurement{Err: err}, protocol.NATUnknown, 0
+		return UDPMeasurement{Err: err}, protocol.NATUnknown, 0, false
+	}
+
+	if !p1Addr.IP.IsLoopback() && uplink.V4ProxyTUN && uplink.V4IfIndex != 0 {
+		m, natType, stride, ok := measureIPv4NATOnInterface(ctx, p1Addr, secondaryTarget, uplink)
+		if ok && m.Err == nil {
+			return m, natType, stride, true
+		}
 	}
 
 	bindIP := net.IPv4zero
@@ -140,13 +154,86 @@ func MeasureIPv4NAT(ctx context.Context, primaryTarget, secondaryTarget string) 
 
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: bindIP, Port: 0})
 	if err != nil {
-		return UDPMeasurement{Err: err}, protocol.NATUnknown, 0
+		return UDPMeasurement{Err: err}, protocol.NATUnknown, 0, false
 	}
 	defer conn.Close()
 
 	local := conn.LocalAddr().(*net.UDPAddr).AddrPort()
 	local = netip.AddrPortFrom(local.Addr().Unmap().WithZone(""), local.Port())
+	m, natType, stride := measureIPv4NATWithConn(ctx, conn, p1Addr, secondaryTarget, local, uplink)
+	return m, natType, stride, false
+}
 
+// ProbeLocalIPv4NATWithSTUN classifies the host's IPv4 NAT behavior using two distinct public
+// STUN servers on a single physical udp4 socket. Used when the relay itself is IPv6-only or
+// unreachable over IPv4 so the user still sees their local IPv4 NAT type.
+func ProbeLocalIPv4NATWithSTUN(ctx context.Context, uplink PhysicalUplink) (protocol.NATType, int, netip.AddrPort) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		return protocol.NATUnknown, 0, netip.AddrPort{}
+	}
+	defer conn.Close()
+
+	if uplink.V4ProxyTUN && uplink.V4IfIndex != 0 {
+		_ = bindUDPSocketToInterfaceV4(conn, uplink.V4IfIndex)
+	}
+
+	local := conn.LocalAddr().(*net.UDPAddr).AddrPort()
+	local = netip.AddrPortFrom(local.Addr().Unmap().WithZone(""), local.Port())
+	if uplink.V4IP != nil && local.Addr().IsUnspecified() {
+		if ipAddr, ok := netip.AddrFromSlice(uplink.V4IP.To4()); ok {
+			local = netip.AddrPortFrom(ipAddr.Unmap(), local.Port())
+		}
+	}
+
+	var first netip.AddrPort
+	var firstServerIP net.IP
+	for _, srv := range defaultFallbackSTUNServers {
+		if ctx.Err() != nil {
+			return protocol.NATUnknown, 0, netip.AddrPort{}
+		}
+		ap, srvIP, err := probeSTUNOnConn(ctx, conn, srv, firstServerIP, uplink)
+		if err != nil || !ap.IsValid() || !ap.Addr().Is4() {
+			continue
+		}
+		if !first.IsValid() {
+			first = ap
+			firstServerIP = srvIP
+			obs1 := &net.UDPAddr{IP: net.IP(ap.Addr().AsSlice()), Port: int(ap.Port())}
+			if IsDirectPublicIPv4(net.IP(local.Addr().AsSlice()), local.Port(), obs1) {
+				return protocol.NATPublic, 0, ap
+			}
+			continue
+		}
+		natType, stride := ClassifyNAT(first.Port(), ap.Port())
+		return natType, stride, first
+	}
+	return protocol.NATUnknown, 0, first
+}
+
+func measureIPv4NATOnInterface(ctx context.Context, p1Addr *net.UDPAddr, secondaryTarget string, uplink PhysicalUplink) (UDPMeasurement, protocol.NATType, int, bool) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		return UDPMeasurement{}, protocol.NATUnknown, 0, false
+	}
+	defer conn.Close()
+
+	if err := bindUDPSocketToInterfaceV4(conn, uplink.V4IfIndex); err != nil {
+		return UDPMeasurement{}, protocol.NATUnknown, 0, false
+	}
+
+	local := conn.LocalAddr().(*net.UDPAddr).AddrPort()
+	local = netip.AddrPortFrom(local.Addr().Unmap().WithZone(""), local.Port())
+	if uplink.V4IP != nil {
+		if ipAddr, ok := netip.AddrFromSlice(uplink.V4IP.To4()); ok {
+			local = netip.AddrPortFrom(ipAddr.Unmap(), local.Port())
+		}
+	}
+	m, natType, stride := measureIPv4NATWithConn(ctx, conn, p1Addr, secondaryTarget, local, uplink)
+	return m, natType, stride, true
+}
+
+func measureIPv4NATWithConn(ctx context.Context, conn *net.UDPConn, p1Addr *net.UDPAddr, secondaryTarget string, local netip.AddrPort, uplink PhysicalUplink) (UDPMeasurement, protocol.NATType, int) {
 	m1 := echoOnceOnConn(ctx, conn, p1Addr, local)
 	if m1.Err != nil {
 		return m1, protocol.NATUnknown, 0
@@ -155,21 +242,26 @@ func MeasureIPv4NAT(ctx context.Context, primaryTarget, secondaryTarget string) 
 	if IsDirectPublicIPv4(net.IP(local.Addr().AsSlice()), local.Port(), obs1) {
 		return m1, protocol.NATPublic, 0
 	}
-	if secondaryTarget == "" {
-		return m1, protocol.NATUnknown, 0
+
+	if secondaryTarget != "" {
+		if p2Addr, err := resolveUDPAddrForUplink(ctx, "udp4", secondaryTarget, uplink); err == nil && !(p1Addr.IP.Equal(p2Addr.IP) && p1Addr.Port == p2Addr.Port) {
+			if m2 := echoOnceOnConn(ctx, conn, p2Addr, local); m2.Err == nil {
+				natType, stride := ClassifyNAT(m1.Observed.Port(), m2.Observed.Port())
+				return m1, natType, stride
+			}
+		}
 	}
 
-	p2Addr, err := net.ResolveUDPAddr("udp4", secondaryTarget)
-	if err != nil || (p1Addr.IP.Equal(p2Addr.IP) && p1Addr.Port == p2Addr.Port) {
-		return m1, protocol.NATUnknown, 0
+	// Fallback: when server Echo2 (UDP 3479) is disabled or blocked by VPS firewall,
+	// send a single RFC 5389 STUN Binding Request from this exact same udp4 socket
+	// to a secondary public STUN server to classify Cone vs Symmetric NAT.
+	if !p1Addr.IP.IsLoopback() {
+		if stunObs, ok := probeFallbackSTUNOnConn(ctx, conn, p1Addr.IP, uplink); ok {
+			natType, stride := ClassifyNAT(m1.Observed.Port(), stunObs.Port())
+			return m1, natType, stride
+		}
 	}
-
-	m2 := echoOnceOnConn(ctx, conn, p2Addr, local)
-	if m2.Err != nil {
-		return m1, protocol.NATUnknown, 0
-	}
-	natType, stride := ClassifyNAT(m1.Observed.Port(), m2.Observed.Port())
-	return m1, natType, stride
+	return m1, protocol.NATUnknown, 0
 }
 
 func echoOnceOnConn(ctx context.Context, conn *net.UDPConn, target *net.UDPAddr, local netip.AddrPort) UDPMeasurement {

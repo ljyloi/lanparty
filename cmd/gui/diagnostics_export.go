@@ -64,6 +64,11 @@ func (a *App) ExportDiagnostics(serverURL string, clientLogs []string) string {
 		b.WriteString("尚未运行网络体检\n")
 	} else {
 		fmt.Fprintf(&b, "体检时间: %s | 中继: %s\n", netCheckAt.Format("15:04:05"), emptyDash(netCheck.Relay))
+		if netCheck.ProxyTUNDetected {
+			fmt.Fprintf(&b, "代理 TUN: %s (bypassed=%t v4_if=%s v6_if=%s)\n",
+				emptyDash(netCheck.ProxyTUNName), netCheck.ProxyTUNBypassed,
+				emptyDash(netCheck.PhysicalV4If), emptyDash(netCheck.PhysicalV6If))
+		}
 		if netCheck.NATLabel != "" {
 			fmt.Fprintf(&b, "IPv4 NAT: %s (type=%s stride=%d)\n", netCheck.NATLabel, netCheck.NATType, netCheck.PortStride)
 		}

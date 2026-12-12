@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -45,6 +47,7 @@ type Agent struct {
 	onBindReady             func(bind *netstack.MagicBind)
 	onEngineReady           func(engine tunnel.Engine)
 	onSignalingReady        func(client *signaling.Client)
+	onLog                   func(tag, message string)
 }
 
 // Option customizes Agent behavior (primarily for testing or GUI callbacks).
@@ -135,6 +138,19 @@ func WithSignalingObserver(fn func(client *signaling.Client)) Option {
 	}
 }
 
+// WithOnLog registers a callback for structured agent lifecycle / probe / punch events.
+func WithOnLog(fn func(tag, message string)) Option {
+	return func(a *Agent) {
+		a.onLog = fn
+	}
+}
+
+func (a *Agent) emitLog(tag, format string, args ...any) {
+	if a.onLog != nil {
+		a.onLog(tag, fmt.Sprintf(format, args...))
+	}
+}
+
 // New creates a new client Agent instance.
 func New(cfg Config, opts ...Option) *Agent {
 	a := &Agent{
@@ -162,11 +178,31 @@ func (a *Agent) Run(ctx context.Context) error {
 		return fmt.Errorf("generate wireguard keypair: %w", err)
 	}
 
-	mux, err := netstack.ListenDualStack("0.0.0.0:0", "[::]:0")
+	var (
+		mux    *netstack.DualStackMux
+		uplink netstack.PhysicalUplink
+	)
+	if !isLoopbackEndpointConfig(a.cfg) {
+		uplink = netstack.DetectPhysicalUplink()
+		mux, err = netstack.ListenDualStackWithBypass("0.0.0.0:0", "[::]:0", uplink)
+	} else {
+		mux, err = netstack.ListenDualStack("0.0.0.0:0", "[::]:0")
+	}
 	if err != nil {
 		return fmt.Errorf("init dual-stack socket: %w", err)
 	}
 	defer mux.Close()
+	if uplink.HasProxyTUN() {
+		v4If, v6If := mux.BypassedInterfaces()
+		log.Printf("[agent] proxy TUN detected (%s); physical bypass v4=%q v6=%q", uplink.ProxyAdapterName(), v4If, v6If)
+		if v4If != "" || v6If != "" {
+			a.emitLog("net", "检测到代理 TUN (%s)，直连已绑定物理网卡绕过 (IPv4=%s, IPv6=%s)",
+				uplink.ProxyAdapterName(), fallbackDash(v4If), fallbackDash(v6If))
+		} else {
+			a.emitLog("net", "检测到代理 TUN (%s) 接管默认路由，若无法直连请为 LANParty 添加直连分流",
+				uplink.ProxyAdapterName())
+		}
+	}
 
 	bind := netstack.NewMagicBind(mux)
 	bind.SetDisableDirectPunch(a.cfg.DisableDirect)
@@ -279,6 +315,11 @@ func (a *Agent) Run(ctx context.Context) error {
 		log.Printf("[probe] discovered endpoints lan=%q v6=%q v4=%q nat=%s stride=%d relay=%v",
 			probeRes.Endpoints.LAN, probeRes.Endpoints.V6, probeRes.Endpoints.V4,
 			probeRes.Endpoints.NATType, probeRes.Endpoints.PortStride, probeRes.BestRelay)
+		a.emitLog("probe", "本机端点：LAN=%s · IPv6=%s · IPv4=%s · NAT=%s",
+			fallbackDash(probeRes.Endpoints.LAN),
+			fallbackDash(probeRes.Endpoints.V6),
+			fallbackDash(probeRes.Endpoints.V4),
+			formatNATShort(probeRes.Endpoints.NATType, probeRes.Endpoints.PortStride))
 	}
 	endpoints := probeRes.Endpoints
 
@@ -433,6 +474,8 @@ func (a *Agent) Run(ctx context.Context) error {
 			syncPeer(evt.Peer, false)
 			log.Printf("[agent] peer synced peer_id=%d ip=%s name=%s candidates=%v",
 				evt.Peer.PeerID, evt.Peer.VirtualIP, evt.Peer.PlayerName, evt.Peer.Candidates)
+			a.emitLog("peer", "节点 %s (%s) 候选端点：%s",
+				fallbackDash(evt.Peer.PlayerName), evt.Peer.VirtualIP, formatCandidatesLog(evt.Peer.Candidates))
 		},
 		OnPunchStart: func(evt protocol.PunchStartEvent) {
 			strat := string(evt.Strategy)
@@ -441,6 +484,8 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 			log.Printf("[punch] starting simultaneous punch target=%d strategy=%s peer_nat=%s peer_stride=%d local_stride=%d candidates=%v",
 				evt.TargetID, strat, evt.PeerNATType, evt.PeerPortStride, evt.LocalStride, evt.Candidates)
+			a.emitLog("punch", "并发打洞 peer=%d 策略=%s 候选=%s",
+				evt.TargetID, strat, formatCandidatesLog(evt.Candidates))
 			bind.StartPunchWithPlan(runCtx, netstack.PunchPlan{
 				PeerID:         evt.TargetID,
 				Candidates:     evt.Candidates,
@@ -622,6 +667,45 @@ func isPermanentJoinError(err error) bool {
 	default:
 		return false
 	}
+}
+
+func isLoopbackEndpointConfig(cfg Config) bool {
+	if cfg.RelayAddr != "" {
+		return netstack.IsLoopbackTarget(cfg.RelayAddr)
+	}
+	if u, err := url.Parse(strings.TrimSpace(cfg.ServerURL)); err == nil && u.Host != "" {
+		return netstack.IsLoopbackTarget(u.Host)
+	}
+	return false
+}
+
+func fallbackDash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "-"
+	}
+	return s
+}
+
+func formatNATShort(t protocol.NATType, stride int) string {
+	switch t {
+	case protocol.NATPublic:
+		return "公网IPv4"
+	case protocol.NATCone:
+		return "Cone"
+	case protocol.NATSymmetricSeq:
+		return fmt.Sprintf("对称(%+d)", stride)
+	case protocol.NATSymmetricRand:
+		return "随机对称"
+	default:
+		return "未测"
+	}
+}
+
+func formatCandidatesLog(cands []string) string {
+	if len(cands) == 0 {
+		return "无"
+	}
+	return strings.Join(cands, ", ")
 }
 
 func applyPeer(engine tunnel.Engine, localRole protocol.Role, subnetCIDR string, p protocol.PeerInfo) error {

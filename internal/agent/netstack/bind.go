@@ -385,11 +385,11 @@ func (b *MagicBind) probeEndpointsWithRelayLocked(ctx context.Context, probeTarg
 	}()
 
 	var v4Target, v6Target *net.UDPAddr
-	if a, err := net.ResolveUDPAddr("udp4", probeTarget); err == nil && b.mux.V4LocalAddr() != nil {
+	if a, err := resolveUDPAddrForUplink(ctx, "udp4", probeTarget, b.mux.uplink); err == nil && b.mux.V4LocalAddr() != nil {
 		v4Target = a
 		result.V4Relay = a
 	}
-	if a, err := net.ResolveUDPAddr("udp6", probeTarget); err == nil && b.mux.V6LocalAddr() != nil {
+	if a, err := resolveUDPAddrForUplink(ctx, "udp6", probeTarget, b.mux.uplink); err == nil && b.mux.V6LocalAddr() != nil {
 		v6Target = a
 		result.V6Relay = a
 	}
@@ -431,7 +431,9 @@ func (b *MagicBind) probeEndpointsWithRelayLocked(ctx context.Context, probeTarg
 			v6Local := b.mux.V6LocalAddr()
 			isLoopbackOnly := v4Target != nil && v4Target.IP.IsLoopback() && v6Target == nil
 			if v6Local != nil && v6Local.Port > 0 && !isLoopbackOnly {
-				if localV6 := discoverGlobalIPv6AddrFn(v6Local.Port); localV6 != "" {
+				if v6Local.IP != nil && isUsableGlobalIPv6(v6Local.IP) {
+					result.Endpoints.V6 = net.JoinHostPort(v6Local.IP.String(), strconv.Itoa(v6Local.Port))
+				} else if localV6 := discoverGlobalIPv6AddrFn(v6Local.Port); localV6 != "" {
 					result.Endpoints.V6 = localV6
 				}
 			}
@@ -444,6 +446,7 @@ func (b *MagicBind) probeEndpointsWithRelayLocked(ctx context.Context, probeTarg
 		return result
 	}
 
+	retriedWithoutV4Bypass := false
 	for {
 		if (!wantV4 || result.Endpoints.V4 != "") && (!wantV6 || result.Endpoints.V6 != "") {
 			return finalize()
@@ -452,6 +455,16 @@ func (b *MagicBind) probeEndpointsWithRelayLocked(ctx context.Context, probeTarg
 		case <-ctx.Done():
 			return finalize()
 		case <-timer.C:
+			// If IPv4 Echo timed out while bypassing a proxy TUN, fall back once to the OS
+			// default route so relays only reachable via proxy still work cleanly.
+			if wantV4 && result.Endpoints.V4 == "" && !retriedWithoutV4Bypass && b.mux.v4BoundIfIdx != 0 {
+				retriedWithoutV4Bypass = true
+				_ = b.mux.ClearV4InterfaceBypass()
+				sentV4 = time.Time{}
+				sendProbes()
+				timer.Reset(750 * time.Millisecond)
+				continue
+			}
 			return finalize()
 		case <-retryTicker.C:
 			sendProbes()
@@ -505,16 +518,6 @@ func (b *MagicBind) ProbeEndpointsWithEcho2(ctx context.Context, relayTarget, ec
 		result.Endpoints.PortStride = 0
 		return result
 	}
-	if echo2Target == "" {
-		return result
-	}
-	echo2Addr, err := net.ResolveUDPAddr("udp4", echo2Target)
-	if err != nil {
-		return result
-	}
-	if result.V4Relay != nil && result.V4Relay.IP.Equal(echo2Addr.IP) && result.V4Relay.Port == echo2Addr.Port {
-		return result
-	}
 
 	echoCh := make(chan echoResult, 8)
 	b.echoMu.Lock()
@@ -528,39 +531,95 @@ func (b *MagicBind) ProbeEndpointsWithEcho2(ctx context.Context, relayTarget, ec
 		b.echoMu.Unlock()
 	}()
 
-	echoPkt := []byte{protocol.CustomMagic, protocol.FrameEchoReq}
-	_ = b.mux.SendTo(echo2Addr, echoPkt)
-
-	retryTicker := time.NewTicker(150 * time.Millisecond)
-	defer retryTicker.Stop()
-	timer := time.NewTimer(600 * time.Millisecond)
-	defer timer.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return result
-		case <-timer.C:
-			return result
-		case <-retryTicker.C:
+	// 1. Primary path: probe server's secondary Echo2 port (UDP 3479) on the exact same udp4 socket.
+	if echo2Target != "" {
+		if echo2Addr, err := resolveUDPAddrForUplink(ctx, "udp4", echo2Target, b.mux.uplink); err == nil &&
+			!(result.V4Relay != nil && result.V4Relay.IP.Equal(echo2Addr.IP) && result.V4Relay.Port == echo2Addr.Port) {
+			echoPkt := []byte{protocol.CustomMagic, protocol.FrameEchoReq}
 			_ = b.mux.SendTo(echo2Addr, echoPkt)
-		case res := <-echoCh:
-			if res.fromV6 || !sameUDPAddr(res.src, echo2Addr) {
-				continue
+
+			retryTicker := time.NewTicker(150 * time.Millisecond)
+			timer := time.NewTimer(600 * time.Millisecond)
+			doneEcho2 := false
+			for !doneEcho2 {
+				select {
+				case <-ctx.Done():
+					retryTicker.Stop()
+					timer.Stop()
+					return result
+				case <-timer.C:
+					doneEcho2 = true
+				case <-retryTicker.C:
+					_ = b.mux.SendTo(echo2Addr, echoPkt)
+				case res := <-echoCh:
+					if res.fromV6 || !sameUDPAddr(res.src, echo2Addr) {
+						continue
+					}
+					p2Addr, err := ParseUDPAddr(res.observed)
+					if err != nil || p2Addr.Port <= 0 {
+						continue
+					}
+					retryTicker.Stop()
+					timer.Stop()
+					natType, stride := ClassifyNAT(uint16(p1Addr.Port), uint16(p2Addr.Port))
+					result.Endpoints.NATType = natType
+					result.Endpoints.PortStride = stride
+					// Update V4 to the most recently observed port so symmetric port prediction
+					// starts from the latest allocated port immediately prior to punching.
+					result.Endpoints.V4 = res.observed
+					return result
+				}
 			}
-			p2Addr, err := ParseUDPAddr(res.observed)
-			if err != nil || p2Addr.Port <= 0 {
-				continue
-			}
-			natType, stride := ClassifyNAT(uint16(p1Addr.Port), uint16(p2Addr.Port))
-			result.Endpoints.NATType = natType
-			result.Endpoints.PortStride = stride
-			// Update V4 to the most recently observed port so symmetric port prediction
-			// starts from the latest allocated port immediately prior to punching.
-			result.Endpoints.V4 = res.observed
-			return result
+			retryTicker.Stop()
+			timer.Stop()
 		}
 	}
+
+	// 2. Fallback: when server Echo2 is unavailable or blocked, probe a public RFC 5389 STUN
+	// server from this exact same udp4 socket to classify Cone vs Symmetric NAT.
+	if result.V4Relay != nil && !result.V4Relay.IP.IsLoopback() {
+		for _, srv := range defaultFallbackSTUNServers {
+			if ctx.Err() != nil {
+				return result
+			}
+			stunAddr, err := resolveUDPAddrForUplink(ctx, "udp4", srv, b.mux.uplink)
+			if err != nil || stunAddr.IP.Equal(result.V4Relay.IP) {
+				continue
+			}
+			req, _ := buildSTUNBindingRequest()
+			if err := b.mux.SendTo(stunAddr, req); err != nil {
+				continue
+			}
+			timer := time.NewTimer(550 * time.Millisecond)
+			matched := false
+			for !matched {
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return result
+				case <-timer.C:
+					matched = true
+				case res := <-echoCh:
+					if res.fromV6 || !sameUDPAddr(res.src, stunAddr) {
+						continue
+					}
+					p2Addr, err := ParseUDPAddr(res.observed)
+					if err != nil || p2Addr.Port <= 0 {
+						continue
+					}
+					timer.Stop()
+					natType, stride := ClassifyNAT(uint16(p1Addr.Port), uint16(p2Addr.Port))
+					result.Endpoints.NATType = natType
+					result.Endpoints.PortStride = stride
+					result.Endpoints.V4 = res.observed
+					return result
+				}
+			}
+			timer.Stop()
+		}
+	}
+
+	return result
 }
 
 // ResolveBestRelay resolves relayTarget across IPv4 and IPv6. When both address families
@@ -570,10 +629,10 @@ func (b *MagicBind) ResolveBestRelay(ctx context.Context, relayTarget string) (*
 		return nil, errors.New("empty relay address")
 	}
 	var v4Target, v6Target *net.UDPAddr
-	if a, err := net.ResolveUDPAddr("udp4", relayTarget); err == nil && b.mux.V4LocalAddr() != nil {
+	if a, err := resolveUDPAddrForUplink(ctx, "udp4", relayTarget, b.mux.uplink); err == nil && b.mux.V4LocalAddr() != nil {
 		v4Target = a
 	}
-	if a, err := net.ResolveUDPAddr("udp6", relayTarget); err == nil && b.mux.V6LocalAddr() != nil {
+	if a, err := resolveUDPAddrForUplink(ctx, "udp6", relayTarget, b.mux.uplink); err == nil && b.mux.V6LocalAddr() != nil {
 		v6Target = a
 	}
 	if v4Target != nil && v6Target != nil {
@@ -935,6 +994,26 @@ func (b *MagicBind) handlePacket(kind protocol.PacketKind, src *net.UDPAddr, pay
 			}:
 			default:
 			}
+		}
+
+	case protocol.PacketSTUN:
+		b.echoMu.Lock()
+		ch := b.echoCh
+		b.echoMu.Unlock()
+		if ch == nil {
+			return
+		}
+		ap, err := parseSTUNBindingResponse(payload, nil)
+		if err != nil || !ap.IsValid() {
+			return
+		}
+		select {
+		case ch <- echoResult{
+			fromV6:   src != nil && src.IP.To4() == nil,
+			src:      cloneUDPAddr(src),
+			observed: ap.String(),
+		}:
+		default:
 		}
 
 	case protocol.PacketPunchPing:

@@ -7,11 +7,13 @@ function backend() {
 }
 
 function value(id) {
-  return $(id).value.trim();
+  const el = $(id);
+  return el ? el.value.trim() : '';
 }
 
 function rawValue(id) {
-  return $(id).value;
+  const el = $(id);
+  return el ? el.value : '';
 }
 
 function errorText(err) {
@@ -24,6 +26,7 @@ function errorText(err) {
 let toastTimer = null;
 function toast(message, ok) {
   const el = $('toast');
+  if (!el) return;
   el.textContent = message;
   el.classList.toggle('ok', !!ok);
   el.hidden = false;
@@ -61,37 +64,60 @@ async function copyText(text, label, customToast) {
 
 function addLog(tag, message) {
   const log = $('eventLog');
-  const li = document.createElement('li');
-
   const tsText = new Date().toLocaleTimeString('en-GB', { hour12: false });
-  const ts = document.createElement('span');
-  ts.className = 'ts';
-  ts.textContent = tsText;
-
-  const badge = document.createElement('span');
   const kind = (tag || 'sys').toLowerCase();
-  badge.className = 'tag ' + kind;
-  badge.textContent = '[' + kind.toUpperCase() + ']';
 
-  const body = document.createElement('span');
-  body.textContent = message;
+  if (log) {
+    const li = document.createElement('li');
 
-  li.appendChild(ts);
-  li.appendChild(badge);
-  li.appendChild(body);
-  log.prepend(li);
-  while (log.children.length > 100) {
-    log.removeChild(log.lastChild);
+    const ts = document.createElement('span');
+    ts.className = 'ts';
+    ts.textContent = tsText;
+
+    const badge = document.createElement('span');
+    badge.className = 'tag ' + kind;
+    badge.textContent = '[' + kind.toUpperCase() + ']';
+
+    const body = document.createElement('span');
+    body.textContent = message;
+
+    li.appendChild(ts);
+    li.appendChild(badge);
+    li.appendChild(body);
+    log.prepend(li);
+    while (log.children.length > 120) {
+      log.removeChild(log.lastChild);
+    }
   }
 
   eventLogEntries.unshift(tsText + ' [' + kind.toUpperCase() + '] ' + message);
-  if (eventLogEntries.length > 100) {
-    eventLogEntries.length = 100;
+  if (eventLogEntries.length > 120) {
+    eventLogEntries.length = 120;
+  }
+  const latest = $('eventLogLatest');
+  if (latest) {
+    const summary = '[' + kind.toUpperCase() + '] ' + message;
+    latest.textContent = summary;
+    latest.title = tsText + ' ' + summary;
   }
 }
 
-/* Theme management: dark / light / auto */
+let eventLogExpanded = false;
+let eventLogUserToggled = false;
+function setEventLogExpanded(expanded) {
+  eventLogExpanded = !!expanded;
+  const panel = $('eventLogPanel');
+  const list = $('eventLog');
+  const btn = $('toggleEventLog');
+  if (panel) panel.classList.toggle('collapsed', !eventLogExpanded);
+  if (list) list.hidden = !eventLogExpanded;
+  if (btn) btn.textContent = eventLogExpanded ? '收起' : '展开';
+}
+
+/* Theme management: dark / light / auto (1-click icon cycle) */
 const themeMedia = window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)') : null;
+const themeOrder = ['dark', 'light', 'auto'];
+const themeLabels = { dark: '深色主题', light: '浅色主题', auto: '跟随系统' };
 let themePreference = 'auto';
 
 function resolveTheme(pref) {
@@ -100,12 +126,21 @@ function resolveTheme(pref) {
 }
 
 function applyTheme(pref) {
-  themePreference = pref || 'auto';
+  themePreference = themeLabels[pref] ? pref : 'auto';
   const actual = resolveTheme(themePreference);
   document.documentElement.setAttribute('data-theme', actual);
-  document.querySelectorAll('[data-theme-choice]').forEach(function (btn) {
-    btn.classList.toggle('active', btn.dataset.themeChoice === themePreference);
-  });
+
+  if ($('themeIconDark')) $('themeIconDark').hidden = (themePreference !== 'dark');
+  if ($('themeIconLight')) $('themeIconLight').hidden = (themePreference !== 'light');
+  if ($('themeIconAuto')) $('themeIconAuto').hidden = (themePreference !== 'auto');
+
+  const btn = $('themeToggleBtn');
+  if (btn) {
+    const next = themeOrder[(themeOrder.indexOf(themePreference) + 1) % themeOrder.length];
+    const tip = '当前：' + themeLabels[themePreference] + '（点击切换至' + themeLabels[next] + '）';
+    btn.title = tip;
+    btn.setAttribute('aria-label', tip);
+  }
   try {
     localStorage.setItem('lanparty.theme', themePreference);
   } catch (_) {}
@@ -118,11 +153,14 @@ function initTheme() {
     saved = localStorage.getItem('lanparty.theme') || 'auto';
   } catch (_) {}
   applyTheme(saved);
-  document.querySelectorAll('[data-theme-choice]').forEach(function (btn) {
+  const btn = $('themeToggleBtn');
+  if (btn) {
     btn.addEventListener('click', function () {
-      applyTheme(btn.dataset.themeChoice);
+      const next = themeOrder[(themeOrder.indexOf(themePreference) + 1) % themeOrder.length];
+      applyTheme(next);
+      toast('已切换至' + themeLabels[next], true);
     });
-  });
+  }
   if (themeMedia && themeMedia.addEventListener) {
     themeMedia.addEventListener('change', function () {
       if (themePreference === 'auto') applyTheme('auto');
@@ -130,47 +168,75 @@ function initTheme() {
   }
 }
 
-/* Navigation & mode switching */
-const viewMeta = {
-  session: {
-    title: '联机工作台',
-    subtitle: '星型 Hub-and-Spoke 虚拟局域网 · 实时路径与拓扑遥测'
-  },
-  lobby: {
-    title: '游戏大厅',
-    subtitle: '查看当前在线房间，一键填入房间号加入开黑'
-  },
-  diagnostics: {
-    title: '网络体检',
-    subtitle: '双栈 UDP Echo 探测，判断最适合担任房主的玩家'
-  },
-  settings: {
-    title: '节点设置',
-    subtitle: '信令服务器、群密钥、玩家昵称与运行环境自检'
-  }
+/* Navigation & view state */
+let activeView = 'session';
+let currentMembers = [];
+let currentStatus = {};
+let signalingProbeState = {
+  checking: false,
+  connected: false,
+  unconfigured: false,
+  disconnectedByUser: false,
+  latencyMs: 0,
+  serverUrl: '',
+  error: ''
 };
+let signalingReqSeq = 0;
+let lastNetworkResult = null;
+let cachedRooms = [];
+let pendingPasswordRoom = null;
 
-function switchView(name) {
-  Object.keys(viewMeta).forEach(function (key) {
-    const el = $('view-' + key);
-    if (el) el.hidden = (key !== name);
-  });
-  document.querySelectorAll('.nav-item[data-view]').forEach(function (btn) {
-    btn.classList.toggle('active', btn.dataset.view === name);
-  });
-  const meta = viewMeta[name] || viewMeta.session;
+function getViewMeta(name) {
+  if (name === 'session') {
+    if (currentStatus && currentStatus.running) {
+      const code = currentStatus.room_code ? (' #' + currentStatus.room_code) : '';
+      return {
+        title: '房间' + code + ' · 联机工作台',
+        subtitle: '星型 Hub-and-Spoke 虚拟局域网 · 实时路径与拓扑遥测'
+      };
+    }
+    return {
+      title: '联机大厅',
+      subtitle: '自动连接信令并检测本机网络 · 大厅内创建或加入房间后建立虚拟局域网'
+    };
+  }
+  return {
+    title: '网络体检',
+    subtitle: '双栈 UDP Echo / STUN 探测、代理 TUN 绕过与运行环境自检'
+  };
+}
+
+function updateTopHeading() {
+  const meta = getViewMeta(activeView);
   $('viewHeading').textContent = meta.title;
   $('viewSubtitle').textContent = meta.subtitle;
 }
 
-function setConnectMode(mode) {
-  const isHost = mode !== 'guest';
-  $('modeHost').classList.toggle('active', isHost);
-  $('modeHost').setAttribute('aria-selected', String(isHost));
-  $('modeGuest').classList.toggle('active', !isHost);
-  $('modeGuest').setAttribute('aria-selected', String(!isHost));
-  $('hostFormWrap').hidden = !isHost;
-  $('guestFormWrap').hidden = isHost;
+function switchView(name) {
+  activeView = (name === 'diagnostics') ? 'diagnostics' : 'session';
+  ['session', 'diagnostics'].forEach(function (key) {
+    const el = $('view-' + key);
+    if (el) el.hidden = (key !== activeView);
+  });
+  document.querySelectorAll('.nav-item[data-view]').forEach(function (btn) {
+    btn.classList.toggle('active', btn.dataset.view === activeView);
+  });
+  updateTopHeading();
+}
+
+function showSettingsModal() {
+  const modal = $('settingsModal');
+  if (!modal) return;
+  renderServerProfiles();
+  modal.hidden = false;
+  if ($('serverUrl') && !$('serverUrl').value.trim()) {
+    setTimeout(function () { $('serverUrl').focus(); }, 30);
+  }
+}
+
+function hideSettingsModal() {
+  const modal = $('settingsModal');
+  if (modal) modal.hidden = true;
 }
 
 function portValue(id) {
@@ -199,6 +265,16 @@ function cell(row, text, cls) {
   if (cls) td.className = cls;
   row.appendChild(td);
   return td;
+}
+
+function displayServerHost(urlStr) {
+  if (!urlStr) return '-';
+  try {
+    const u = new URL(urlStr);
+    return u.host || urlStr;
+  } catch (_) {
+    return urlStr;
+  }
 }
 
 /* Preflight checks & version status */
@@ -256,7 +332,7 @@ function renderPreflightTable(res) {
     tag.textContent = r[1];
     td.appendChild(tag);
     tr.appendChild(td);
-    cell(tr, r[2], 'muted');
+    cell(tr, r[2], 'muted wrap-cell');
     tbody.appendChild(tr);
   });
 }
@@ -283,9 +359,6 @@ async function refreshPreflight() {
 }
 
 /* Hub-and-Spoke SVG Topology Visualizer */
-let currentMembers = [];
-let currentStatus = {};
-
 function svgEl(tag, attrs) {
   const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
   if (attrs) {
@@ -332,7 +405,7 @@ function renderTopology(members) {
     t1.textContent = 'HUB';
     svg.appendChild(t1);
     const t2 = svgEl('text', { x: cx, y: cy + 82, 'text-anchor': 'middle', fill: cMuted, 'font-size': 12 });
-    t2.textContent = '未加入房间 · 待机中';
+    t2.textContent = '等待成员加入...';
     svg.appendChild(t2);
     return;
   }
@@ -350,7 +423,6 @@ function renderTopology(members) {
     };
   });
 
-  // Draw edges from Hub to every Spoke
   nodes.forEach(function (n) {
     const m = n.member;
     let edgeTier = m.path_tier;
@@ -387,7 +459,6 @@ function renderTopology(members) {
     }
   });
 
-  // Draw Center Hub node
   svg.appendChild(svgEl('circle', {
     cx: cx, cy: cy, r: 24,
     fill: cSurface,
@@ -417,7 +488,6 @@ function renderTopology(members) {
     svg.appendChild(hubNat);
   }
 
-  // Draw Spoke nodes
   nodes.forEach(function (n) {
     const m = n.member;
     const dotColor = m.online ? (m.is_self ? cAccent : cOk) : cWarn;
@@ -504,12 +574,30 @@ async function pingVirtualTarget(targetIP, label) {
   }
 }
 
+function updateNavSessionBadge() {
+  const running = !!(currentStatus && currentStatus.running);
+  const label = $('navSessionLabel');
+  const count = $('navSessionCount');
+  if (label) {
+    label.textContent = running ? '当前房间' : '联机大厅';
+  }
+  if (count) {
+    if (running) {
+      count.textContent = String(currentMembers.length);
+    } else if (signalingProbeState.connected) {
+      count.textContent = String(cachedRooms.length);
+    } else {
+      count.textContent = '-';
+    }
+  }
+}
+
 function renderMembers(members) {
   currentMembers = members || [];
   renderTopology(currentMembers);
+  updateNavSessionBadge();
 
   const onlineCount = currentMembers.filter(function (m) { return m.online; }).length;
-  $('navMemberCount').textContent = String(currentMembers.length);
   $('memberSummary').textContent = onlineCount + '/' + currentMembers.length + ' ONLINE';
 
   let totalTxBps = 0;
@@ -529,7 +617,7 @@ function renderMembers(members) {
   tbody.textContent = '';
   if (!currentMembers.length) {
     const empty = document.createElement('tr');
-    const td = cell(empty, '加入或创建房间后显示在线成员、网络类型与实时链路', 'muted');
+    const td = cell(empty, '正在同步房间成员、网络类型与实时链路...', 'muted');
     td.colSpan = 7;
     tbody.appendChild(empty);
     return;
@@ -614,12 +702,529 @@ function renderMembers(members) {
   });
 }
 
-/* Lobby list + client-side filtering */
-let cachedRooms = [];
+/* Network diagnostics rendering (shared between Lobby overview strip & Dual-Stack Cards) */
+function setMetricTone(el, tone) {
+  if (!el) return;
+  el.classList.remove('tone-ok', 'tone-v6', 'tone-warn', 'tone-err');
+  if (tone) el.classList.add(tone);
+}
 
-function renderRooms() {
+function setDiagTag(el, text, tier) {
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'path-tag ' + (tier || 'self');
+}
+
+function setDiagRTT(el, m) {
+  if (!el) return;
+  if (m && m.reachable) {
+    const cls = m.rtt_ms < 25 ? 'rtt-good' : (m.rtt_ms < 60 ? 'rtt-mid' : 'rtt-slow');
+    el.textContent = m.rtt_ms.toFixed(1) + ' ms';
+    el.className = 'mono diag-rtt ' + cls;
+  } else {
+    el.textContent = '-';
+    el.className = 'mono diag-rtt muted';
+  }
+}
+
+function computePunchReadiness(result) {
+  if (!result) return { label: '待探测', tier: 'self', tone: '' };
+  const v6Reachable = !!(result.ipv6 && result.ipv6.reachable);
+  const hasLocalV6 = !!(result.ipv6 && result.ipv6.local && result.ipv6.local !== '-');
+  const hasV6 = v6Reachable || hasLocalV6;
+  const nat = result.nat_type || '';
+  if (hasV6 && (nat === 'public' || nat === 'cone')) {
+    return { label: '极佳 · 双栈直连打洞', tier: 'lan', tone: 'tone-ok' };
+  }
+  if (v6Reachable) {
+    return { label: '极佳 · IPv6 直连就绪', tier: 'v6', tone: 'tone-v6' };
+  }
+  if (nat === 'public' || nat === 'cone') {
+    return { label: hasV6 ? '良好 · IPv6 + Cone' : '良好 · IPv4 可常规打洞', tier: 'v4', tone: 'tone-ok' };
+  }
+  if (nat === 'symmetric_seq') {
+    return { label: hasV6 ? '良好 · IPv6 + 线性对称' : '中等 · 预测/反对角打洞', tier: hasV6 ? 'v6' : 'relay', tone: hasV6 ? 'tone-v6' : 'tone-warn' };
+  }
+  if (nat === 'symmetric_rand') {
+    return { label: hasV6 ? '良好 · IPv6 + 随机对称' : '受限 · 生日悖论 / 中继', tier: hasV6 ? 'v6' : 'relay', tone: hasV6 ? 'tone-v6' : 'tone-warn' };
+  }
+  if (hasLocalV6 || (result.ipv4 && result.ipv4.reachable)) {
+    return { label: '可用 · 等待进一步确认', tier: 'v4', tone: 'tone-v6' };
+  }
+  return { label: '受限 · 中继不可达', tier: 'relay', tone: 'tone-err' };
+}
+
+function resetDiagnosticsCards(message) {
+  setDiagTag($('diagReadinessPill'), '未探测', 'self');
+  if ($('diagRelayMeta')) $('diagRelayMeta').textContent = '中继：-';
+  if ($('netSummary')) $('netSummary').textContent = message || '连接信令节点后将自动进行双栈网络体检。';
+  if ($('proxyBypassNotice')) $('proxyBypassNotice').hidden = true;
+
+  setDiagTag($('diagV4Status'), '未探测', 'self');
+  setDiagRTT($('diagV4RTT'), null);
+  if ($('diagV4NAT')) $('diagV4NAT').textContent = '-';
+  if ($('diagV4Local')) $('diagV4Local').textContent = '-';
+  if ($('diagV4Observed')) $('diagV4Observed').textContent = '-';
+  if ($('diagV4Result')) $('diagV4Result').textContent = message || '等待探测';
+
+  setDiagTag($('diagV6Status'), '未探测', 'self');
+  setDiagRTT($('diagV6RTT'), null);
+  if ($('diagV6Cap')) $('diagV6Cap').textContent = '-';
+  if ($('diagV6Local')) $('diagV6Local').textContent = '-';
+  if ($('diagV6Observed')) $('diagV6Observed').textContent = '-';
+  if ($('diagV6Result')) $('diagV6Result').textContent = message || '等待探测';
+}
+
+function summarizeLocalNetwork(result) {
+  if (!result) {
+    return { badge: '未检测', sub: '连接信令节点后自动检测本机 IPv6 与 NAT', rtt: '-', advice: '等待网络体检结果', tone: '' };
+  }
+  const hasV6 = !!(result.ipv6 && (result.ipv6.reachable || (result.ipv6.local && result.ipv6.local !== '-')));
+  const natShort = (function () {
+    switch (result.nat_type) {
+      case 'public': return '公网 IPv4';
+      case 'cone': return 'Cone NAT';
+      case 'symmetric_seq': return '对称 NAT ' + (result.port_stride >= 0 ? '+' : '') + result.port_stride;
+      case 'symmetric_rand': return '随机对称 NAT';
+      default: return (result.ipv4 && result.ipv4.reachable) ? 'IPv4 可达' : 'IPv4 不可达';
+    }
+  })();
+
+  const badge = hasV6 ? ('IPv6 · ' + natShort) : ('IPv4 · ' + natShort);
+  const punchHint = (function () {
+    switch (result.nat_type) {
+      case 'public': return 'IPv4 无 NAT 直连';
+      case 'cone': return 'IPv4 可常规打洞';
+      case 'symmetric_seq': return 'IPv4 预测/反对角打洞';
+      case 'symmetric_rand': return 'IPv4 生日悖论打洞';
+      default: return '';
+    }
+  })();
+  const subParts = [];
+  if (punchHint) subParts.push(punchHint);
+  if (result.proxy_tun_detected) {
+    const pName = result.proxy_tun_name || 'Proxy TUN';
+    if (result.proxy_tun_bypassed) {
+      const phys = result.physical_v6_if || result.physical_v4_if || '物理网卡';
+      subParts.push('已绕过 ' + pName + ' → ' + phys);
+    } else {
+      subParts.push('检测到 ' + pName + ' 接管路由');
+    }
+  }
+  if (!subParts.length && hasV6 && result.ipv6 && result.ipv6.local && result.ipv6.local !== '-') {
+    subParts.push('v6 ' + result.ipv6.local);
+  }
+  const sub = subParts.length ? subParts.join(' · ') : (result.nat_label || '双栈探测完成');
+
+  let rttText = '-';
+  if (result.ipv6 && result.ipv6.reachable) {
+    rttText = result.ipv6.rtt_ms.toFixed(1) + ' ms (v6)';
+  } else if (result.ipv4 && result.ipv4.reachable) {
+    rttText = result.ipv4.rtt_ms.toFixed(1) + ' ms (v4)';
+  } else {
+    rttText = 'UDP 不可达';
+  }
+  const advice = (result.relay ? (result.relay + ' · ') : '') + (result.preference || '');
+  const readiness = computePunchReadiness(result);
+  return { badge: badge, sub: sub, rtt: rttText, advice: advice, tone: readiness.tone };
+}
+
+function renderNetworkResult(result) {
+  lastNetworkResult = result;
+  const proxyNotice = $('proxyBypassNotice');
+
+  if (result) {
+    const readiness = computePunchReadiness(result);
+    setDiagTag($('diagReadinessPill'), readiness.label, readiness.tier);
+    if ($('diagRelayMeta')) $('diagRelayMeta').textContent = '中继：' + (result.relay || '-');
+
+    const natText = result.nat_label ? (' · NAT: ' + result.nat_label) : '';
+    if ($('netSummary')) {
+      $('netSummary').textContent = (result.preference || '双栈网络探测完成') + (natText ? '' : '');
+    }
+    if (proxyNotice) {
+      if (result.proxy_tun_detected) {
+        const pName = result.proxy_tun_name || '代理 TUN';
+        const phys = result.physical_v6_if || result.physical_v4_if || '物理网卡';
+        proxyNotice.textContent = result.proxy_tun_bypassed
+          ? ('检测到系统代理 TUN（' + pName + '）接管默认路由：LANParty 已自动绑定物理网卡（' + phys + '）绕过 TUN 进行直连探测与 4-over-6 打洞。')
+          : ('检测到系统代理 TUN（' + pName + '）接管默认路由：建议在代理软件中为 LANParty 添加直连规则以提高 P2P 直连率。');
+        proxyNotice.hidden = false;
+      } else {
+        proxyNotice.hidden = true;
+      }
+    }
+
+    // Populate IPv4 Card
+    const v4 = result.ipv4 || {};
+    if (v4.reachable) {
+      setDiagTag($('diagV4Status'), 'UDP 可达', 'lan');
+    } else if (result.nat_label) {
+      setDiagTag($('diagV4Status'), 'STUN 已识别', 'v4');
+    } else {
+      setDiagTag($('diagV4Status'), '超时 / 不可达', 'relay');
+    }
+    setDiagRTT($('diagV4RTT'), v4);
+    if ($('diagV4NAT')) $('diagV4NAT').textContent = result.nat_label || '未检出';
+    if ($('diagV4Local')) $('diagV4Local').textContent = v4.local || '-';
+    if ($('diagV4Observed')) $('diagV4Observed').textContent = v4.observed || '-';
+    if ($('diagV4Result')) {
+      $('diagV4Result').textContent = v4.error ? (v4.result + '：' + v4.error) : (v4.result || '-');
+    }
+
+    // Populate IPv6 Card
+    const v6 = result.ipv6 || {};
+    const hasLocalV6 = !!(v6.local && v6.local !== '-');
+    if (v6.reachable) {
+      setDiagTag($('diagV6Status'), '原生可达', 'v6');
+      if ($('diagV6Cap')) $('diagV6Cap').textContent = '支持原生 4-over-6 直连与双栈中继';
+    } else if (hasLocalV6) {
+      setDiagTag($('diagV6Status'), '本机公网 IPv6 就绪', 'v6');
+      if ($('diagV6Cap')) $('diagV6Cap').textContent = '中继无 IPv6，但本机已发现 Preferred 公网 IPv6，双栈好友间自动直连';
+    } else {
+      setDiagTag($('diagV6Status'), '无可用公网 IPv6', 'self');
+      if ($('diagV6Cap')) $('diagV6Cap').textContent = '未检测到可用公网 IPv6，将使用 IPv4 打洞或中继';
+    }
+    setDiagRTT($('diagV6RTT'), v6);
+    if ($('diagV6Local')) $('diagV6Local').textContent = v6.local || '-';
+    if ($('diagV6Observed')) $('diagV6Observed').textContent = v6.observed || '-';
+    if ($('diagV6Result')) {
+      $('diagV6Result').textContent = v6.error ? (v6.result + '：' + v6.error) : (v6.result || '-');
+    }
+  }
+
+  const brief = summarizeLocalNetwork(result);
+  if ($('lobbyNetBadge')) {
+    $('lobbyNetBadge').textContent = brief.badge;
+    setMetricTone($('lobbyNetBadge'), brief.tone);
+  }
+  if ($('lobbyNetSub')) {
+    $('lobbyNetSub').textContent = brief.sub;
+    $('lobbyNetSub').title = brief.sub;
+  }
+  if ($('lobbyRelayRTT')) {
+    $('lobbyRelayRTT').textContent = brief.rtt;
+    const rttTone = (result && ((result.ipv6 && result.ipv6.reachable) || (result.ipv4 && result.ipv4.reachable)))
+      ? 'tone-ok'
+      : (result ? 'tone-warn' : '');
+    setMetricTone($('lobbyRelayRTT'), rttTone);
+  }
+  if ($('lobbyNetAdvice')) {
+    $('lobbyNetAdvice').textContent = brief.advice;
+    $('lobbyNetAdvice').title = brief.advice;
+  }
+}
+
+function renderSignalingOverview() {
+  const running = !!(currentStatus && currentStatus.running);
+  const sigEl = $('lobbySigState');
+  const hostEl = $('lobbySigHost');
+  const configuredUrl = value('serverUrl');
+  const hostStr = displayServerHost(signalingProbeState.serverUrl || configuredUrl);
+  if (hostEl) hostEl.textContent = configuredUrl ? hostStr : '尚未配置信令地址';
+
+  if (signalingProbeState.unconfigured) {
+    if (sigEl) sigEl.textContent = '未配置';
+    setMetricTone(sigEl, '');
+  } else if (signalingProbeState.disconnectedByUser) {
+    if (sigEl) sigEl.textContent = '已断开';
+    setMetricTone(sigEl, '');
+  } else if (signalingProbeState.checking) {
+    if (sigEl) sigEl.textContent = '连接中...';
+    setMetricTone(sigEl, 'tone-warn');
+  } else if (signalingProbeState.connected) {
+    if (sigEl) sigEl.textContent = '已连接 · ' + signalingProbeState.latencyMs.toFixed(0) + ' ms';
+    setMetricTone(sigEl, 'tone-ok');
+  } else if (signalingProbeState.error) {
+    if (sigEl) sigEl.textContent = '连接失败';
+    setMetricTone(sigEl, 'tone-err');
+    if (hostEl) hostEl.textContent = hostStr + ' · ' + signalingProbeState.error;
+  } else {
+    if (sigEl) sigEl.textContent = '未连接';
+    setMetricTone(sigEl, '');
+  }
+
+  const showSetup = !running && (
+    signalingProbeState.unconfigured ||
+    signalingProbeState.disconnectedByUser ||
+    (!signalingProbeState.checking && !signalingProbeState.connected)
+  );
+  const setupCard = $('signalingSetupCard');
+  if (setupCard) {
+    setupCard.hidden = !showSetup;
+    if (showSetup) {
+      const titleEl = $('setupCardTitle');
+      const kickerEl = $('setupCardKicker');
+      const descEl = $('setupCardDesc');
+      if (signalingProbeState.unconfigured) {
+        if (titleEl) titleEl.textContent = '请先配置信令服务器';
+        if (kickerEl) kickerEl.textContent = 'FIRST-TIME SETUP';
+        if (descEl) descEl.textContent = '尚未配置信令服务器地址。请填写或选择一个信令节点后连接，即可自动检测本机网络并查看大厅房间；如果你是受邀玩家，也可以直接粘贴下方邀请口令加入。';
+      } else if (signalingProbeState.disconnectedByUser) {
+        if (titleEl) titleEl.textContent = '已断开当前信令服务器';
+        if (kickerEl) kickerEl.textContent = 'SWITCH NODE';
+        if (descEl) descEl.textContent = '当前未连接到任何信令节点。你可以在下方快速切换已保存的常用节点，或输入新的信令服务器地址重新连接。';
+      } else {
+        if (titleEl) titleEl.textContent = '无法连接到信令服务器';
+        if (kickerEl) kickerEl.textContent = 'CONNECTION FAILED';
+        if (descEl) descEl.textContent = '连接 ' + hostStr + ' 失败' + (signalingProbeState.error ? ('（' + signalingProbeState.error + '）') : '') + '。请检查服务器地址/网络，或切换到其他信令节点。';
+      }
+      if ($('quickServerUrl') && document.activeElement !== $('quickServerUrl')) {
+        $('quickServerUrl').value = configuredUrl;
+      }
+      if ($('quickGroupSecret') && document.activeElement !== $('quickGroupSecret')) {
+        $('quickGroupSecret').value = rawValue('groupSecret');
+      }
+    }
+  }
+
+  if ($('lobbyStatusStrip')) {
+    $('lobbyStatusStrip').hidden = signalingProbeState.unconfigured;
+  }
+
+  const canDisconnect = !running && (signalingProbeState.connected || signalingProbeState.checking);
+  if ($('disconnectNodeBtn')) $('disconnectNodeBtn').hidden = !canDisconnect;
+  if ($('disconnectNodeQuick')) $('disconnectNodeQuick').hidden = !canDisconnect;
+  if ($('disconnectNodeSettings')) $('disconnectNodeSettings').hidden = !canDisconnect;
+
+  if ($('reconnectNodeBtn')) {
+    $('reconnectNodeBtn').hidden = running || signalingProbeState.unconfigured;
+    $('reconnectNodeBtn').textContent = signalingProbeState.disconnectedByUser ? '连接信令' : '重连信令';
+  }
+  if ($('toggleCreateRoom')) {
+    $('toggleCreateRoom').disabled = running || !signalingProbeState.connected;
+  }
+  if ($('refreshRooms')) {
+    $('refreshRooms').disabled = running || !signalingProbeState.connected;
+  }
+
+  updateConnectionChip();
+  updateNavSessionBadge();
+}
+
+function updateConnectionChip() {
+  const running = !!(currentStatus && currentStatus.running);
+  const reconnecting = running && currentStatus.signaling_state === 'reconnecting';
+  const chip = $('connectionBadge');
+  const dot = $('badgeDot');
+  const text = $('badgeText');
+  if (!chip || !dot || !text) return;
+
+  if (running) {
+    chip.classList.toggle('running', !reconnecting);
+    chip.classList.toggle('reconnecting', reconnecting);
+    dot.className = 'dot' + (reconnecting ? ' reconnecting' : ' online');
+    text.textContent = reconnecting
+      ? '信令重连中'
+      : ('房间 #' + (currentStatus.room_code || '-') + ' · 隧道运行中');
+  } else if (signalingProbeState.unconfigured) {
+    chip.classList.remove('running', 'reconnecting');
+    dot.className = 'dot';
+    text.textContent = '未配置信令';
+  } else if (signalingProbeState.disconnectedByUser) {
+    chip.classList.remove('running', 'reconnecting');
+    dot.className = 'dot';
+    text.textContent = '已断开信令';
+  } else if (signalingProbeState.checking) {
+    chip.classList.remove('running');
+    chip.classList.add('reconnecting');
+    dot.className = 'dot reconnecting';
+    text.textContent = '正在连接信令...';
+  } else if (signalingProbeState.connected) {
+    chip.classList.add('running');
+    chip.classList.remove('reconnecting');
+    dot.className = 'dot online';
+    text.textContent = '信令在线 · ' + signalingProbeState.latencyMs.toFixed(0) + 'ms';
+  } else {
+    chip.classList.remove('running', 'reconnecting');
+    dot.className = 'dot';
+    text.textContent = '信令未连接';
+  }
+}
+
+function disconnectSignaling(silent) {
+  if (currentStatus && currentStatus.running) {
+    toast('请先退出当前房间，再断开或切换信令服务器');
+    return;
+  }
+  signalingReqSeq++;
+  const configuredUrl = value('serverUrl');
+  signalingProbeState = {
+    checking: false,
+    connected: false,
+    unconfigured: !configuredUrl,
+    disconnectedByUser: !!configuredUrl,
+    latencyMs: 0,
+    serverUrl: configuredUrl,
+    error: ''
+  };
+  cachedRooms = [];
+  lastNetworkResult = null;
+  setCreateDrawerOpen(false);
+  if ($('lobbyNetBadge')) {
+    $('lobbyNetBadge').textContent = '未检测';
+    setMetricTone($('lobbyNetBadge'), '');
+  }
+  if ($('lobbyNetSub')) $('lobbyNetSub').textContent = '连接信令节点后自动检测本机 IPv6 与 NAT';
+  if ($('lobbyRelayRTT')) {
+    $('lobbyRelayRTT').textContent = '-';
+    setMetricTone($('lobbyRelayRTT'), '');
+  }
+  if ($('lobbyNetAdvice')) $('lobbyNetAdvice').textContent = '已断开信令服务器';
+  resetDiagnosticsCards('已断开信令服务器，连接新节点后将自动进行双栈网络体检。');
+  renderSignalingOverview();
+  renderRooms(configuredUrl ? '已断开当前信令服务器，请在上方切换或重新连接节点' : '尚未配置信令服务器，请在上方配置后连接');
+  if (!silent) {
+    addLog('sig', '已手动断开信令服务器：' + displayServerHost(configuredUrl));
+    toast('已断开信令服务器，可切换其他节点重新连接', true);
+  }
+}
+
+/* Unified Startup / Server-Switch Signaling Connect + Network Check + Lobby Load */
+async function connectSignalingAndRefresh(manual) {
+  const serverUrl = value('serverUrl');
+  const relayAddr = value('relayAddr');
+  const groupSecret = rawValue('groupSecret');
+
+  if (!serverUrl) {
+    signalingReqSeq++;
+    signalingProbeState = {
+      checking: false,
+      connected: false,
+      unconfigured: true,
+      disconnectedByUser: false,
+      latencyMs: 0,
+      serverUrl: '',
+      error: ''
+    };
+    cachedRooms = [];
+    renderSignalingOverview();
+    renderRooms('尚未配置信令服务器，请在上方填写信令地址，或直接粘贴下方邀请口令加入');
+    if (manual) {
+      toast('请先填写信令服务器地址');
+      if ($('quickServerUrl')) $('quickServerUrl').focus();
+    }
+    return;
+  }
+
+  const reqSeq = ++signalingReqSeq;
+  signalingProbeState = {
+    checking: true,
+    connected: false,
+    unconfigured: false,
+    disconnectedByUser: false,
+    latencyMs: 0,
+    serverUrl: serverUrl,
+    error: ''
+  };
+  renderSignalingOverview();
+
+  if ($('lobbyNetBadge')) {
+    $('lobbyNetBadge').textContent = '检测中...';
+    setMetricTone($('lobbyNetBadge'), 'tone-warn');
+  }
+  if ($('lobbyNetSub')) $('lobbyNetSub').textContent = '正在探测双栈 IPv6 与 NAT...';
+  if ($('lobbyRelayRTT')) {
+    $('lobbyRelayRTT').textContent = '...';
+    setMetricTone($('lobbyRelayRTT'), '');
+  }
+  resetDiagnosticsCards('正在探测双栈中继可达性与本机 NAT 类型，请稍候...');
+  setDiagTag($('diagReadinessPill'), '探测中...', 'v6');
+
   const tbody = $('roomsBody');
+  if (tbody && !cachedRooms.length) {
+    tbody.textContent = '';
+    const loading = document.createElement('tr');
+    cell(loading, '正在连接信令节点并拉取大厅房间...', 'muted').colSpan = 8;
+    tbody.appendChild(loading);
+  }
+
+  try {
+    const res = await backend().ConnectSignaling(serverUrl, relayAddr, groupSecret);
+    if (reqSeq !== signalingReqSeq) return;
+
+    signalingProbeState = {
+      checking: false,
+      connected: !!res.connected,
+      unconfigured: false,
+      disconnectedByUser: false,
+      latencyMs: res.latency_ms || 0,
+      serverUrl: res.server_url || serverUrl,
+      error: res.error || res.rooms_error || ''
+    };
+    renderSignalingOverview();
+
+    if (res.connected) {
+      addLog('sig', '信令节点已连接：' + displayServerHost(res.server_url) + ' (' + (res.latency_ms || 0).toFixed(0) + ' ms)');
+      if (res.rooms_error) {
+        cachedRooms = [];
+        renderRooms('拉取房间失败：' + res.rooms_error);
+        if (manual) toast('房间列表加载失败：' + res.rooms_error);
+      } else {
+        cachedRooms = res.rooms || [];
+        renderRooms();
+      }
+    } else {
+      cachedRooms = [];
+      renderRooms('未连接到信令服务器，请检查上方地址或切换其他节点');
+      addLog('err', '连接信令失败：' + (res.error || '无法连接'));
+      if (manual) toast('连接信令失败：' + (res.error || '无法连接'));
+    }
+
+    if (res.network) {
+      renderNetworkResult(res.network);
+      const brief = summarizeLocalNetwork(res.network);
+      addLog('probe', '本机网络体检：' + brief.badge + ' · ' + brief.sub + ' · 中继 ' + brief.rtt);
+    } else if (res.network_error) {
+      if ($('lobbyNetBadge')) {
+        $('lobbyNetBadge').textContent = '检测失败';
+        setMetricTone($('lobbyNetBadge'), 'tone-err');
+      }
+      if ($('lobbyNetSub')) $('lobbyNetSub').textContent = res.network_error;
+      if ($('lobbyRelayRTT')) {
+        $('lobbyRelayRTT').textContent = '-';
+        setMetricTone($('lobbyRelayRTT'), '');
+      }
+      if ($('lobbyNetAdvice')) $('lobbyNetAdvice').textContent = '无法完成 UDP 中继探测';
+      resetDiagnosticsCards('探测失败：' + res.network_error);
+      setDiagTag($('diagReadinessPill'), '探测失败', 'relay');
+    }
+
+    if (manual && res.connected) {
+      toast('信令已连接，网络检测与大厅已刷新', true);
+    }
+  } catch (err) {
+    if (reqSeq !== signalingReqSeq) return;
+    signalingProbeState = {
+      checking: false,
+      connected: false,
+      unconfigured: false,
+      disconnectedByUser: false,
+      latencyMs: 0,
+      serverUrl: serverUrl,
+      error: errorText(err)
+    };
+    renderSignalingOverview();
+    cachedRooms = [];
+    renderRooms('连接信令失败：' + errorText(err));
+    if (manual) toast(errorText(err));
+  }
+}
+
+/* Lobby list + inline room creation + direct join */
+function renderRooms(customEmptyMessage) {
+  const tbody = $('roomsBody');
+  if (!tbody) return;
   tbody.textContent = '';
+
+  const badge = $('lobbyRoomCountBadge');
+  if (badge) {
+    badge.textContent = signalingProbeState.connected
+      ? (cachedRooms.length + ' 个在线房间')
+      : 'OFFLINE';
+  }
+  updateNavSessionBadge();
+
   const q = value('lobbyFilter').toLowerCase();
   const filtered = cachedRooms.filter(function (room) {
     if (!q) return true;
@@ -630,19 +1235,36 @@ function renderRooms() {
   });
 
   if (!filtered.length) {
-    const empty = document.createElement('tr');
-    const td = cell(empty, cachedRooms.length ? '没有匹配的房间' : '大厅暂无在线房间', 'muted');
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
     td.colSpan = 8;
-    tbody.appendChild(empty);
+    td.className = 'empty-lobby-cell';
+    const msg = document.createElement('div');
+    msg.textContent = customEmptyMessage || (cachedRooms.length ? '没有匹配的房间' : '当前大厅暂无在线房间，可以直接创建一个房间开黑');
+    td.appendChild(msg);
+
+    if (!customEmptyMessage && !cachedRooms.length && signalingProbeState.connected) {
+      const actions = document.createElement('div');
+      actions.className = 'empty-lobby-actions';
+      const createBtn = document.createElement('button');
+      createBtn.type = 'button';
+      createBtn.className = 'btn btn-primary btn-sm';
+      createBtn.textContent = '+ 创建新房间';
+      createBtn.addEventListener('click', function () { setCreateDrawerOpen(true); });
+      actions.appendChild(createBtn);
+      td.appendChild(actions);
+    }
+    tr.appendChild(td);
+    tbody.appendChild(tr);
     return;
   }
 
   filtered.forEach(function (room) {
     const row = document.createElement('tr');
     row.dataset.room = room.room_code;
-    cell(row, room.room_code, 'mono');
-    cell(row, room.game);
-    cell(row, room.title);
+    cell(row, '#' + room.room_code, 'mono');
+    cell(row, room.game, 'wrap-cell');
+    cell(row, room.title, 'wrap-cell');
     cell(row, room.host_name);
     cell(row, String(room.player_count) + '/' + String(room.max_players), 'mono');
     cell(row, room.game_port ? String(room.game_port) : '-', 'mono muted');
@@ -650,28 +1272,65 @@ function renderRooms() {
 
     const actTd = document.createElement('td');
     const btn = document.createElement('button');
-    btn.className = 'btn btn-sm';
-    btn.textContent = '填入加入';
+    btn.type = 'button';
+    btn.className = 'btn btn-primary btn-sm';
+    btn.textContent = '进入房间';
     btn.addEventListener('click', function (e) {
       e.stopPropagation();
-      pickRoomToJoin(room.room_code);
+      enterLobbyRoom(room);
     });
     actTd.appendChild(btn);
     row.appendChild(actTd);
 
     row.addEventListener('click', function () {
-      pickRoomToJoin(room.room_code);
+      enterLobbyRoom(room);
     });
     tbody.appendChild(row);
   });
 }
 
-function pickRoomToJoin(code) {
-  $('joinRoomCode').value = code || '';
-  switchView('session');
-  setConnectMode('guest');
-  $('joinPassword').focus();
-  toast('已填入房间 #' + code, true);
+function enterLobbyRoom(room) {
+  if (!room || !room.room_code) return;
+  if (room.has_password) {
+    showJoinPassModal(room);
+    return;
+  }
+  joinRoomDirect(room.room_code, '');
+}
+
+function showJoinPassModal(room) {
+  pendingPasswordRoom = room;
+  const modal = $('joinPassModal');
+  if (!modal) return;
+  if ($('joinPassRoomTag')) $('joinPassRoomTag').textContent = '#' + room.room_code;
+  if ($('joinPassDesc')) {
+    const title = [room.game, room.title].filter(Boolean).join(' · ');
+    $('joinPassDesc').textContent = (title ? ('房间「' + title + '」已设置密码，') : '该房间已设置密码，') + '请输入密码后进入房间并启动虚拟局域网。';
+  }
+  const input = $('joinPassModalInput');
+  if (input) {
+    input.value = '';
+    setTimeout(function () { input.focus(); }, 30);
+  }
+  modal.hidden = false;
+}
+
+function hideJoinPassModal() {
+  pendingPasswordRoom = null;
+  const modal = $('joinPassModal');
+  if (modal) modal.hidden = true;
+}
+
+async function setCreateDrawerOpen(open) {
+  const modal = $('createRoomModal');
+  if (!modal) return;
+  modal.hidden = !open;
+  if (open && !$('hostRoomCode').value.trim()) {
+    await randomRoom();
+  }
+  if (open && $('hostGame')) {
+    setTimeout(function () { $('hostGame').focus(); }, 30);
+  }
 }
 
 async function refreshRooms() {
@@ -682,35 +1341,52 @@ async function refreshRooms() {
   tbody.appendChild(loading);
   try {
     const rooms = await backend().ListRooms(value('serverUrl'), rawValue('groupSecret'));
+    signalingProbeState.connected = true;
+    signalingProbeState.error = '';
     cachedRooms = rooms || [];
-    $('navRoomCount').textContent = String(cachedRooms.length);
+    renderSignalingOverview();
     renderRooms();
   } catch (err) {
-    tbody.textContent = '';
-    const failed = document.createElement('tr');
-    cell(failed, '拉取失败', 'muted').colSpan = 8;
-    tbody.appendChild(failed);
+    cachedRooms = [];
+    renderRooms('拉取房间失败：' + errorText(err));
     toast(errorText(err));
   }
 }
 
-async function startAgent(role) {
+async function joinRoomDirect(roomCode, roomPass) {
   try {
     const req = baseRequest();
-    req.role = role;
-    if (role === 'host') {
-      req.room_code = value('hostRoomCode');
-      req.room_pass = rawValue('hostPassword');
-      req.game = value('hostGame');
-      req.title = value('hostTitle');
-      req.game_port = portValue('hostGamePort');
-    } else {
-      req.room_code = value('joinRoomCode');
-      req.room_pass = rawValue('joinPassword');
-      req.game_port = 0;
+    req.role = 'guest';
+    req.room_code = (roomCode || '').trim();
+    req.room_pass = roomPass || '';
+    req.game_port = 0;
+    if (!req.room_code) {
+      toast('请输入房间号或粘贴邀请口令');
+      return;
     }
     await backend().StartAgent(req);
-    addLog('sys', role === 'host' ? ('正在创建房间 #' + req.room_code) : ('正在加入房间 #' + req.room_code));
+    addLog('sys', '正在进入房间 #' + req.room_code + ' 并建立虚拟局域网连接...');
+  } catch (err) {
+    toast(errorText(err));
+  }
+}
+
+async function startHostRoom() {
+  try {
+    if (!$('hostRoomCode').value.trim()) {
+      await randomRoom();
+    }
+    const req = baseRequest();
+    req.role = 'host';
+    req.room_code = value('hostRoomCode');
+    req.room_pass = rawValue('hostPassword');
+    req.game = value('hostGame');
+    req.title = value('hostTitle');
+    req.game_port = portValue('hostGamePort');
+    saveForm();
+    await backend().StartAgent(req);
+    setCreateDrawerOpen(false);
+    addLog('sys', '正在创建房间 #' + req.room_code + ' 并建立虚拟局域网连接...');
   } catch (err) {
     toast(errorText(err));
   }
@@ -724,41 +1400,23 @@ async function stopAgent() {
   }
 }
 
-function measurementRow(name, m) {
-  const row = document.createElement('tr');
-  cell(row, name, 'mono');
-  if (m.reachable) {
-    const rttCls = m.rtt_ms < 25 ? 'mono rtt-good' : (m.rtt_ms < 60 ? 'mono rtt-mid' : 'mono rtt-slow');
-    cell(row, m.rtt_ms.toFixed(1) + ' ms', rttCls);
-  } else {
-    cell(row, '-', 'mono muted');
-  }
-  cell(row, m.local || '-', 'mono');
-  cell(row, m.observed || '-', 'mono');
-  cell(row, m.error ? (m.result + '：' + m.error) : m.result);
-  return row;
-}
-
 async function runNetCheck() {
-  const tbody = $('netBody');
-  tbody.textContent = '';
-  const loading = document.createElement('tr');
-  cell(loading, '正在发送 IPv4 / IPv6 UDP Echo 探测包...', 'muted').colSpan = 5;
-  tbody.appendChild(loading);
-  $('netSummary').textContent = '正在探测双栈中继可达性，请稍候...';
+  if (!value('serverUrl') && !value('relayAddr')) {
+    toast('请先配置信令服务器地址后再进行网络体检');
+    switchView('session');
+    if ($('quickServerUrl')) $('quickServerUrl').focus();
+    return;
+  }
+  resetDiagnosticsCards('正在发送 IPv4 / IPv6 UDP Echo 与 STUN 探测包，请稍候...');
+  setDiagTag($('diagReadinessPill'), '探测中...', 'v6');
   try {
     const result = await backend().CheckNetwork(value('serverUrl'), value('relayAddr'));
-    tbody.textContent = '';
-    tbody.appendChild(measurementRow('IPv4', result.ipv4));
-    tbody.appendChild(measurementRow('IPv6', result.ipv6));
-    const natText = result.nat_label ? (' · NAT: ' + result.nat_label) : '';
-    $('netSummary').textContent = 'UDP 中继 ' + result.relay + natText + ' · ' + result.preference;
+    renderNetworkResult(result);
+    const brief = summarizeLocalNetwork(result);
+    addLog('probe', '重新网络体检：' + brief.badge + ' · ' + brief.sub + ' · 中继 ' + brief.rtt);
   } catch (err) {
-    tbody.textContent = '';
-    const failed = document.createElement('tr');
-    cell(failed, '探测失败', 'muted').colSpan = 5;
-    tbody.appendChild(failed);
-    $('netSummary').textContent = '探测失败：' + errorText(err);
+    resetDiagnosticsCards('探测失败：' + errorText(err));
+    setDiagTag($('diagReadinessPill'), '探测失败', 'relay');
     toast(errorText(err));
   }
 }
@@ -772,20 +1430,32 @@ async function randomRoom() {
 }
 
 function updateStatus(status) {
+  const wasRunning = !!(currentStatus && currentStatus.running);
   status = status || {};
   currentStatus = status;
   const running = !!status.running;
   const reconnecting = running && status.signaling_state === 'reconnecting';
+  if (wasRunning !== running && !eventLogUserToggled) {
+    setEventLogExpanded(running);
+  }
 
-  const chip = $('connectionBadge');
-  chip.classList.toggle('running', running && !reconnecting);
-  chip.classList.toggle('reconnecting', reconnecting);
-  $('badgeDot').className = 'dot' + (reconnecting ? ' reconnecting' : (running ? ' online' : ''));
-  $('badgeText').textContent = reconnecting ? '信令重连中' : (running ? '隧道已就绪' : '未连接');
+  updateConnectionChip();
+  updateTopHeading();
+  updateNavSessionBadge();
 
-  $('dockDot').className = 'dot' + (reconnecting ? ' reconnecting' : (running ? ' online' : ''));
-  $('dockStateText').textContent = reconnecting ? '信令重连中' : (running ? ('#' + (status.room_code || '-')) : '隧道未启动');
-  $('dockMeta').textContent = running ? ((status.assigned_ip || '10.10.0.x') + ' · ' + (status.role || '-').toUpperCase()) : 'MTU 1280 · 4-over-6';
+  $('lobbyStage').hidden = running;
+  $('roomStage').hidden = !running;
+  $('stopAgent').hidden = !running;
+  $('stopAgent').disabled = !running;
+  renderSignalingOverview();
+
+  $('dockDot').className = 'dot' + (reconnecting ? ' reconnecting' : (running ? ' online' : (signalingProbeState.connected ? ' online' : '')));
+  $('dockStateText').textContent = reconnecting
+    ? '信令重连中'
+    : (running ? ('房间 #' + (status.room_code || '-')) : (signalingProbeState.connected ? '大厅待机中' : '未进入房间'));
+  $('dockMeta').textContent = running
+    ? ((status.assigned_ip || '10.10.0.x') + ' · ' + (status.role || '-').toUpperCase())
+    : '进入房间后才启动虚拟网卡';
   $('dockStop').hidden = !running;
 
   $('statusIP').textContent = status.assigned_ip || '-';
@@ -805,15 +1475,12 @@ function updateStatus(status) {
     $('statusSignaling').textContent = 'CONNECTING';
   }
 
-  $('connectPanel').hidden = running;
-  $('stopAgent').disabled = !running;
   $('copyLocalIP').disabled = !running || !status.assigned_ip;
   $('copyRoomCode').disabled = !running || !status.room_code;
   $('copyInviteCode').disabled = !running || !status.invite_code;
   $('copyHostIP').disabled = !running;
   $('pingHostBtn').disabled = !running || status.role === 'host';
   $('startHost').disabled = running;
-  $('joinRoom').disabled = running;
 
   if (status.last_error) {
     $('lastError').textContent = status.last_error;
@@ -835,7 +1502,7 @@ async function previewInviteInput() {
   }
   try {
     const inv = await backend().ParseInvite(raw);
-    const parts = ['已识别口令：房间 #' + inv.r];
+    const parts = ['已识别邀请口令：房间 #' + inv.r];
     if (inv.g) parts.push(inv.g);
     if (inv.s) parts.push(inv.s);
     if (inv.l) parts.push('中继 ' + inv.l);
@@ -847,31 +1514,31 @@ async function previewInviteInput() {
   }
 }
 
-async function applyInviteFromInput(autoJoin) {
+async function joinFromQuickInput() {
   const raw = value('inviteInput');
   if (!raw) {
-    toast('请先粘贴房主发来的邀请口令 (LP1-...)');
+    toast('请先输入房间号或粘贴邀请口令 (LP1-...)');
     $('inviteInput').focus();
     return;
   }
-  try {
-    const inv = await backend().ParseInvite(raw);
-    if (inv.s) $('serverUrl').value = inv.s;
-    if (typeof inv.k === 'string') $('groupSecret').value = inv.k;
-    if (typeof inv.l === 'string') $('relayAddr').value = inv.l;
-    if (inv.r) $('joinRoomCode').value = inv.r;
-    $('joinPassword').value = inv.p || '';
-    saveForm();
-    renderServerProfiles();
-    const label = inv.g ? ('#' + inv.r + ' · ' + inv.g) : ('#' + inv.r);
-    addLog('sys', '已解析邀请口令：房间 ' + label + ' (' + inv.s + ')');
-    toast('已填入房间 ' + label, true);
-    if (autoJoin) {
-      await startAgent('guest');
+  if (raw.indexOf('LP1-') === 0) {
+    try {
+      const inv = await backend().ParseInvite(raw);
+      if (inv.s) $('serverUrl').value = inv.s;
+      if (typeof inv.k === 'string') $('groupSecret').value = inv.k;
+      if (typeof inv.l === 'string') $('relayAddr').value = inv.l;
+      saveForm();
+      renderServerProfiles();
+      const label = inv.g ? ('#' + inv.r + ' · ' + inv.g) : ('#' + inv.r);
+      addLog('sys', '已解析邀请口令：房间 ' + label + ' (' + inv.s + ')');
+      await joinRoomDirect(inv.r, inv.p || rawValue('joinPassword'));
+    } catch (err) {
+      toast('邀请口令无效：' + errorText(err));
     }
-  } catch (err) {
-    toast('邀请口令无效：' + errorText(err));
+    return;
   }
+  const code = raw.replace(/^#/, '').trim();
+  await joinRoomDirect(code, rawValue('joinPassword'));
 }
 
 /* Diagnostics report export */
@@ -961,56 +1628,92 @@ function defaultProfileName(serverUrl) {
 
 function renderServerProfiles() {
   const wrap = $('serverProfilesList');
-  if (!wrap) return;
-  wrap.textContent = '';
+  const quickWrap = $('quickProfilesWrap');
+  const quickList = $('quickProfilesList');
   const profiles = loadServerProfiles();
-  if (!profiles.length) {
-    const empty = document.createElement('span');
-    empty.className = 'muted';
-    empty.style.fontSize = '12px';
-    empty.textContent = '暂无预设，填写下方地址后可一键保存切换';
-    wrap.appendChild(empty);
-    return;
-  }
   const curUrl = value('serverUrl');
   const curRelay = value('relayAddr');
   const curSecret = rawValue('groupSecret');
-  profiles.forEach(function (p, idx) {
-    const chip = document.createElement('span');
-    const isActive = p.server_url === curUrl && (p.relay_addr || '') === curRelay && (p.group_secret || '') === curSecret;
-    chip.className = 'profile-chip' + (isActive ? ' active' : '');
 
-    const useBtn = document.createElement('button');
-    useBtn.type = 'button';
-    useBtn.className = 'profile-chip-use';
-    useBtn.textContent = p.name;
-    useBtn.title = p.server_url + (p.relay_addr ? (' · 中继 ' + p.relay_addr) : '');
-    useBtn.addEventListener('click', function () {
-      $('serverUrl').value = p.server_url || '';
-      $('relayAddr').value = p.relay_addr || '';
-      $('groupSecret').value = p.group_secret || '';
-      saveForm();
-      renderServerProfiles();
-      toast('已切换节点预设：' + p.name, true);
+  if (wrap) {
+    wrap.textContent = '';
+    if (!profiles.length) {
+      const empty = document.createElement('span');
+      empty.className = 'muted';
+      empty.style.fontSize = '12px';
+      empty.textContent = '暂无预设，填写下方地址后可一键保存切换';
+      wrap.appendChild(empty);
+    } else {
+      profiles.forEach(function (p, idx) {
+        const chip = document.createElement('span');
+        const isActive = p.server_url === curUrl && (p.relay_addr || '') === curRelay && (p.group_secret || '') === curSecret;
+        chip.className = 'profile-chip' + (isActive ? ' active' : '');
+
+        const useBtn = document.createElement('button');
+        useBtn.type = 'button';
+        useBtn.className = 'profile-chip-use';
+        useBtn.textContent = p.name;
+        useBtn.title = p.server_url + (p.relay_addr ? (' · 中继 ' + p.relay_addr) : '');
+        useBtn.addEventListener('click', function () {
+          selectServerProfile(p);
+        });
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'profile-chip-del';
+        delBtn.textContent = '×';
+        delBtn.title = '删除预设 ' + p.name;
+        delBtn.addEventListener('click', function () {
+          const next = loadServerProfiles();
+          next.splice(idx, 1);
+          writeServerProfiles(next);
+          renderServerProfiles();
+          toast('已删除预设：' + p.name, true);
+        });
+
+        chip.appendChild(useBtn);
+        chip.appendChild(delBtn);
+        wrap.appendChild(chip);
+      });
+    }
+  }
+
+  if (quickWrap && quickList) {
+    quickList.textContent = '';
+    quickWrap.hidden = !profiles.length;
+    profiles.forEach(function (p) {
+      const chip = document.createElement('span');
+      const isActive = p.server_url === curUrl && (p.relay_addr || '') === curRelay && (p.group_secret || '') === curSecret;
+      chip.className = 'profile-chip' + (isActive ? ' active' : '');
+
+      const useBtn = document.createElement('button');
+      useBtn.type = 'button';
+      useBtn.className = 'profile-chip-use';
+      useBtn.textContent = p.name;
+      useBtn.title = p.server_url;
+      useBtn.addEventListener('click', function () {
+        selectServerProfile(p);
+      });
+
+      chip.appendChild(useBtn);
+      quickList.appendChild(chip);
     });
+  }
+}
 
-    const delBtn = document.createElement('button');
-    delBtn.type = 'button';
-    delBtn.className = 'profile-chip-del';
-    delBtn.textContent = '×';
-    delBtn.title = '删除预设 ' + p.name;
-    delBtn.addEventListener('click', function () {
-      const next = loadServerProfiles();
-      next.splice(idx, 1);
-      writeServerProfiles(next);
-      renderServerProfiles();
-      toast('已删除预设：' + p.name, true);
-    });
-
-    chip.appendChild(useBtn);
-    chip.appendChild(delBtn);
-    wrap.appendChild(chip);
-  });
+function selectServerProfile(p) {
+  if (!p) return;
+  $('serverUrl').value = p.server_url || '';
+  $('relayAddr').value = p.relay_addr || '';
+  $('groupSecret').value = p.group_secret || '';
+  if ($('quickServerUrl')) $('quickServerUrl').value = p.server_url || '';
+  if ($('quickGroupSecret')) $('quickGroupSecret').value = p.group_secret || '';
+  saveForm();
+  renderServerProfiles();
+  hideSettingsModal();
+  switchView('session');
+  toast('已切换节点预设：' + p.name + '，正在连接信令...', true);
+  connectSignalingAndRefresh(false);
 }
 
 function saveCurrentAsProfile() {
@@ -1068,18 +1771,23 @@ function hideCloseGuard() {
 
 function saveForm() {
   ['serverUrl', 'groupSecret', 'playerName', 'relayAddr', 'hostGame', 'hostTitle', 'hostGamePort'].forEach(function (id) {
-    try { localStorage.setItem('lanparty.' + id, $(id).value); } catch (_) {}
+    const el = $(id);
+    if (!el) return;
+    try { localStorage.setItem('lanparty.' + id, el.value); } catch (_) {}
   });
 }
 
 function loadForm() {
   ['serverUrl', 'groupSecret', 'playerName', 'relayAddr', 'hostGame', 'hostTitle', 'hostGamePort'].forEach(function (id) {
+    const el = $(id);
+    if (!el) return;
     try {
       const saved = localStorage.getItem('lanparty.' + id);
-      if (saved) $(id).value = saved;
+      if (saved) el.value = saved;
     } catch (_) {}
   });
-  if (!$('serverUrl').value) $('serverUrl').value = 'ws://127.0.0.1:8080/ws';
+  if ($('quickServerUrl')) $('quickServerUrl').value = value('serverUrl');
+  if ($('quickGroupSecret')) $('quickGroupSecret').value = rawValue('groupSecret');
   document.querySelectorAll('input').forEach(function (input) {
     input.addEventListener('change', function () {
       saveForm();
@@ -1103,11 +1811,68 @@ function init() {
     });
   });
 
-  $('modeHost').addEventListener('click', function () { setConnectMode('host'); });
-  $('modeGuest').addEventListener('click', function () { setConnectMode('guest'); });
-  $('openLobbyShortcut').addEventListener('click', function () {
-    switchView('lobby');
-    refreshRooms();
+  $('openSettingsModal').addEventListener('click', showSettingsModal);
+  $('openSettingsQuick').addEventListener('click', showSettingsModal);
+  $('openFullSettingsBtn').addEventListener('click', showSettingsModal);
+  $('closeSettingsModal').addEventListener('click', hideSettingsModal);
+  $('cancelSettingsModal').addEventListener('click', hideSettingsModal);
+  $('settingsModal').addEventListener('click', function (e) {
+    if (e.target === $('settingsModal')) hideSettingsModal();
+  });
+  $('openDiagQuick').addEventListener('click', function () { switchView('diagnostics'); });
+  $('recheckNetQuick').addEventListener('click', function () { runNetCheck(); });
+  $('reconnectNodeBtn').addEventListener('click', function () { connectSignalingAndRefresh(true); });
+  $('disconnectNodeBtn').addEventListener('click', function () { disconnectSignaling(false); });
+  $('disconnectNodeQuick').addEventListener('click', function () { disconnectSignaling(false); });
+  $('disconnectNodeSettings').addEventListener('click', function () {
+    hideSettingsModal();
+    disconnectSignaling(false);
+    switchView('session');
+  });
+  $('quickConnectBtn').addEventListener('click', function () {
+    const url = value('quickServerUrl');
+    if (!url) {
+      toast('请先填写信令服务器地址（例如 wss://party.example.com:8443/ws）');
+      $('quickServerUrl').focus();
+      return;
+    }
+    $('serverUrl').value = url;
+    $('groupSecret').value = rawValue('quickGroupSecret');
+    saveForm();
+    renderServerProfiles();
+    connectSignalingAndRefresh(true);
+  });
+  $('quickServerUrl').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') $('quickConnectBtn').click();
+  });
+  $('quickGroupSecret').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') $('quickConnectBtn').click();
+  });
+  $('applyAndReconnectNode').addEventListener('click', function () {
+    saveForm();
+    if ($('quickServerUrl')) $('quickServerUrl').value = value('serverUrl');
+    if ($('quickGroupSecret')) $('quickGroupSecret').value = rawValue('groupSecret');
+    renderServerProfiles();
+    hideSettingsModal();
+    switchView('session');
+    connectSignalingAndRefresh(true);
+  });
+
+  $('toggleCreateRoom').addEventListener('click', function () {
+    setCreateDrawerOpen(true);
+  });
+  $('closeCreateRoom').addEventListener('click', function () {
+    setCreateDrawerOpen(false);
+  });
+  $('cancelCreateRoom').addEventListener('click', function () {
+    setCreateDrawerOpen(false);
+  });
+  $('createRoomModal').addEventListener('click', function (e) {
+    if (e.target === $('createRoomModal')) setCreateDrawerOpen(false);
+  });
+  $('toggleEventLog').addEventListener('click', function () {
+    eventLogUserToggled = true;
+    setEventLogExpanded(!eventLogExpanded);
   });
 
   document.querySelectorAll('[data-preset-game]').forEach(function (chip) {
@@ -1131,8 +1896,11 @@ function init() {
     clearTimeout(invitePreviewTimer);
     invitePreviewTimer = setTimeout(previewInviteInput, 120);
   });
+  $('inviteInput').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') joinFromQuickInput();
+  });
 
-  $('lobbyFilter').addEventListener('input', renderRooms);
+  $('lobbyFilter').addEventListener('input', function () { renderRooms(); });
   $('recheckPreflight').addEventListener('click', refreshPreflight);
   $('recheckPreflightSettings').addEventListener('click', refreshPreflight);
   $('checkUpdateBtn').addEventListener('click', function () { checkForUpdates(true); });
@@ -1142,15 +1910,32 @@ function init() {
   $('refreshRooms').addEventListener('click', refreshRooms);
   $('runNetCheck').addEventListener('click', runNetCheck);
   $('randomRoom').addEventListener('click', randomRoom);
-  $('startHost').addEventListener('click', function () { startAgent('host'); });
-  $('joinRoom').addEventListener('click', function () { startAgent('guest'); });
-  $('applyInvite').addEventListener('click', function () { applyInviteFromInput(false); });
-  $('applyAndJoinInvite').addEventListener('click', function () { applyInviteFromInput(true); });
+  $('startHost').addEventListener('click', startHostRoom);
+  $('applyAndJoinInvite').addEventListener('click', joinFromQuickInput);
   $('stopAgent').addEventListener('click', stopAgent);
   $('dockStop').addEventListener('click', stopAgent);
   $('clearLog').addEventListener('click', function () {
     $('eventLog').textContent = '';
     eventLogEntries.length = 0;
+    if ($('eventLogLatest')) {
+      $('eventLogLatest').textContent = '暂无日志';
+      $('eventLogLatest').title = '';
+    }
+  });
+
+  $('joinPassCancel').addEventListener('click', hideJoinPassModal);
+  $('joinPassConfirm').addEventListener('click', function () {
+    if (!pendingPasswordRoom) return;
+    const room = pendingPasswordRoom;
+    const pass = rawValue('joinPassModalInput');
+    hideJoinPassModal();
+    joinRoomDirect(room.room_code, pass);
+  });
+  $('joinPassModalInput').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') $('joinPassConfirm').click();
+  });
+  $('joinPassModal').addEventListener('click', function (e) {
+    if (e.target === $('joinPassModal')) hideJoinPassModal();
   });
 
   $('updateBadge').addEventListener('click', function () {
@@ -1184,8 +1969,11 @@ function init() {
     if (e.target === $('closeGuardModal')) hideCloseGuard();
   });
   document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && $('closeGuardModal') && !$('closeGuardModal').hidden) {
-      hideCloseGuard();
+    if (e.key === 'Escape') {
+      if ($('createRoomModal') && !$('createRoomModal').hidden) setCreateDrawerOpen(false);
+      if ($('settingsModal') && !$('settingsModal').hidden) hideSettingsModal();
+      if ($('joinPassModal') && !$('joinPassModal').hidden) hideJoinPassModal();
+      if ($('closeGuardModal') && !$('closeGuardModal').hidden) hideCloseGuard();
     }
   });
 
@@ -1213,18 +2001,31 @@ function init() {
       addLog('sig', evt.message);
     }
   });
+  window.runtime.EventsOn('agent:log', function (evt) {
+    if (evt && evt.message) {
+      addLog(evt.tag || 'sys', evt.message);
+    }
+  });
   window.runtime.EventsOn('agent:path', function (evt) {
     addLog('path', 'peer=' + evt.peer_id + ' ' + evt.old_kind + ' -> ' + evt.new_kind + ' (' + evt.addr + ', ' + evt.rtt_ms.toFixed(1) + 'ms)');
   });
   window.runtime.EventsOn('agent:exit', function (evt) {
     if (evt && evt.error) {
-      addLog('err', '会话退出：' + evt.error);
+      addLog('err', '已退出房间：' + evt.error);
     } else {
-      addLog('sys', '虚拟局域网已断开');
+      addLog('sys', '已退出房间，虚拟局域网已断开');
     }
+    setTimeout(function () { refreshRooms(); }, 300);
   });
 
-  backend().Status().then(updateStatus).catch(function () {});
+  backend().Status().then(function (st) {
+    updateStatus(st);
+    if (!st || !st.running) {
+      connectSignalingAndRefresh(false);
+    }
+  }).catch(function () {
+    connectSignalingAndRefresh(false);
+  });
   backend().Members().then(renderMembers).catch(function () {});
   if (typeof backend().Version === 'function') {
     backend().Version().then(function (v) {

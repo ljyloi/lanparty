@@ -131,13 +131,34 @@ type MeasurementResult struct {
 }
 
 type NetworkResult struct {
-	Relay      string            `json:"relay"`
-	NATType    string            `json:"nat_type,omitempty"`
-	PortStride int               `json:"port_stride,omitempty"`
-	NATLabel   string            `json:"nat_label,omitempty"`
-	IPv4       MeasurementResult `json:"ipv4"`
-	IPv6       MeasurementResult `json:"ipv6"`
-	Preference string            `json:"preference"`
+	Relay            string            `json:"relay"`
+	NATType          string            `json:"nat_type,omitempty"`
+	PortStride       int               `json:"port_stride,omitempty"`
+	NATLabel         string            `json:"nat_label,omitempty"`
+	IPv4             MeasurementResult `json:"ipv4"`
+	IPv6             MeasurementResult `json:"ipv6"`
+	Preference       string            `json:"preference"`
+	ProxyTUNDetected bool              `json:"proxy_tun_detected,omitempty"`
+	ProxyTUNName     string            `json:"proxy_tun_name,omitempty"`
+	ProxyTUNBypassed bool              `json:"proxy_tun_bypassed,omitempty"`
+	PhysicalV4If     string            `json:"physical_v4_if,omitempty"`
+	PhysicalV6If     string            `json:"physical_v6_if,omitempty"`
+}
+
+type SignalingConnectResult struct {
+	ServerURL    string                 `json:"server_url"`
+	Connected    bool                   `json:"connected"`
+	LatencyMs    float64                `json:"latency_ms"`
+	Rooms        []protocol.RoomSummary `json:"rooms"`
+	RoomsError   string                 `json:"rooms_error,omitempty"`
+	Network      *NetworkResult         `json:"network,omitempty"`
+	NetworkError string                 `json:"network_error,omitempty"`
+	Error        string                 `json:"error,omitempty"`
+}
+
+type LogEvent struct {
+	Tag     string `json:"tag"`
+	Message string `json:"message"`
 }
 
 type PathEvent struct {
@@ -354,52 +375,134 @@ func (a *App) ListRooms(serverURL, groupSecret string) ([]protocol.RoomSummary, 
 	return rooms, err
 }
 
+// ConnectSignaling verifies signaling server reachability, loads the current lobby room list,
+// and runs dual-stack local network diagnostics in parallel without starting a TUN tunnel.
+func (a *App) ConnectSignaling(serverURL, relayAddr, groupSecret string) SignalingConnectResult {
+	serverURL = strings.TrimSpace(serverURL)
+	if serverURL == "" {
+		serverURL = agent.DefaultConfig().ServerURL
+	}
+	relayAddr = strings.TrimSpace(relayAddr)
+
+	res := SignalingConnectResult{
+		ServerURL: serverURL,
+		Rooms:     []protocol.RoomSummary{},
+	}
+
+	var wg sync.WaitGroup
+	var netRes NetworkResult
+	var netErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		netRes, netErr = a.CheckNetwork(serverURL, relayAddr)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dialStart := time.Now()
+	client, err := signaling.Dial(ctx, serverURL)
+	if err != nil {
+		res.Error = err.Error()
+		wg.Wait()
+		if netErr == nil {
+			cp := netRes
+			res.Network = &cp
+		} else {
+			res.NetworkError = netErr.Error()
+		}
+		return res
+	}
+	res.Connected = true
+	res.LatencyMs = float64(time.Since(dialStart)) / float64(time.Millisecond)
+
+	rooms, listErr := client.ListRooms(ctx, groupSecret)
+	_ = client.Close()
+	if listErr != nil {
+		res.RoomsError = listErr.Error()
+	} else if rooms != nil {
+		res.Rooms = rooms
+	}
+
+	wg.Wait()
+	if netErr != nil {
+		res.NetworkError = netErr.Error()
+	} else {
+		cp := netRes
+		res.Network = &cp
+	}
+	return res
+}
+
 func (a *App) CheckNetwork(serverURL, relayAddr string) (NetworkResult, error) {
 	cfg := agent.DefaultConfig()
 	if strings.TrimSpace(serverURL) != "" {
 		cfg.ServerURL = strings.TrimSpace(serverURL)
 	}
 	cfg.RelayAddr = strings.TrimSpace(relayAddr)
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	report, err := agent.CheckNetwork(ctx, cfg)
 	if err != nil {
 		return NetworkResult{}, err
 	}
 	result := NetworkResult{
-		Relay:      report.Relay,
-		NATType:    string(report.IPv4NATType),
-		PortStride: report.IPv4PortStride,
-		IPv4:       measurementResult(report.IPv4),
-		IPv6:       measurementResult(report.IPv6),
+		Relay:            report.Relay,
+		NATType:          string(report.IPv4NATType),
+		PortStride:       report.IPv4PortStride,
+		IPv4:             measurementResult(report.IPv4),
+		IPv6:             measurementResult(report.IPv6),
+		ProxyTUNDetected: report.ProxyTUNDetected,
+		ProxyTUNName:     report.ProxyTUNName,
+		ProxyTUNBypassed: report.ProxyTUNBypassed,
+		PhysicalV4If:     report.PhysicalV4If,
+		PhysicalV6If:     report.PhysicalV6If,
 	}
 	if report.IPv6.Err != nil && report.LocalGlobalIPv6 != "" {
 		result.IPv6.Local = report.LocalGlobalIPv6
-		result.IPv6.Result = "中继无 IPv6，本机已检测到公网 IPv6（联机自动尝试 4-over-6 直连）"
+		if report.ProxyTUNDetected && report.PhysicalV6If != "" {
+			result.IPv6.Result = fmt.Sprintf("中继无 IPv6，已绕过 %s 发现物理网卡 (%s) 公网 IPv6（联机自动走 4-over-6 直连）", report.ProxyTUNName, report.PhysicalV6If)
+		} else {
+			result.IPv6.Result = "中继无 IPv6，本机已检测到公网 IPv6（联机自动尝试 4-over-6 直连）"
+		}
 		result.IPv6.Error = ""
 	}
 	if report.IPv4NATType != protocol.NATUnknown {
 		result.NATLabel = netstack.NATTypeLabel(report.IPv4NATType, report.IPv4PortStride)
+		if report.IPv4.Err == nil {
+			result.IPv4.Result = result.IPv4.Result + " · " + result.NATLabel
+		} else if report.IPv4.Observed.IsValid() {
+			result.IPv4.Observed = report.IPv4.Observed.String()
+			result.IPv4.Result = "中继 IPv4 未响应，已通过 STUN 测得 " + result.NATLabel
+			result.IPv4.Error = ""
+		}
 	}
 	switch {
 	case report.IPv6.Observed.Addr().Is6():
-		if report.IPv4NATType == protocol.NATPublic {
+		switch report.IPv4NATType {
+		case protocol.NATPublic:
 			result.Preference = "原生 IPv6 + 公网 IPv4 双直连，极佳房主候选"
-		} else {
-			result.Preference = "原生 IPv6 UDP 可达，非常适合当房主（4-over-6 直连）"
+		case protocol.NATCone:
+			result.Preference = "原生 IPv6 + IPv4 Cone NAT，双栈均可直连打洞，非常适合当房主"
+		case protocol.NATSymmetricSeq:
+			result.Preference = fmt.Sprintf("原生 IPv6 可达 + IPv4 对称 NAT（步长 %+d），IPv6 优先直连，IPv4 支持预测/反对角打洞", report.IPv4PortStride)
+		case protocol.NATSymmetricRand:
+			result.Preference = "原生 IPv6 可达 + IPv4 随机对称 NAT（IPv6 优先直连，IPv4 支持生日悖论打洞）"
+		default:
+			result.Preference = "原生 IPv6 UDP 可达（4-over-6 直连），IPv4 NAT 未检出"
 		}
 	case report.IPv4.Observed.Addr().Is4():
 		switch report.IPv4NATType {
 		case protocol.NATPublic:
 			result.Preference = "公网 IPv4 无 NAT 直连，极佳房主候选"
 		case protocol.NATCone:
-			result.Preference = "IPv4 Cone NAT 可达，适合当房主"
+			result.Preference = "IPv4 Cone NAT 可达，支持常规打洞，适合当房主"
 		case protocol.NATSymmetricSeq:
 			result.Preference = "IPv4 对称型 NAT（线性步长），建议优先由 IPv6/公网/Cone 玩家当房主，双端对称将启用反对角打洞"
 		case protocol.NATSymmetricRand:
 			result.Preference = "IPv4 对称型 NAT（随机端口），建议由 IPv6/公网/Cone 玩家当房主（支持生日悖论打洞）"
 		default:
-			result.Preference = "优先选择 IPv4 UDP 可达的玩家"
+			result.Preference = "IPv4 UDP 可达（未测出 NAT 类型，请检查中继 Echo2 或 STUN 连通性）"
 		}
 		if report.LocalGlobalIPv6 != "" {
 			result.Preference += "；本机已检测到公网 IPv6，双栈好友间将自动尝试 4-over-6 直连"
@@ -409,7 +512,21 @@ func (a *App) CheckNetwork(serverURL, relayAddr string) (NetworkResult, error) {
 	case report.IPv4.Observed.IsValid():
 		result.Preference = "IPv4 经转换到 IPv6 可达，优先级低于原生路径"
 	default:
-		result.Preference = "没有收到该中继的 UDP Echo，暂不建议当房主"
+		if report.IPv4NATType != protocol.NATUnknown {
+			result.Preference = "中继 UDP Echo 超时，但通过 STUN 测得本机 IPv4 为 " + result.NATLabel
+			if report.LocalGlobalIPv6 != "" {
+				result.Preference += "，且本机具备公网 IPv6"
+			}
+		} else {
+			result.Preference = "没有收到该中继的 UDP Echo，暂不建议当房主"
+		}
+	}
+	if report.ProxyTUNDetected {
+		if report.ProxyTUNBypassed {
+			result.Preference += fmt.Sprintf("；检测到代理 TUN（%s），直连将自动绑定物理网卡绕过", report.ProxyTUNName)
+		} else {
+			result.Preference += fmt.Sprintf("；检测到代理 TUN（%s），建议在代理中放行 LANParty 直连", report.ProxyTUNName)
+		}
 	}
 	cp := result
 	a.mu.Lock()
@@ -535,6 +652,12 @@ func (a *App) StartAgent(req ConnectRequest) error {
 					Message:   sig.Message,
 				})
 			}
+		}),
+		agent.WithOnLog(func(tag, message string) {
+			a.emit("agent:log", LogEvent{
+				Tag:     tag,
+				Message: message,
+			})
 		}),
 	)
 

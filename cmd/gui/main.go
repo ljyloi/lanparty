@@ -22,10 +22,10 @@ func main() {
 	}
 	err := wails.Run(&options.App{
 		Title:     title,
-		Width:     1080,
-		Height:    760,
-		MinWidth:  860,
-		MinHeight: 620,
+		Width:     1160,
+		Height:    780,
+		MinWidth:  900,
+		MinHeight: 640,
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},
