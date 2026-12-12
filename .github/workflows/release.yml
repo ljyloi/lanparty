@@ -4,16 +4,74 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. v0.3.1)"
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: Prepare Release Tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and ensure version tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            VERSION="${INPUT_VERSION}"
+            case "${VERSION}" in
+              v*) ;;
+              *) VERSION="v${VERSION}" ;;
+            esac
+          else
+            VERSION="${REF_NAME}"
+          fi
+
+          if ! printf '%s' "${VERSION}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'; then
+            echo "Invalid version tag: ${VERSION} (expected format like v0.3.1)" >&2
+            exit 1
+          fi
+
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; then
+              echo "Tag ${VERSION} already exists; reusing existing tag commit."
+            else
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git tag -a "${VERSION}" -m "Release ${VERSION}"
+              git push origin "refs/tags/${VERSION}"
+              echo "Created and pushed tag ${VERSION} at ${GITHUB_SHA}."
+            fi
+          fi
+
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
   build-linux:
     name: Build Linux Artifacts
+    needs: [prepare]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.version }}
 
       - uses: actions/setup-go@v5
         with:
@@ -30,11 +88,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev
 
       - name: Build Linux release artifacts
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p dist/work
-          SHORT_SHA="${GITHUB_SHA::7}"
-          BASE_LDFLAGS="-s -w -X github.com/ljyloi/lanparty/internal/version.Version=${GITHUB_REF_NAME} -X github.com/ljyloi/lanparty/internal/version.Commit=${SHORT_SHA}"
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          BASE_LDFLAGS="-s -w -X github.com/ljyloi/lanparty/internal/version.Version=${RELEASE_VERSION} -X github.com/ljyloi/lanparty/internal/version.Commit=${SHORT_SHA}"
 
           # Linux server (amd64 & arm64)
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "${BASE_LDFLAGS}" -o dist/work/lanparty-server ./cmd/server
@@ -65,9 +125,12 @@ jobs:
 
   build-windows:
     name: Build Windows Installer & Portable Artifacts (amd64)
+    needs: [prepare]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.version }}
 
       - uses: actions/setup-go@v5
         with:
@@ -83,10 +146,13 @@ jobs:
 
       - name: Build Windows Setup installer and wintun-bundled portable zips
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
+          $ShortSha = (git rev-parse --short=7 HEAD).Trim()
           .\deploy\windows\package-windows.ps1 `
-            -Version $env:GITHUB_REF_NAME `
-            -Commit $env:GITHUB_SHA.Substring(0,7) `
+            -Version $env:RELEASE_VERSION `
+            -Commit $ShortSha `
             -OutDir "dist"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -98,9 +164,12 @@ jobs:
 
   build-macos:
     name: Build macOS Artifacts (arm64 & amd64)
+    needs: [prepare]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.version }}
 
       - uses: actions/setup-go@v5
         with:
@@ -112,11 +181,13 @@ jobs:
           go test -race -count=1 ./...
 
       - name: Build macOS release artifacts
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p dist/work
-          SHORT_SHA="${GITHUB_SHA::7}"
-          BASE_LDFLAGS="-s -w -X github.com/ljyloi/lanparty/internal/version.Version=${GITHUB_REF_NAME} -X github.com/ljyloi/lanparty/internal/version.Commit=${SHORT_SHA}"
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          BASE_LDFLAGS="-s -w -X github.com/ljyloi/lanparty/internal/version.Version=${RELEASE_VERSION} -X github.com/ljyloi/lanparty/internal/version.Commit=${SHORT_SHA}"
 
           for ARCH in arm64 amd64; do
             CLANG_ARCH="${ARCH}"
@@ -136,7 +207,7 @@ jobs:
               CGO_CFLAGS="-arch ${CLANG_ARCH} -mmacosx-version-min=12.0" \
               CGO_LDFLAGS="-arch ${CLANG_ARCH} -mmacosx-version-min=12.0" \
               go build -tags production -trimpath -ldflags "${BASE_LDFLAGS}" -o dist/work/lanparty-gui ./cmd/gui
-            ./deploy/package-macos-app.sh dist/work/lanparty-gui dist/work/LANParty.app "${GITHUB_REF_NAME}"
+            ./deploy/package-macos-app.sh dist/work/lanparty-gui dist/work/LANParty.app "${RELEASE_VERSION}"
             (cd dist/work && ditto -c -k --sequesterRsrc --keepParent LANParty.app "../lanparty-gui-darwin-${ARCH}.zip")
             rm -rf dist/work/lanparty-gui dist/work/LANParty.app
           done
@@ -152,7 +223,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [build-linux, build-windows, build-macos]
+    needs: [prepare, build-linux, build-windows, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -163,14 +234,24 @@ jobs:
           path: dist-all
           merge-multiple: true
 
-      - name: Generate SHA256SUMS and publish Release
+      - name: Generate SHA256SUMS and publish or update Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           (cd dist-all && sha256sum *.tar.gz *.zip *.exe > SHA256SUMS.txt)
           ls -lh dist-all/
-          gh release create "${GITHUB_REF_NAME}" dist-all/*.tar.gz dist-all/*.zip dist-all/*.exe dist-all/SHA256SUMS.txt \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "LANParty ${GITHUB_REF_NAME}" \
-            --generate-notes
+          if gh release view "${RELEASE_VERSION}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${RELEASE_VERSION} already exists; uploading artifacts with --clobber..."
+            gh release upload "${RELEASE_VERSION}" \
+              dist-all/*.tar.gz dist-all/*.zip dist-all/*.exe dist-all/SHA256SUMS.txt \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber
+          else
+            gh release create "${RELEASE_VERSION}" \
+              dist-all/*.tar.gz dist-all/*.zip dist-all/*.exe dist-all/SHA256SUMS.txt \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "LANParty ${RELEASE_VERSION}" \
+              --generate-notes
+          fi
