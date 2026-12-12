@@ -130,29 +130,30 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
       <section id="session" class="docs-section">
         <h2>2. 建房与一键加入</h2>
 
-        <h3>第一步：先在「节点设置」填入服务器（仅房主首次需要）</h3>
+        <h3>第一步：连接信令服务器（自动完成网络体检与大厅加载）</h3>
         <p>
-          打开左侧「<strong>节点设置</strong>」，填入你们自己的信令服务器地址（例如 <code>wss://party.example.com/ws</code>）、群密钥（若服务端启用了 <code>-secret</code>）和你的玩家昵称。配置会自动保存在本地。
+          首次启动尚未配置信令服务器时，「<strong>联机大厅</strong>」顶部会弹出引导卡片：填入信令地址（例如 <code>wss://party.example.com/ws</code>）与群密钥（若服务端启用了 <code>-secret</code>），点击「<strong>连接信令并检测网络</strong>」即可。连上信令后不会立即创建虚拟网卡，而是自动完成双栈网络体检（含代理 TUN 绕过状态）并展示在线房间大厅。
+        </p>
+        <p>
+          如需管理多个常用节点预设、修改玩家昵称或开启仅中继模式，可随时点击左下角「<strong>节点与玩家设置</strong>」弹窗；也可以在顶栏点击「<strong>断开信令</strong>」随时切换到其他信令服务器。
         </p>
         <div class="callout">
           <strong>朋友不用手动填服务器！</strong>
-          <p>只要房主建好房间后复制 <code>LP1-...</code> 邀请口令发给朋友，朋友直接粘贴口令就会自动带入信令地址、群密钥、房间号和房间密码。</p>
+          <p>只要房主建好房间后复制 <code>LP1-...</code> 邀请口令发给朋友，朋友无需预先配置信令服务器，直接粘贴到大厅底部输入框点「加入房间」即可自动带入信令地址、群密钥、房间号与密码。</p>
         </div>
 
         <h3>第二步：房主创建房间（Host Hub）</h3>
         <ol>
-          <li>如果朋友间不确定谁网络最好，大家可先到「<strong>网络体检</strong>」各点一次「开始双栈探测」，优先选<strong>原生 IPv6 可达</strong>或<strong>公网 IPv4 / Cone NAT</strong> 的玩家当房主。</li>
-          <li>在「联机工作台」选择「<strong>创建房间 · Host Hub</strong>」，点一下上方的游戏预设（如「文明 6 62900」或「Minecraft 25565」）。</li>
-          <li>点击「随机」生成 4 位房间号（可选填房间密码），点击「<strong>创建并启动虚拟局域网</strong>」。</li>
+          <li>如果朋友间不确定谁网络最好，大家连上信令后直接查看大厅顶部的「本机网络状态」（或切到左侧「<strong>网络体检</strong>」查看双栈卡片与打洞可行性评级），优先选<strong>原生 IPv6 可达</strong>或<strong>公网 IPv4 / Cone NAT</strong> 的玩家当房主。</li>
+          <li>在「联机大厅」点击右上角「<strong>+ 创建房间</strong>」弹出建房窗口，点选上方的游戏预设（如「文明 6 62900」或「Minecraft 25565」）。</li>
+          <li>确认随机生成的 4 位房间号（可选填房间密码），点击「<strong>创建并进入房间</strong>」——此时才建立虚拟局域网连接并进入房间工作台。</li>
           <li>建房成功后，房主固定获得虚拟 IP <code>10.10.0.1</code>。点击顶部房间指标卡上的高亮按钮「<strong>复制口令</strong>」，发到开黑群里即可。</li>
         </ol>
 
         <h3>第三步：朋友加入房间（Guest Spoke）</h3>
         <ol>
-          <li>在「联机工作台」切到「<strong>加入房间 · Guest Spoke</strong>」。</li>
-          <li>在顶部虚线「邀请口令」框中粘贴房主发来的 <code>LP1-...</code> 口令。</li>
-          <li>点「<strong>一键加入</strong>」（或先点「解析填入」检查信息再加入）。朋友会自动分配到 <code>10.10.0.2</code>、<code>10.10.0.3</code>……</li>
-          <li>也可以切到左侧「<strong>游戏大厅</strong>」，点击「刷新列表」浏览同群在线房间并一键填入。</li>
+          <li><strong>大厅一键入房</strong>：在「联机大厅」找到房主房间，直接点击「<strong>进入房间</strong>」（加密房间会弹出密码输入框）；进房后自动建立虚拟局域网并分配 <code>10.10.0.2</code>、<code>10.10.0.3</code>……</li>
+          <li><strong>口令 / 房号快速加入</strong>：在大厅底部「口令 / 房号加入」栏粘贴 <code>LP1-...</code> 邀请口令（或输入房间号与密码），点击「<strong>加入房间</strong>」即可。</li>
         </ol>
 
         <h3>断线重连保护</h3>
@@ -278,11 +279,13 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
           <li><span class="tag warn">VPS 中继</span>：P2P 暂未通时由 VPS 转发 WireGuard 密文兜底，同时后台持续探测直连，打通后自动升级。</li>
         </ol>
 
-        <h3>延迟 / 抖动、速率与隧道内「测速」</h3>
+        <h3>双栈体检、代理 TUN 绕过与事件流</h3>
         <ul>
+          <li><strong>双栈诊断卡片 &amp; 代理 TUN 自动绕过</strong>：左侧「网络体检」以 IPv4 / IPv6 卡片直观呈现打洞可行性评级、NAT 类型与环境预检。Windows 下检测到 Clash / Mihomo（如 <code>Meta</code>）等代理 TUN 或 Fake-IP DNS 劫持时，客户端会自动通过物理网卡 <code>IP_UNICAST_IF</code> / <code>IPV6_UNICAST_IF</code> 绕过 TUN，并过滤已废弃（<code>Deprecated</code>）IPv6 地址，无需为了直连手动关闭系统代理。</li>
           <li><strong>延迟 / 抖动</strong>：格式为 <code>16.4 ms ±1.1</code>，前者为探测 RTT，后者为 RFC 3550 平滑抖动（抖动越低，动作/RTS 游戏越丝滑）。</li>
           <li><strong>实时流量与直连占比</strong>：鼠标悬停在每行速率（如 <code>↑36.8 KB/s ↓22.9 KB/s</code>）上，可查看该节点累计收发字节数与<strong>直连包占比 %</strong>。</li>
           <li><strong>隧道内「测速」按钮</strong>：发送 4 个内置加密 ICMP 探测包（ID <code>0x4C50</code>），即使对方开了 Windows 防火墙拦截系统 ping 也能准确测出端到端隧道延迟、抖动与丢包，结果打印在底部「事件流」。</li>
+          <li><strong>可折叠事件流与脱敏诊断报告</strong>：事件流实时输出 <code>[NET]</code>（代理绕过）、<code>[PROBE]</code>（本机端点）、<code>[PEER]</code>（对端候选）、<code>[PUNCH]</code>（打洞策略）与 <code>[PATH]</code>（路径切换），点击「复制诊断」即可一键导出脱敏排障报告。</li>
         </ul>
       </section>
 
@@ -312,7 +315,7 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
         </div>
 
         <h3>方式 A：Docker Compose + Caddy 自动 HTTPS（推荐）</h3>
-        <p>将域名（例如 <code>party.example.com</code>）的 <code>A</code> 和 <code>AAAA</code> 记录解析到你的 VPS 后执行：</p>
+        <p>将域名（例如 <code>party.example.com</code>）的 <code>A</code> 和 <code>AAAA</code> 记录解析到你的 VPS 后执行（<strong>若使用 Cloudflare 解析，请务必关闭右侧橙色云朵代理、选灰色「仅 DNS / DNS Only」</strong>，否则 UDP 中继端口无法直通）：</p>
         <div class="code-block">
           <div class="code-block-head">
             <span>VPS Shell · Docker Compose</span>
@@ -331,8 +334,12 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=换一把你自己的群密钥
           <pre><code id="guideStats">curl -H "X-LANParty-Secret: 换一把你自己的群密钥" https://party.example.com/api/stats</code></pre>
         </div>
 
-        <h3>方式 B：裸机 Linux + systemd 直接运行</h3>
+        <h3>方式 B：裸机 Linux + systemd（支持免域名纯 IP 快速起步）</h3>
         <p>从 Releases 下载 <code>lanparty-server-linux-amd64.tar.gz</code>（或 <code>arm64</code>），参考仓库中的 <a href="https://github.com/ljyloi/lanparty/blob/main/deploy/lanparty-server.service" target="_blank" rel="noopener">deploy/lanparty-server.service</a> 与 <a href="https://github.com/ljyloi/lanparty/blob/main/deploy/Caddyfile" target="_blank" rel="noopener">deploy/Caddyfile</a> 配置开机自启。</p>
+        <div class="callout">
+          <strong>手头暂时没有域名？</strong>
+          <p>使用 <strong>Caddy 2.10+</strong> 即可直接给纯公网 IPv4 签发 Let's Encrypt 短期 IP 证书（<code>issuer acme { profile shortlived }</code>）；若 <code>443</code> 端口已被其他服务占用，可改用 <code>9443/tcp</code> 并保留 <code>80/tcp</code> 供 HTTP-01 自动续签，客户端填写 <code>wss://你的VPS_IP:9443/ws</code> 即可立即使用。后续绑定双栈域名（<code>A</code> + <code>AAAA</code>）后即可解锁 IPv4/IPv6 双栈中继择优。</p>
+        </div>
       </section>
 
       <!-- 6. CLI -->
@@ -414,9 +421,9 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=换一把你自己的群密钥
         <details class="faq-item">
           <summary>为什么某位玩家一直显示「VPS 中继」没有升到直连？</summary>
           <div class="faq-body">
-            <p>1. 先看成员表里的<strong>网络类型</strong>：如果房主和该玩家都没有 IPv6，且双方至少一方是「IPv4 · 随机对称」（如 4G/5G 手机热点或严格公司防火墙），P2P 打洞概率会较低，LANParty 会自动由 VPS 加密中继保证流畅联机。</p>
-            <p>2. 建议检查 VPS 是否同时开放了 <code>3479/udp</code>（第二 Echo 端口）；未开放时服务端无法分类对称 NAT，也就无法启用端口预测/反对角进阶打洞策略。</p>
-            <p>3. 优先让显示「IPv6」或「Cone」的朋友担任房主，直连成功率会大幅提升。</p>
+            <p>1. 先看成员表里的<strong>网络类型</strong>与底部事件流的 <code>[NET] / [PROBE] / [PEER] / [PUNCH]</code> 日志：如果房主和该玩家都没有 IPv6，且双方至少一方是「IPv4 · 随机对称」（如 4G/5G 手机热点或严格公司防火墙），P2P 打洞概率会较低，LANParty 会自动由 VPS 加密中继保证流畅联机。</p>
+            <p>2. 建议检查 VPS 是否同时开放了 <code>3479/udp</code>（第二 Echo 端口）；即便未开放，<code>v0.3.0+</code> 客户端也会自动回退公网 RFC 5389 STUN 完成 NAT 分类，但开放 <code>3479/udp</code> 可让探测更快更稳。</p>
+            <p>3. 如果电脑开着 Clash / Mihomo 等代理 TUN，Windows 客户端 <code>v0.3.0+</code> 已自动绑定物理网卡绕过代理与 Fake-IP DNS；优先让显示「IPv6」或「Cone」的朋友担任房主，直连成功率会大幅提升。</p>
           </div>
         </details>
 

@@ -53,9 +53,10 @@
 
 4-over-6 外层封装开销为 `IPv6(40B) + UDP(8B) + WireGuard(32B) = 80B`（若经中继再加 18B 中继头）。为彻底规避 IPv6 路径 MTU 黑洞，虚拟网卡 MTU 统一设置为 **`1280`**。
 
-### 2.4 双端口 NAT 检测与对称型 NAT 穿透
+### 2.4 双端口 NAT 检测、STUN 兜底与代理 TUN 绕过
 
-服务端默认在主端口 `+1`（如 `3479/udp`，可通过 `-udp-echo2` 调整或关闭）提供第二 Echo 端口，客户端使用同一 `udp4` Socket 依次探测即可分类为 `NATCone`、`NATSymmetricSeq`（附带步长 $\Delta$）或 `NATSymmetricRand`，由服务端在 `punch_start` 中下发协商策略：
+- **物理网卡绕过代理 TUN 与 Fake-IP DNS**：Windows 客户端通过 `GetAdaptersAddresses` 识别真实物理出站网卡，严格挑选 `IpDadStatePreferred`（`PreferredLifetime > 0`）的非废弃公网 IPv6。当检测到代理 TUN（如 Clash / Mihomo `Meta`，占有 `198.18.0.0/15` 或 ULA 默认路由）时，通过 `IP_UNICAST_IF` / `IPV6_UNICAST_IF` 将直连套接字与直连 DNS 查询固定到物理网卡（若中继 VPS 仅能经代理可达，IPv4 自动回退默认路由，同时保持 IPv6 物理直连绕过）。
+- **双端口 Echo2 + RFC 5389 STUN 兜底 NAT 分类**：服务端默认在主端口 `+1`（如 `3479/udp`，可通过 `-udp-echo2` 调整或关闭）提供第二 Echo 端口，客户端使用同一 `udp4` Socket 依次探测（当 `Echo2` 未开放或超时时自动在同一 `udp4` Socket 回退公网 RFC 5389 STUN 探测），分类为 `NATPublic`、`NATCone`、`NATSymmetricSeq`（附带步长 $\Delta$）或 `NATSymmetricRand`，由服务端在 `punch_start` 中下发协商策略：
 
 - **Cone ↔ Symmetric-Seq**：`port_predict` 预测步长窗口扫描。
 - **Cone ↔ Symmetric-Rand**：Tailscale Birthday Paradox（`birthday_opener` 开多临时 Socket × `birthday_scanner` 分波次随机探测），命中后将获胜 Socket 提升为该 Peer 专用通道 `directConn`。
@@ -71,7 +72,7 @@
 | --- | --- | --- |
 | 游戏搜不到房间 | WireGuard 是 L3 隧道，不路由 `255.255.255.255` 与组播 `224.0.2.60` | `InterceptTUN` 捕获房主本机源 IP 的广播/组播帧，经加密隧道单播推给玩家并注入本地 TUN（必要时改写源 IP 为 `10.10.0.1` 并重算 IPv4/UDP 校验和） |
 | Windows 游戏绑错网卡 | 游戏默认向主网卡发广播，且 `255.255.255.255` 可能沿默认路由走出物理网卡 | 启动时将虚拟网卡 Interface Metric 设为 `1`（不设默认网关），并添加 `255.255.255.255/32`、`224.0.2.60/32` 指向虚拟网卡的路由 |
-| Windows 防火墙拦截入站 | 新建 Wintun 网卡默认归类为 Public | 启动时通过系统 API 将该虚拟网卡切换为 Private 专用网络，退出时销毁网卡零残留 |
+| Windows 防火墙拦截入站与黑窗闪烁 | 新建 Wintun 网卡默认归类为 Public；GUI 调用 `netsh`/`powershell` 易弹出控制台黑窗 | 启动时通过 `HideWindow: true` + `CREATE_NO_WINDOW` 静默执行网卡配置并将虚拟网卡切换为 Private 专用网络，退出时静默销毁网卡零残留 |
 | 玩家间同步互访 | 《文明》等存在 `10.10.0.2 <-> 10.10.0.3` 通信 | 房主 `InterceptTUN` 内置用户态 L3 转发，不依赖系统路由表 |
 | 反作弊误报风险 | 驱动级抓包（WinDivert/Npcap）易触发 EAC/BattlEye | 严禁引入驱动级抓包，仅使用官方签名 `wintun.dll` |
 

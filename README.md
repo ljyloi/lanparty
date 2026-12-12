@@ -13,9 +13,9 @@
 ## 核心特性
 
 - **房主星型拓扑（Hub-and-Spoke）**：建连复杂度从 O(N²) 降为 O(N)，房主固定 `10.10.0.1`，玩家只需配置 1 个 Peer；房主用户态自动完成玩家间三层转发。
-- **4-over-6 优先 + 对称 NAT 穿透**：内网统一 IPv4 `10.10.0.0/24`，外层 Happy Eyeballs 自动择优：`LAN 直连 > IPv6 直连 > 公网 IPv4 / 对称打洞（端口预测 / 生日悖论 / 双端反对角预打洞） > VPS 加密中继`。
-- **局域网游戏原生适配**：自动捕获并加密单播透传广播/组播发现包（如文明 6 `255.255.255.255`、Minecraft `224.0.2.60`），内置 6 款游戏一键预设。
-- **一键口令与实时遥测**：房主复制 `LP1-...` 房间口令，朋友粘贴即可免填服务器与密码一键入房；工作台实时展示网络类型、延迟 ± 抖动、速率、直连包占比，并支持隧道内一键加密测速。
+- **4-over-6 优先 + 代理 TUN 绕过 + 对称 NAT 穿透**：内网统一 IPv4 `10.10.0.0/24`，外层 Happy Eyeballs 自动择优：`LAN 直连 > IPv6 直连 > 公网 IPv4 / 对称打洞（端口预测 / 生日悖论 / 双端反对角预打洞） > VPS 加密中继`。内置 Windows 代理 TUN（如 Clash / Mihomo）与 Fake-IP DNS 自动绕过，严格优选物理网卡非废弃公网 IPv6，并支持 RFC 5389 STUN 兜底 NAT 分类。
+- **局域网游戏原生适配**：自动捕获并加密单播透传广播/组播发现包（如文明 6 `255.255.255.255`、Minecraft `224.0.2.60`），内置 6 款游戏一键预设；Windows 静默配置虚拟网卡零黑窗弹窗。
+- **一体化联机大厅与一键口令**：启动连接信令自动完成双栈网络体检与大厅加载（进房才建立虚拟网卡连接），支持随时断开/切换信令节点；房主复制 `LP1-...` 房间口令，朋友粘贴即可免填服务器与密码一键入房；内置可折叠事件流（含代理绕过、候选端点与打洞策略）与隧道内加密测速。
 - **端到端加密 & 三端零残留**：WireGuard 端到端加密（中继无法解密流量）；支持 Windows（Wintun）、macOS（内置 `utun`）与 Linux（`/dev/net/tun`），退出自动清理网卡与临时路由。
 
 ---
@@ -41,14 +41,14 @@
 
 ### 2. 自托管 VPS 服务端（一键部署）
 
-准备一台带公网 IP 的轻量 VPS（推荐双栈 IPv4 + IPv6），开放 **`80/tcp`、`443/tcp`、`3478/udp`、`3479/udp`**，将域名解析到该 VPS 后运行：
+准备一台带公网 IP 的轻量 VPS（推荐双栈 IPv4 + IPv6），开放 **`80/tcp`、`443/tcp`、`3478/udp`、`3479/udp`**，将域名解析到该 VPS（若用 Cloudflare 请关闭橙色云朵代理、选「仅 DNS / DNS Only」）后运行：
 
 ```bash
 git clone https://github.com/ljyloi/lanparty.git && cd lanparty
 LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=your_secret docker compose up -d --build
 ```
 
-裸机 Linux 部署、`/api/stats` 监控接口、限流参数及 CLI 完整参数速查见 [使用手册 · VPS 部署](docs/user-guide.md#5-自托管-vps-部署指南)。
+> 暂没有域名也可直接用纯 IP + Caddy 短期 IP 证书快速起步，裸机 Linux 部署、`/api/stats` 监控接口、限流参数及 CLI 完整参数速查见 [使用手册 · VPS 部署](docs/user-guide.md#5-自托管-vps-部署指南)。
 
 ### 3. 从源码构建与测试
 
