@@ -74,12 +74,17 @@ func DiscoverLANAddr(v4Port int) string {
 		}
 	}
 
-	// Fallback: inspect active non-loopback interfaces for a real RFC 1918 LAN address
-	// (essential when a proxy/accelerator TUN owns the default route).
+	// When a proxy/accelerator TUN owns the default route, prefer the real physical
+	// internet uplink adapter (with an IPv4 gateway) over virtual/host-only adapters.
+	if uplink := DetectPhysicalUplink(); uplink.V4IP != nil && isUsableLANIPv4(uplink.V4IP) {
+		return net.JoinHostPort(uplink.V4IP.To4().String(), fmt.Sprintf("%d", v4Port))
+	}
+
+	// Fallback: inspect active non-loopback interfaces for a real RFC 1918 LAN address.
 	ifaces, err := net.Interfaces()
 	if err == nil {
 		for _, iface := range ifaces {
-			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || isVirtualAdapterName(iface.Name) {
 				continue
 			}
 			addrs, err := iface.Addrs()
@@ -101,12 +106,11 @@ func DiscoverLANAddr(v4Port int) string {
 	return ""
 }
 
-// DiscoverLocalGlobalIPv6 inspects the OS IPv6 routing table (without transmitting packets)
-// and active network interfaces to find a public global unicast IPv6 address. This enables
+// DiscoverLocalGlobalIPv6 inspects the host's physical IPv6 uplink (filtering out deprecated
+// RFC 4941 addresses and proxy/VPN TUNs) to find a public global unicast IPv6 address. This enables
 // direct 4-over-6 P2P between dual-stack players even when the signaling/relay VPS is IPv4-only.
 func DiscoverLocalGlobalIPv6() string {
-	// Fast path: UDP dial performs a pure local route lookup and naturally selects the OS's
-	// preferred non-deprecated RFC 4941 outbound IPv6 source address.
+	// Fast path 1: OS route lookup when no proxy TUN hijacks ::/0.
 	if conn, err := net.Dial("udp6", "[2606:4700:4700::1111]:80"); err == nil {
 		localIP := conn.LocalAddr().(*net.UDPAddr).IP
 		_ = conn.Close()
@@ -115,11 +119,17 @@ func DiscoverLocalGlobalIPv6() string {
 		}
 	}
 
-	// Fallback: enumerate active physical interfaces (useful if a proxy TUN hijacks default IPv6).
+	// Fast path 2: Platform-aware physical uplink discovery (on Windows, uses GetAdaptersAddresses
+	// to strictly pick a Preferred non-deprecated global unicast address on a physical NIC).
+	if uplink := DetectPhysicalUplink(); uplink.V6IP != nil && isUsableGlobalIPv6(uplink.V6IP) {
+		return uplink.V6IP.String()
+	}
+
+	// Fallback: enumerate active physical interfaces.
 	ifaces, err := net.Interfaces()
 	if err == nil {
 		for _, iface := range ifaces {
-			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || isVirtualAdapterName(iface.Name) {
 				continue
 			}
 			addrs, err := iface.Addrs()

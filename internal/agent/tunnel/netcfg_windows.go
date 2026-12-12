@@ -7,7 +7,10 @@ import (
 	"log"
 	"net"
 	"os/exec"
+	"syscall"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // ConfigureAdapter applies IPv4 address, subnet mask, MTU (1280), Interface Metric=1,
@@ -75,6 +78,7 @@ func setPrivateNetworkProfile(adapterName string) {
 			time.Sleep(800 * time.Millisecond)
 		}
 		cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", psScript)
+		hideConsoleWindow(cmd)
 		cmd.Env = append(cmd.Environ(), "LANPARTY_ADAPTER="+adapterName)
 		if out, err := cmd.CombinedOutput(); err == nil {
 			log.Printf("[netcfg/windows] adapter=%s network profile set to Private", adapterName)
@@ -88,9 +92,20 @@ func setPrivateNetworkProfile(adapterName string) {
 
 func runNetsh(args ...string) error {
 	cmd := exec.Command("netsh", args...)
+	hideConsoleWindow(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("netsh %v failed: %w (%s)", args, err, string(out))
 	}
 	return nil
+}
+
+func hideConsoleWindow(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.CREATE_NO_WINDOW,
+	}
 }

@@ -218,6 +218,13 @@ func writeNetworkReport(out io.Writer, report agent.NetworkReport) error {
 	if report.IPv4NATType != protocol.NATUnknown {
 		fmt.Fprintf(w, "IPv4 NAT:  %s\n", terminalField(netstack.NATTypeLabel(report.IPv4NATType, report.IPv4PortStride)))
 	}
+	if report.ProxyTUNDetected {
+		status := "direct bypass unavailable"
+		if report.ProxyTUNBypassed {
+			status = fmt.Sprintf("auto-bypassed via physical NIC (v4=%s, v6=%s)", terminalField(report.PhysicalV4If), terminalField(report.PhysicalV6If))
+		}
+		fmt.Fprintf(w, "Proxy TUN: %s (%s)\n", terminalField(report.ProxyTUNName), status)
+	}
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "PATH\tRTT\tLOCAL ENDPOINT\tOBSERVED ENDPOINT\tRESULT")
 	writeMeasurement(w, "IPv4", report.IPv4)
