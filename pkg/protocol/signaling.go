@@ -68,6 +68,14 @@ const (
 	MsgVoiceKeyDistribute MessageType = "voice_key_distribute"
 	MsgVoiceSetPolicy     MessageType = "voice_set_policy"
 	MsgVoiceHostStatus    MessageType = "voice_host_status"
+
+	// Universal lobby & room event bus signaling.
+	MsgEventPublish     MessageType = "event_publish"
+	MsgEventSubscribe   MessageType = "event_subscribe"
+	MsgEventUnsubscribe MessageType = "event_unsubscribe"
+	MsgEventDeliver     MessageType = "event_deliver"
+	MsgEventRetained    MessageType = "event_retained"
+	MsgEventAck         MessageType = "event_ack"
 )
 
 // Envelope is the top-level JSON frame exchanged over the signaling WebSocket.

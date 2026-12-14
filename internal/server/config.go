@@ -25,27 +25,39 @@ const (
 	DefaultEchoMaxPPSGlobal    = 600
 )
 
+// EventTokenConfig configures a scoped bearer token for an external bot or app
+// accessing the Event Bus over HTTP (POST /api/v1/events) or WebSocket (/ws/events).
+type EventTokenConfig struct {
+	Token   string   `json:"token"`
+	AppID   string   `json:"app_id"`
+	AppName string   `json:"app_name"`
+	Scopes  []string `json:"scopes"`
+	Rooms   []string `json:"rooms,omitempty"`
+}
+
 // Config holds runtime settings for the public signaling and relay server.
 type Config struct {
-	HTTPAddr            string
-	TLSCertFile         string
-	TLSKeyFile          string
-	UDPAddr             string
-	UDPAddr2            string // Secondary UDP Echo address for dual-port NAT type detection ("off" disables, "" auto-derives port+1 or :0)
-	PublicRelay         string
-	PublicEcho2         string // Public host:port advertised for secondary Echo (optional; auto-derived from PublicRelay + UDPAddr2 port)
-	GroupSecret         string
-	SubnetCIDR          string
-	MTU                 int
-	MaxPlayers          int
-	MaxRooms            int
-	MaxWSConns          int
-	ReconnectGrace      time.Duration
-	RelayMaxPPS         int
-	RelayMaxBytesPerSec int
-	VoiceMaxPPS         int
-	VoiceMaxBytesPerSec int
-	VoiceMaxMembers     int
+	HTTPAddr                 string
+	TLSCertFile              string
+	TLSKeyFile               string
+	UDPAddr                  string
+	UDPAddr2                 string // Secondary UDP Echo address for dual-port NAT type detection ("off" disables, "" auto-derives port+1 or :0)
+	PublicRelay              string
+	PublicEcho2              string // Public host:port advertised for secondary Echo (optional; auto-derived from PublicRelay + UDPAddr2 port)
+	GroupSecret              string
+	SubnetCIDR               string
+	MTU                      int
+	MaxPlayers               int
+	MaxRooms                 int
+	MaxWSConns               int
+	ReconnectGrace           time.Duration
+	RelayMaxPPS              int
+	RelayMaxBytesPerSec      int
+	VoiceMaxPPS              int
+	VoiceMaxBytesPerSec      int
+	VoiceMaxMembers          int
+	EventTokens              []EventTokenConfig
+	DisableLobbyEventPublish bool
 }
 
 // DefaultConfig returns sensible defaults for a lightweight VPS deployment.

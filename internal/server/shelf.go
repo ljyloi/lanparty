@@ -272,6 +272,12 @@ func (s *Server) broadcastShelfSync(roomCode string, roomID uint64, evt protocol
 	for _, cl := range s.hub.membersOfRoom(roomCode, roomID, 0) {
 		_ = cl.send(protocol.MsgShelfSync, evt)
 	}
+	s.emitSystemEvent(protocol.TopicSystemShelfUpdated, protocol.EventScopeRoom, roomCode, map[string]any{
+		"room_code":  roomCode,
+		"host_only":  evt.HostOnly,
+		"item_count": len(evt.Items),
+		"items":      evt.Items,
+	})
 }
 
 func (s *Server) onShelfPublish(client *wsClient, env protocol.Envelope) {

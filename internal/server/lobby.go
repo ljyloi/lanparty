@@ -653,6 +653,22 @@ func (l *Lobby) MemberPair(roomCode string, peerA, peerB uint64) (*Member, *Memb
 	return cloneMember(ma), cloneMember(mb), true
 }
 
+// MemberSnapshot returns a cloned snapshot of an active member if they currently belong to roomCode.
+func (l *Lobby) MemberSnapshot(roomCode string, peerID uint64) (*Member, bool) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+
+	room, exists := l.rooms[roomCode]
+	if !exists {
+		return nil, false
+	}
+	m, ok := room.Members[peerID]
+	if !ok {
+		return nil, false
+	}
+	return cloneMember(m), true
+}
+
 // RoomSnapshot returns lightweight metadata for an active game room.
 func (l *Lobby) RoomSnapshot(roomCode string) (exists bool, roomID uint64, hasPassword bool, title string, maxPlayers int, hostOnline bool, hostVirtIP string) {
 	l.mu.RLock()

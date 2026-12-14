@@ -677,7 +677,152 @@
         },
         SetTransferRateLimit: async () => {},
         OpenTransferFolder: async () => {},
+        ListAudioPlugins: async () => mockAudioPlugins,
+        ActiveAudioPluginBundles: async () => [],
+        SetAudioPluginEnabled: async (id, enabled) => {
+          const item = mockAudioPlugins.find((p) => p.manifest.id === id);
+          if (item) item.state.enabled = !!enabled;
+        },
+        SetAudioPluginParam: async (id, paramId, value) => {
+          const item = mockAudioPlugins.find((p) => p.manifest.id === id);
+          if (item) item.state.params[String(paramId)] = Number(value);
+        },
+        ImportAudioPluginZip: async () => null,
+        UninstallAudioPlugin: async () => {},
+        ListWASITools: async () => mockWASITools,
+        ImportWASIToolZip: async () => null,
+        SetWASIToolEnabled: async (id, enabled) => {
+          const item = mockWASITools.find((t) => t.manifest.id === id);
+          if (item) item.enabled = !!enabled;
+        },
+        UninstallWASITool: async () => {},
+        PickDirectory: async () => 'D:\\Games\\Minecraft\\Create-Modpack-v2.5',
+        RunWASITool: async (id) => ({
+          status: 'ok',
+          duration_ms: 18,
+          summary: `已完成只读目录校验（${id}），未发现冲突 Mod 或缺失依赖`,
+          diagnostics: [
+            { severity: 'info', path: '/workspace/mods', message: '共扫描 96 个 JAR 文件，版本指纹一致' },
+            { severity: 'info', path: '/workspace/config', message: '未检测到网络或环境变量越权请求' },
+          ],
+          suggested_actions: [
+            { type: 'copy_text', label: '复制校验摘要', payload: { text: 'Modpack OK · 96 mods verified' } },
+          ],
+        }),
+        SDKGatewayStatus: async () => ({
+          enabled: mockSDKState.enabled,
+          require_consent: mockSDKState.require_consent,
+          http_base: 'http://127.0.0.1:47891',
+          ws_url: 'ws://127.0.0.1:47891/ws',
+          discovery_path: '~/.config/lanparty/sdk-discovery.json',
+          token: 'lp_demo_session_token_preview_only',
+          apps: mockSDKState.apps,
+          pending_consents: mockSDKState.pending_consents,
+          retained_events: mockSDKState.retained_events,
+          recent_events: mockSDKState.recent_events,
+        }),
+        SetSDKGatewayEnabled: async (on) => {
+          mockSDKState.enabled = !!on;
+        },
+        SetSDKRequireConsent: async (on) => {
+          mockSDKState.require_consent = !!on;
+        },
+        ResolveSDKAppConsent: async (appID, decision) => {
+          mockSDKState.pending_consents = mockSDKState.pending_consents.filter((c) => c.app_id !== appID);
+          const app = mockSDKState.apps.find((a) => a.app_id === appID);
+          if (app) app.status = decision;
+          emit('sdk:apps', mockSDKState.apps);
+        },
+        RevokeSDKApp: async (appID) => {
+          mockSDKState.apps = mockSDKState.apps.filter((a) => a.app_id !== appID);
+          emit('sdk:apps', mockSDKState.apps);
+        },
+        PublishRoomEvent: async (topic, retainKey, payloadJSON) => {
+          const expandedPayload = String(payloadJSON || '{}').replace(/\$self\.virtual_ip/g, '10.10.0.1');
+          const evt = {
+            event_id: 'evt-demo-' + ++seqId,
+            topic: topic || 'game.server.started',
+            retain_key: retainKey || 'gui-test',
+            payload: expandedPayload,
+            source: { peer_id: 101, player_name: 'Alice', virtual_ip: '10.10.0.1', app_name: 'LANParty Preview' },
+          };
+          mockSDKState.retained_events = [evt].concat(
+            mockSDKState.retained_events.filter((x) => !(x.topic === evt.topic && x.retain_key === evt.retain_key))
+          );
+          mockSDKState.recent_events = mockSDKState.recent_events.concat([evt]);
+          emit('event:deliver', evt);
+        },
+        SendEventAck: async (_eventID, _targetPeerID, status, msg) => {
+          emit('event:ack', { from_name: 'Alice', status, message: msg });
+        },
       },
     },
+  };
+
+  const mockAudioPlugins = [
+    {
+      manifest: {
+        id: 'builtin.pitch_shift',
+        name: '基础变调器 (Pitch Shifter)',
+        version: '0.1.0',
+        builtin: true,
+        description: '内置零导入 Audio Wasm DSP 试验插件：在独立 AudioWorklet 线程中实时调整人声半音与干湿比。',
+        params: [
+          { id: 0, key: 'semitones', label: '变调半音', min: -12, max: 12, step: 0.5, default: 0, unit: 'st' },
+          { id: 1, key: 'wet_mix', label: '湿声比例', min: 0, max: 1, step: 0.05, default: 1, unit: '' },
+        ],
+      },
+      state: { enabled: true, params: { '0': 3, '1': 1 } },
+    },
+  ];
+
+  const mockWASITools = [
+    {
+      manifest: {
+        id: 'demo.modpack.verifier',
+        name: '整合包一致性校验器 (示例)',
+        version: '0.1.0',
+        description: '只读挂载选定目录至 /workspace，离线检查 Mod 版本与配置指纹。',
+        permissions: { fs: 'ro_workspace' },
+      },
+      enabled: true,
+    },
+  ];
+
+  const mockSDKState = {
+    enabled: true,
+    require_consent: true,
+    apps: [
+      { app_id: 'mc-lan-helper', app_name: 'Minecraft 开服助手', status: 'allowed', connected: 1 },
+    ],
+    pending_consents: [],
+    retained_events: [
+      {
+        event_id: 'evt-mc-start',
+        topic: 'game.server.started',
+        retain_key: 'main',
+        payload: JSON.stringify({
+          title: '房主已开启 Minecraft 1.20.1 机械动力整合包，是否加入？',
+          connect_host: '10.10.0.1',
+          connect_port: 25565,
+          version: '1.20.1 · Forge',
+        }),
+        source: { peer_id: 101, player_name: 'Alice', virtual_ip: '10.10.0.1', app_name: 'Minecraft 开服助手' },
+      },
+    ],
+    recent_events: [
+      {
+        event_id: 'evt-mc-start',
+        topic: 'game.server.started',
+        retain_key: 'main',
+        payload: JSON.stringify({
+          title: '房主已开启 Minecraft 1.20.1 机械动力整合包，是否加入？',
+          connect_host: '10.10.0.1',
+          connect_port: 25565,
+          version: '1.20.1 · Forge',
+        }),
+        source: { peer_id: 101, player_name: 'Alice', virtual_ip: '10.10.0.1', app_name: 'Minecraft 开服助手' },
+      },
+    ],
   };
 })();

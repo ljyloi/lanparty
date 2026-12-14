@@ -44,6 +44,14 @@
               <span>网络体检</span>
             </span>
           </button>
+
+          <button class="nav-item" data-view="plugins">
+            <span class="nav-item-left">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l3 3h4v4l3 3-3 3v4h-4l-3 3-3-3H5v-4l-3-3 3-3V5h4z"></path><circle cx="12" cy="12" r="2.5"></circle></svg>
+              <span>扩展与事件</span>
+            </span>
+            <span id="navPluginsBadge" class="nav-count" hidden>0</span>
+          </button>
         </nav>
       </div>
 
@@ -129,6 +137,21 @@
           <ul id="preflightList" class="preflight-list"></ul>
         </div>
         <button id="recheckPreflight" class="btn btn-sm">重新检测</button>
+      </section>
+
+      <section id="sdkConsentBanner" class="sdk-consent-banner" hidden>
+        <div class="sdk-consent-body">
+          <div class="sdk-consent-head">
+            <svg class="lp-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+            <span>本地应用请求接入事件总线</span>
+          </div>
+          <div id="sdkConsentDesc" class="sdk-consent-desc"></div>
+        </div>
+        <div class="sdk-consent-actions">
+          <button id="sdkConsentOnceBtn" class="btn btn-sm" type="button">允许本次</button>
+          <button id="sdkConsentAllowBtn" class="btn btn-primary btn-sm" type="button">始终允许</button>
+          <button id="sdkConsentDenyBtn" class="btn btn-danger btn-sm" type="button">拒绝</button>
+        </div>
       </section>
 
       <!-- VIEW 1: UNIFIED LOBBY & ACTIVE ROOM WORKBENCH -->
@@ -314,6 +337,23 @@
             </section>
           </div>
 
+          <!-- Live Room Game / App Event Cards (e.g. game.server.started) -->
+          <section id="roomEventsBanner" class="panel room-events-panel" hidden>
+            <div class="panel-header">
+              <div class="panel-title">
+                <h3 class="panel-title-with-ico">
+                  <svg class="lp-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="6" y1="12" x2="10" y2="12"></line><line x1="8" y1="10" x2="8" y2="14"></line><line x1="15" y1="13" x2="15.01" y2="13"></line><line x1="18" y1="11" x2="18.01" y2="11"></line><rect x="2" y="6" width="20" height="12" rx="3"></rect></svg>
+                  <span>房间动态事件</span>
+                </h3>
+                <span class="panel-kicker">EVENT BUS · GAME SDK</span>
+              </div>
+              <div class="panel-actions">
+                <button id="openPluginsFromRoomBtn" class="btn btn-xs" type="button">管理扩展与 SDK</button>
+              </div>
+            </div>
+            <div id="roomEventsList" class="room-events-grid"></div>
+          </section>
+
           <!-- Tightly Integrated Room Shared Shelf & Transfer Queue Workbench -->
           <section class="panel" id="roomCollabPanel">
             <div class="panel-header collab-head">
@@ -482,6 +522,145 @@
                 <tr><td colspan="3" class="muted">正在检测...</td></tr>
               </tbody>
             </table>
+          </div>
+        </section>
+      </section>
+
+      <!-- VIEW 3: EXTENSIONS, WASM SANDBOX & UNIVERSAL EVENT BUS -->
+      <section id="view-plugins" class="view" hidden>
+        <div class="plugins-grid">
+          <!-- Pillar 1: Audio DSP Wasm Plugins -->
+          <section class="panel">
+            <div class="panel-header">
+              <div class="panel-title">
+                <h3 class="panel-title-with-ico">
+                  <svg class="lp-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"></line><line x1="4" y1="10" x2="4" y2="3"></line><line x1="12" y1="21" x2="12" y2="12"></line><line x1="12" y1="8" x2="12" y2="3"></line><line x1="20" y1="21" x2="20" y2="16"></line><line x1="20" y1="12" x2="20" y2="3"></line><line x1="1" y1="14" x2="7" y2="14"></line><line x1="9" y1="8" x2="15" y2="8"></line><line x1="17" y1="16" x2="23" y2="16"></line></svg>
+                  <span>音频 Wasm 插件</span>
+                </h3>
+                <span class="panel-kicker">LP.AUDIO.V1 · AUDIOWORKLET</span>
+              </div>
+              <div class="panel-actions">
+                <button id="importAudioPluginBtn" class="btn btn-sm" type="button">导入 .zip</button>
+                <button id="openVoiceFromPluginsBtn" class="btn btn-sm" type="button">打开试麦</button>
+              </div>
+            </div>
+            <p class="plugin-hint">运行在独立 AudioWorklet 音频线程（零文件/网络权限 · 异常自动旁路），实时处理麦克风信号。内置变调试验插件支持直接开启「本地试麦」听效果。</p>
+            <div id="audioPluginsList" class="plugin-list">
+              <div class="muted" style="font-size:12px;">正在加载音频插件...</div>
+            </div>
+          </section>
+
+          <!-- Pillar 2: WASI Local Tool Sandbox -->
+          <section class="panel">
+            <div class="panel-header">
+              <div class="panel-title">
+                <h3 class="panel-title-with-ico">
+                  <svg class="lp-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path><polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline><line x1="12" y1="22.08" x2="12" y2="12"></line></svg>
+                  <span>本地工具 WASI 沙箱</span>
+                </h3>
+                <span class="panel-kicker">LP.WASI.V1 · WAZERO READ-ONLY</span>
+              </div>
+              <div class="panel-actions">
+                <button id="importWASIToolBtn" class="btn btn-sm" type="button">导入 .zip</button>
+                <button id="refreshPluginsBtn" class="btn btn-sm" type="button">刷新</button>
+              </div>
+            </div>
+            <p class="plugin-hint">纯 Go WASI 能力沙箱：仅以只读方式挂载本次选定的单个目录至 <code class="mono">/workspace</code>，无网络、无环境变量、内存与执行超时硬限制。</p>
+            <div id="wasiToolsList" class="plugin-list">
+              <div class="muted" style="font-size:12px;">暂无已安装的 WASI 本地工具插件。点击右上角「导入 .zip」可安装第三方校验器或工具。</div>
+            </div>
+            <div id="wasiResultCard" class="wasi-result-card" hidden>
+              <div class="wasi-result-head">
+                <strong id="wasiResultTitle">运行结果</strong>
+                <span id="wasiResultBadge" class="status-chip"></span>
+              </div>
+              <div id="wasiResultSummary" class="wasi-result-summary"></div>
+              <ul id="wasiResultDiags" class="wasi-diag-list"></ul>
+              <div id="wasiResultActions" class="wasi-actions-row"></div>
+            </div>
+          </section>
+        </div>
+
+        <!-- Pillar 3: Local Game SDK Gateway & Universal Room/Lobby Event Bus -->
+        <section class="panel">
+          <div class="panel-header">
+            <div class="panel-title">
+              <h3 class="panel-title-with-ico">
+                <svg class="lp-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
+                <span>本地游戏 SDK 网关与通用事件总线</span>
+              </h3>
+              <span class="panel-kicker">LP.EVENT.V1 · 127.0.0.1 LOOPBACK</span>
+            </div>
+            <div class="panel-actions">
+              <label class="inline-check" title="开启后外部游戏、Mod 或启动器可通过本机 127.0.0.1 接入房间事件总线">
+                <input id="sdkEnabledToggle" type="checkbox" checked>
+                <span>启用本地 SDK 网关</span>
+              </label>
+              <label class="inline-check" title="推荐开启：首次未知应用接入时弹出确认横幅，防止未授权本地进程接入">
+                <input id="sdkConsentToggle" type="checkbox" checked>
+                <span>新应用弹窗授权</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="sdk-meta-grid">
+            <div class="sdk-kv">
+              <span class="sdk-kv-label">本地 HTTP / WS 端点</span>
+              <span id="sdkEndpointText" class="mono sdk-endpoint-lines">-</span>
+            </div>
+            <div class="sdk-kv">
+              <span class="sdk-kv-label">自动发现文件 (0600)</span>
+              <span id="sdkDiscoveryPathText" class="mono break-all">-</span>
+            </div>
+            <div class="sdk-kv">
+              <span class="sdk-kv-label">本会话 Token</span>
+              <span class="sdk-token-row">
+                <span id="sdkTokenMask" class="mono">••••••••••••••••</span>
+                <button id="copySdkTokenBtn" class="btn btn-xs" type="button">复制 Token</button>
+                <button id="copySdkCurlBtn" class="btn btn-xs" type="button">复制测试命令</button>
+              </span>
+            </div>
+          </div>
+
+          <div class="sdk-subgrid">
+            <div>
+              <div class="sdk-subhead">
+                <strong>已接入 / 已授权应用</strong>
+                <span class="muted" style="font-size:12px;">严格拦截浏览器 Origin 跨站与 Host DNS 重绑定</span>
+              </div>
+              <div id="sdkAppsList" class="plugin-compact-list">
+                <div class="muted" style="font-size:12px;">暂无外部本地应用接入。</div>
+              </div>
+            </div>
+
+            <div>
+              <div class="sdk-subhead">
+                <strong>房间事件流 &amp; 开服事件试验</strong>
+                <button id="toggleTestEventBtn" class="btn btn-xs" type="button">模拟发开服事件</button>
+              </div>
+              <div id="testEventForm" class="test-event-form" hidden>
+                <div class="form-grid two">
+                  <div class="field">
+                    <label for="testEventTopic">Topic</label>
+                    <input id="testEventTopic" class="mono-input" value="game.server.started">
+                  </div>
+                  <div class="field">
+                    <label for="testEventPort">游戏端口</label>
+                    <input id="testEventPort" class="mono-input" type="number" value="25565" min="1" max="65535">
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="testEventTitle">提示标题</label>
+                  <input id="testEventTitle" value="房主已开启 Minecraft 联机服，是否自动加入？">
+                </div>
+                <div class="modal-actions" style="margin-top:6px;">
+                  <button id="sendTestEventBtn" class="btn btn-primary btn-sm" type="button">发送到当前房间</button>
+                </div>
+              </div>
+              <div id="pluginsEventFeed" class="plugin-compact-list">
+                <div class="muted" style="font-size:12px;">加入房间后，游戏开服通知、成员动态或外部机器人事件将实时显示在此处。</div>
+              </div>
+            </div>
           </div>
         </section>
       </section>
@@ -748,6 +927,19 @@
         <input id="voiceApplyRoomPolicy" type="checkbox" checked>
       </label>
 
+      <div id="voiceAudioPluginsWrap" class="voice-wasm-rack">
+        <div class="voice-wasm-rack-head">
+          <strong>
+            <svg class="lp-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"></line><line x1="4" y1="10" x2="4" y2="3"></line><line x1="12" y1="21" x2="12" y2="12"></line><line x1="12" y1="8" x2="12" y2="3"></line><line x1="20" y1="21" x2="20" y2="16"></line><line x1="20" y1="12" x2="20" y2="3"></line><line x1="1" y1="14" x2="7" y2="14"></line><line x1="9" y1="8" x2="15" y2="8"></line><line x1="17" y1="16" x2="23" y2="16"></line></svg>
+            <span>音频 Wasm 插件（lp.audio.v1）</span>
+          </strong>
+          <span class="muted">开启「本地试麦」即可实时试听变调效果</span>
+        </div>
+        <div id="voiceModalAudioPluginsList" class="plugin-compact-list">
+          <div class="muted" style="font-size:12px;">正在加载音频插件...</div>
+        </div>
+      </div>
+
       <div class="modal-actions">
         <button id="saveVoiceSettingsBtn" class="btn btn-primary" type="button">应用设置</button>
       </div>
@@ -838,5 +1030,6 @@
   <script src="app.js"></script>
   <script src="voice-ui.js"></script>
   <script src="transfer-ui.js"></script>
+  <script src="plugins-ui.js"></script>
 </body>
 </html>

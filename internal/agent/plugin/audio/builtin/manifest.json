@@ -1,0 +1,33 @@
+{
+  "id": "lanparty.builtin.pitch-shift",
+  "name": "变调器 (Wasm 试验插件)",
+  "version": "1.0.0",
+  "kind": "audio_dsp",
+  "abi": "lp.audio.v1",
+  "entry": "pitch_shift.wasm",
+  "builtin": true,
+  "params": [
+    {
+      "id": 0,
+      "key": "pitch_semitones",
+      "label": "音高偏移",
+      "type": "float",
+      "min": -8,
+      "max": 8,
+      "step": 0.5,
+      "default": 4,
+      "unit": "半音"
+    },
+    {
+      "id": 1,
+      "key": "mix",
+      "label": "干湿比",
+      "type": "float",
+      "min": 0,
+      "max": 1,
+      "step": 0.05,
+      "default": 1,
+      "unit": ""
+    }
+  ]
+}

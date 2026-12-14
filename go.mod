@@ -1,17 +1,18 @@
 module github.com/ljyloi/lanparty
 
-go 1.22.0
+go 1.24.0
 
 toolchain go1.24.3
 
 require (
 	github.com/godbus/dbus/v5 v5.1.0
 	github.com/gorilla/websocket v1.5.3
+	github.com/tetratelabs/wazero v1.11.0
 	github.com/vishvananda/netlink v1.3.1
 	github.com/wailsapp/wails/v2 v2.9.2
 	golang.org/x/crypto v0.28.0
 	golang.org/x/mobile v0.0.0-20241016134751-7ff83004ec2c
-	golang.org/x/sys v0.26.0
+	golang.org/x/sys v0.38.0
 	golang.zx2c4.com/wireguard v0.0.0-20231211153847-12269c276173
 )
 

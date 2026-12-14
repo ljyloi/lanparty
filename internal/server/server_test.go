@@ -128,11 +128,14 @@ func TestHTTPStatsRequiresGroupSecret(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("/api/stats status = %d, want 200", resp.StatusCode)
 	}
-	var body map[string]float64
+	var body map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		t.Fatalf("decode stats: %v", err)
 	}
-	if body["active_rooms"] != 1 || body["active_players"] != 1 {
+	if body["active_rooms"] != float64(1) || body["active_players"] != float64(1) {
 		t.Fatalf("unexpected stats body: %+v", body)
+	}
+	if _, ok := body["event_bus"].(map[string]any); !ok {
+		t.Fatalf("expected event_bus object in stats body, got %+v", body["event_bus"])
 	}
 }

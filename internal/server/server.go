@@ -24,6 +24,7 @@ type Server struct {
 	startedAt time.Time
 	lobby     *Lobby
 	voice     *voiceManager
+	events    *eventBus
 	relay     *RelayServer
 	echo2     *RelayServer // optional secondary UDP Echo port for dual-port symmetric NAT detection
 	hub       *signalingHub
@@ -58,6 +59,7 @@ func New(cfg Config) *Server {
 		startedAt:          time.Now(),
 		lobby:              lobby,
 		voice:              newVoiceManager(cfg.VoiceMaxMembers),
+		events:             newEventBus(cfg.EventTokens),
 		relay:              relay,
 		hub:                newSignalingHub(),
 		voiceSurvivalGrace: defaultVoiceSurvivalGrace,
@@ -73,7 +75,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/rooms", s.handleListRooms)
 	mux.HandleFunc("/api/voice-channels", s.handleListVoiceChannels)
 	mux.HandleFunc("/api/stats", s.handleStats)
+	mux.HandleFunc("/api/v1/events", s.handleEventPublishHTTP)
 	mux.HandleFunc("/ws", s.handleSignalingWS)
+	mux.HandleFunc("/ws/events", s.handleEventsWS)
 	return mux
 }
 
@@ -198,6 +202,7 @@ func (s *Server) Start(ctx context.Context) (httpAddr, udpAddr string, done <-ch
 		cancelRun()
 		s.stopGraceTimers()
 		s.hub.closeAll()
+		s.events.closeAll()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutdownCtx)
@@ -295,6 +300,19 @@ func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleListRooms(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	if tok, _, headerPresent, ok := s.authenticateEventBearer(r); headerPresent {
+		if !ok {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized", "invalid bearer token")
+			return
+		}
+		if !tok.hasScope("lobby:read") {
+			writeJSONError(w, http.StatusForbidden, "forbidden", "token lacks lobby:read scope")
+			return
+		}
+		rooms, _ := s.lobby.ListRooms(s.cfg.GroupSecret)
+		_ = json.NewEncoder(w).Encode(rooms)
+		return
+	}
 	rooms, err := s.lobby.ListRooms(r.Header.Get(protocol.GroupSecretHeader))
 	if err != nil {
 		w.WriteHeader(http.StatusUnauthorized)
@@ -320,6 +338,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	rooms, players := s.lobby.Stats()
 	shelfItems := s.lobby.ShelfItemCount()
 	voiceChannels, voiceMembers := s.voice.stats()
+	eventSubs, eventRetained := s.events.Stats()
 	rs := s.relay.Stats()
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"uptime_seconds":             int64(time.Since(s.startedAt).Seconds()),
@@ -336,5 +355,9 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		"voice_forwarded_packets":    rs.VoiceForwardedPackets,
 		"voice_forwarded_bytes":      rs.VoiceForwardedBytes,
 		"voice_dropped_rate_limited": rs.VoiceDroppedRateLimited,
+		"event_bus": map[string]any{
+			"active_subscribers": eventSubs,
+			"retained_events":    eventRetained,
+		},
 	})
 }

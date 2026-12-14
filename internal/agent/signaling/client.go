@@ -67,6 +67,11 @@ type EventHandlers struct {
 	OnVoiceRouteUpdate   func(evt protocol.VoiceRouteUpdate)
 	OnVoiceKeyDistribute func(evt protocol.VoiceKeyDistribute)
 	OnVoiceChannelList   func(channels []protocol.VoiceChannelSummary)
+
+	// Universal lobby & room event bus callbacks.
+	OnEventDeliver  func(evt protocol.EventMessage)
+	OnEventRetained func(snap protocol.EventRetainedSnapshot)
+	OnEventAck      func(ack protocol.EventAck)
 }
 
 // Client manages the WebSocket signaling session between an Agent and the public server.
@@ -468,6 +473,24 @@ func (c *Client) RunLoop(ctx context.Context, h EventHandlers) error {
 			if h.OnVoiceChannelList != nil {
 				if list, err := protocol.UnmarshalPayload[[]protocol.VoiceChannelSummary](env); err == nil {
 					h.OnVoiceChannelList(list)
+				}
+			}
+		case protocol.MsgEventDeliver:
+			if h.OnEventDeliver != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.EventMessage](env); err == nil {
+					h.OnEventDeliver(evt)
+				}
+			}
+		case protocol.MsgEventRetained:
+			if h.OnEventRetained != nil {
+				if snap, err := protocol.UnmarshalPayload[protocol.EventRetainedSnapshot](env); err == nil {
+					h.OnEventRetained(snap)
+				}
+			}
+		case protocol.MsgEventAck:
+			if h.OnEventAck != nil {
+				if ack, err := protocol.UnmarshalPayload[protocol.EventAck](env); err == nil {
+					h.OnEventAck(ack)
 				}
 			}
 		}

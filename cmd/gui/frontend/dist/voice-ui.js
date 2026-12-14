@@ -97,6 +97,99 @@
     '    this.frameSamples = po.frameSamples || 960;',
     '    this.acc = new Float32Array(this.frameSamples * 4);',
     '    this.accLen = 0;',
+    '    this.plugins = [];',
+    '    this.scratch = new Float32Array(1024);',
+    '    this.port.onmessage = (ev) => { this.handleControl(ev.data); };',
+    '  }',
+    '  async handleControl(msg) {',
+    '    if (!msg || typeof msg !== "object") return;',
+    '    if (msg.type === "load_plugins") {',
+    '      const list = Array.isArray(msg.plugins) ? msg.plugins : [];',
+    '      const loaded = [];',
+    '      for (let i = 0; i < list.length; i++) {',
+    '        const item = list[i];',
+    '        try {',
+    '          const bytes = item.bytes instanceof Uint8Array ? item.bytes : new Uint8Array(item.bytes);',
+    '          const res = await WebAssembly.instantiate(bytes, {});',
+    '          const ex = res.instance && res.instance.exports;',
+    '          if (!ex || !ex.memory || typeof ex.lp_audio_abi_version !== "function" || ex.lp_audio_abi_version() !== 1) {',
+    '            throw new Error("unsupported audio plugin ABI");',
+    '          }',
+    '          const maxFrames = 1024;',
+    '          if (ex.lp_audio_init(sampleRate, maxFrames) !== 0) {',
+    '            throw new Error("lp_audio_init failed");',
+    '          }',
+    '          if (item.params && typeof item.params === "object") {',
+    '            const keys = Object.keys(item.params);',
+    '            for (let k = 0; k < keys.length; k++) {',
+    '              const pid = parseInt(keys[k], 10);',
+    '              const val = Number(item.params[keys[k]]);',
+    '              if (!isNaN(pid) && isFinite(val)) ex.lp_audio_set_param(pid, val);',
+    '            }',
+    '          }',
+    '          const inPtr = ex.lp_audio_in_ptr();',
+    '          const outPtr = ex.lp_audio_out_ptr();',
+    '          loaded.push({',
+    '            id: item.id,',
+    '            exports: ex,',
+    '            inPtr: inPtr,',
+    '            outPtr: outPtr,',
+    '            maxFrames: maxFrames,',
+    '            bypassed: false,',
+    '            badCount: 0',
+    '          });',
+    '        } catch (err) {',
+    '          this.port.postMessage({ type: "plugin_error", id: item.id || "", message: String(err && err.message ? err.message : err) });',
+    '        }',
+    '      }',
+    '      this.plugins = loaded;',
+    '      this.port.postMessage({ type: "plugins_ready", count: loaded.length });',
+    '    } else if (msg.type === "set_param") {',
+    '      for (let i = 0; i < this.plugins.length; i++) {',
+    '        const p = this.plugins[i];',
+    '        if (p.id === msg.id && !p.bypassed) {',
+    '          try { p.exports.lp_audio_set_param(msg.paramId | 0, Number(msg.value)); } catch (_) {}',
+    '        }',
+    '      }',
+    '    } else if (msg.type === "reset_plugins") {',
+    '      for (let i = 0; i < this.plugins.length; i++) {',
+    '        try { this.plugins[i].exports.lp_audio_reset(); } catch (_) {}',
+    '      }',
+    '    }',
+    '  }',
+    '  runPlugins(ch) {',
+    '    if (!this.plugins.length) return ch;',
+    '    const n = ch.length;',
+    '    if (n > this.scratch.length) this.scratch = new Float32Array(n);',
+    '    this.scratch.set(ch, 0);',
+    '    let activeBuf = this.scratch.subarray(0, n);',
+    '    for (let i = 0; i < this.plugins.length; i++) {',
+    '      const p = this.plugins[i];',
+    '      if (p.bypassed || n > p.maxFrames) continue;',
+    '      try {',
+    '        const memBuf = p.exports.memory.buffer;',
+    '        const inView = new Float32Array(memBuf, p.inPtr, n);',
+    '        const outView = new Float32Array(memBuf, p.outPtr, n);',
+    '        inView.set(activeBuf);',
+    '        const rc = p.exports.lp_audio_process(n);',
+    '        if (rc !== 0) throw new Error("lp_audio_process returned " + rc);',
+    '        let sane = true;',
+    '        for (let j = 0; j < n; j++) {',
+    '          const v = outView[j];',
+    '          if (!isFinite(v)) { sane = false; break; }',
+    '          activeBuf[j] = v;',
+    '        }',
+    '        if (!sane) throw new Error("non-finite audio output");',
+    '        p.badCount = 0;',
+    '      } catch (err) {',
+    '        p.badCount++;',
+    '        if (p.badCount >= 3) {',
+    '          p.bypassed = true;',
+    '          this.port.postMessage({ type: "plugin_bypassed", id: p.id, message: String(err && err.message ? err.message : err) });',
+    '        }',
+    '      }',
+    '    }',
+    '    return activeBuf;',
     '  }',
     '  resample(input, fromRate, toRate) {',
     '    if (!fromRate || fromRate === toRate) return input;',
@@ -115,7 +208,8 @@
     '  process(inputs) {',
     '    const ch = inputs && inputs[0] && inputs[0][0];',
     '    if (!ch || !ch.length) return true;',
-    '    const data = this.resample(ch, sampleRate, this.targetRate);',
+    '    const processed = this.runPlugins(ch);',
+    '    const data = this.resample(processed, sampleRate, this.targetRate);',
     '    if (this.accLen + data.length > this.acc.length) {',
     '      const grown = new Float32Array((this.accLen + data.length) * 2);',
     '      grown.set(this.acc.subarray(0, this.accLen), 0);',
@@ -249,6 +343,101 @@
     startGen: 0,
     reconnectTimer: null,
     reconnectAttempts: 0,
+    activePluginBundles: [],
+    fallbackPlugins: [],
+
+    decodeBase64Bytes(b64) {
+      const bin = atob(b64 || '');
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes;
+    },
+
+    pushPluginsToWorklet() {
+      if (!this.usingWorklet || !this.captureNode || !this.captureNode.port) return;
+      const payload = (this.activePluginBundles || []).map((b) => ({
+        id: b.manifest ? b.manifest.id : (b.id || ''),
+        bytes: this.decodeBase64Bytes(b.wasm_base64),
+        params: (b.state && b.state.params) || b.params || {}
+      }));
+      this.captureNode.port.postMessage({ type: 'load_plugins', plugins: payload });
+    },
+
+    async initFallbackPlugins(inRate) {
+      const loaded = [];
+      for (const b of (this.activePluginBundles || [])) {
+        try {
+          const bytes = this.decodeBase64Bytes(b.wasm_base64);
+          const res = await WebAssembly.instantiate(bytes, {});
+          const ex = res.instance && res.instance.exports;
+          if (!ex || !ex.memory || ex.lp_audio_abi_version() !== 1) continue;
+          if (ex.lp_audio_init(inRate, 1024) !== 0) continue;
+          const params = (b.state && b.state.params) || b.params || {};
+          Object.keys(params).forEach((k) => {
+            const pid = parseInt(k, 10);
+            const val = Number(params[k]);
+            if (!isNaN(pid) && isFinite(val)) ex.lp_audio_set_param(pid, val);
+          });
+          loaded.push({
+            id: b.manifest ? b.manifest.id : (b.id || ''),
+            exports: ex,
+            inPtr: ex.lp_audio_in_ptr(),
+            outPtr: ex.lp_audio_out_ptr(),
+            bypassed: false
+          });
+        } catch (_) {}
+      }
+      this.fallbackPlugins = loaded;
+    },
+
+    runFallbackPlugins(input) {
+      if (!this.fallbackPlugins || !this.fallbackPlugins.length) return input;
+      const n = input.length;
+      if (n > 1024) return input;
+      let cur = new Float32Array(input);
+      for (const p of this.fallbackPlugins) {
+        if (p.bypassed) continue;
+        try {
+          const mem = p.exports.memory.buffer;
+          new Float32Array(mem, p.inPtr, n).set(cur);
+          if (p.exports.lp_audio_process(n) !== 0) throw new Error('process failed');
+          const out = new Float32Array(mem, p.outPtr, n);
+          cur.set(out);
+        } catch (_) {
+          p.bypassed = true;
+        }
+      }
+      return cur;
+    },
+
+    syncAudioPlugins(bundles) {
+      this.activePluginBundles = Array.isArray(bundles) ? bundles : [];
+      if (this.usingWorklet && this.captureNode) {
+        this.pushPluginsToWorklet();
+      } else if (!this.usingWorklet && this.captureNode && this.ctx) {
+        this.initFallbackPlugins(this.ctx.sampleRate || this.sampleRate);
+      }
+    },
+
+    setAudioPluginParam(id, paramId, value) {
+      for (const b of (this.activePluginBundles || [])) {
+        const bid = b.manifest ? b.manifest.id : (b.id || '');
+        if (bid === id) {
+          if (!b.state) b.state = { params: {} };
+          if (!b.state.params) b.state.params = {};
+          b.state.params[String(paramId)] = Number(value);
+        }
+      }
+      if (this.usingWorklet && this.captureNode && this.captureNode.port) {
+        this.captureNode.port.postMessage({ type: 'set_param', id: id, paramId: paramId, value: Number(value) });
+      } else {
+        for (const p of (this.fallbackPlugins || [])) {
+          if (p.id === id && !p.bypassed) {
+            try { p.exports.lp_audio_set_param(paramId | 0, Number(value)); } catch (_) {}
+          }
+        }
+      }
+    },
 
     isRunning() {
       return !!(this.ctx && this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING));
@@ -551,11 +740,25 @@
                 }
               });
               capNode.port.onmessage = (ev) => {
-                if (gen === this.startGen && this.ws && this.ws.readyState === WebSocket.OPEN && ev.data instanceof ArrayBuffer) {
-                  this.ws.send(ev.data);
+                if (gen !== this.startGen) return;
+                if (ev.data instanceof ArrayBuffer) {
+                  if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                    this.ws.send(ev.data);
+                  }
+                  return;
+                }
+                if (ev.data && typeof ev.data === 'object') {
+                  if (ev.data.type === 'plugin_bypassed' || ev.data.type === 'plugin_error') {
+                    const msg = '音频插件已自动旁路 (' + (ev.data.id || 'unknown') + ')：' + (ev.data.message || '执行异常');
+                    if (app()) {
+                      app().addLog('voice', msg);
+                      app().showToast(msg, true);
+                    }
+                  }
                 }
               };
               this.captureNode = capNode;
+              this.pushPluginsToWorklet();
               this.source.connect(capNode);
               capNode.connect(silent);
               silent.connect(this.ctx.destination);
@@ -565,9 +768,10 @@
               this.captureNode = proc;
               this.pcmAcc = new Float32Array(0);
               const inRate = this.ctx.sampleRate || this.sampleRate;
+              this.initFallbackPlugins(inRate);
               proc.onaudioprocess = (e) => {
                 if (gen !== this.startGen || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-                const input = e.inputBuffer.getChannelData(0);
+                const input = this.runFallbackPlugins(e.inputBuffer.getChannelData(0));
                 const resampled = resampleLinear(input, inRate, this.sampleRate);
                 const combined = new Float32Array(this.pcmAcc.length + resampled.length);
                 combined.set(this.pcmAcc, 0);
@@ -1810,6 +2014,13 @@
       backend().VoiceState().then(applyVoiceSnapshot).catch(function () {});
     }
 
+    // Load initial active audio Wasm plugins into AudioWorklet cache.
+    if (backend() && typeof backend().ActiveAudioPluginBundles === 'function') {
+      backend().ActiveAudioPluginBundles().then(function (bundles) {
+        audioEngine.syncAudioPlugins(bundles);
+      }).catch(function () {});
+    }
+
     setTimeout(function () {
       if (isLobbyStageVisible()) refreshLobbyChannels();
     }, 800);
@@ -1831,6 +2042,8 @@
     decorateMemberRow: decorateMemberRow,
     toggleMute: function () { if (window._lpVoiceToggleMute) window._lpVoiceToggleMute(); },
     toggleDeafen: function () { if (window._lpVoiceToggleDeafen) window._lpVoiceToggleDeafen(); },
+    syncAudioPlugins: function (bundles) { audioEngine.syncAudioPlugins(bundles); },
+    setAudioPluginParam: function (id, paramId, value) { audioEngine.setAudioPluginParam(id, paramId, value); },
     isDraggingVolumeSlider: function () { return !!draggingSliderPeerID; },
     markDeferredMemberRender: function () { deferredMemberRender = true; },
     onRoomStatusChange: function () {

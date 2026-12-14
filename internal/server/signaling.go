@@ -63,6 +63,15 @@ type wsClient struct {
 	voicePeerID     uint64
 	voiceRelayToken uint64
 	voicePubKey     string
+
+	eventLimiter *eventRateLimiter
+}
+
+func (c *wsClient) isAuthed() bool {
+	c.mu.RLock()
+	authed := c.authed
+	c.mu.RUnlock()
+	return authed
 }
 
 func (c *wsClient) allowInboundMsg(now time.Time) bool {
@@ -101,9 +110,10 @@ func (c *wsClient) roomIdentityWithID() (roomCode string, roomID, peerID uint64,
 
 func newWSClient(conn *websocket.Conn) *wsClient {
 	return &wsClient{
-		conn:   conn,
-		sendCh: make(chan []byte, wsSendQueueSize),
-		doneCh: make(chan struct{}),
+		conn:         conn,
+		sendCh:       make(chan []byte, wsSendQueueSize),
+		doneCh:       make(chan struct{}),
+		eventLimiter: newEventRateLimiter(eventPublishRatePerSec, eventPublishBurst),
 	}
 }
 
@@ -417,6 +427,8 @@ func (s *Server) handleSignalingWS(w http.ResponseWriter, r *http.Request) {
 	s.hub.track(client)
 	defer func() {
 		s.hub.untrack(client)
+		s.events.UnsubscribeAll(client)
+		s.events.ClearRetainedByClient(client)
 		s.leaveVoiceClient(client, true)
 		s.cleanupClient(client, false)
 		client.close()
@@ -516,6 +528,16 @@ func (s *Server) handleSignalingWS(w http.ResponseWriter, r *http.Request) {
 			s.onShortcutRequest(client, env)
 		case protocol.MsgShortcutTeardown:
 			s.onShortcutTeardown(client, env)
+
+		// Universal lobby & room event bus signaling.
+		case protocol.MsgEventPublish:
+			s.onEventPublish(client, env)
+		case protocol.MsgEventSubscribe:
+			s.onEventSubscribe(client, env)
+		case protocol.MsgEventUnsubscribe:
+			s.onEventUnsubscribe(client, env)
+		case protocol.MsgEventAck:
+			s.onEventAck(client, env)
 
 		default:
 			client.sendError("unsupported_type", "unsupported signaling message type")
@@ -645,6 +667,7 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 		// (with hostDisconnecting=false so a resumed Host does not trigger host-offline failover)
 		// before clearing room identity and closing the old socket.
 		s.leaveVoiceClient(replaced, false)
+		s.events.UnsubscribeAll(replaced)
 		replaced.mu.Lock()
 		if replaced.roomCode == req.RoomCode && replaced.peerID == member.PeerID {
 			replaced.roomCode = ""
@@ -715,6 +738,28 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 		s.onRoomHostOnline(req.RoomCode, member.RoomID, member.PeerID, member.VirtualIP, client)
 	}
 
+	if !resumed {
+		if member.Role == protocol.RoleHost {
+			s.emitSystemEvent(protocol.TopicSystemRoomCreated, protocol.EventScopeLobby, req.RoomCode, map[string]any{
+				"room_code":    req.RoomCode,
+				"game":         req.Game,
+				"title":        req.Title,
+				"game_port":    req.GamePort,
+				"host_peer_id": member.PeerID,
+				"host_name":    member.PlayerName,
+				"has_password": req.RoomPass != "",
+				"max_players":  s.cfg.MaxPlayers,
+			})
+		}
+		s.emitSystemEvent(protocol.TopicSystemMemberJoined, protocol.EventScopeRoom, req.RoomCode, map[string]any{
+			"room_code":   req.RoomCode,
+			"peer_id":     member.PeerID,
+			"player_name": member.PlayerName,
+			"role":        member.Role,
+			"virtual_ip":  member.VirtualIP,
+		})
+	}
+
 	action := "joined"
 	if resumed {
 		action = "resumed"
@@ -747,6 +792,7 @@ func (s *Server) cleanupClient(client *wsClient, immediate bool) {
 	}
 
 	if immediate || s.cfg.ReconnectGrace <= 0 {
+		s.events.UnsubscribeRoom(client, roomCode)
 		s.finalizeLeave(roomCode, roomID, connID, peerID, virtIP, wgPubKey, false, 0)
 		return
 	}
@@ -817,7 +863,13 @@ func (s *Server) finalizeLeave(roomCode string, roomID, connID, peerID uint64, v
 	}
 
 	if roomClosed {
+		s.events.ClearRetainedByRoom(roomCode, roomID, evictedPeerIDs)
+		s.emitSystemEvent(protocol.TopicSystemRoomClosed, protocol.EventScopeLobby, roomCode, map[string]any{
+			"room_code":    roomCode,
+			"host_peer_id": peerID,
+		})
 		for _, cl := range others {
+			s.events.UnsubscribeRoom(cl, roomCode)
 			cl.mu.Lock()
 			if cl.roomCode == roomCode && (roomID == 0 || cl.roomID == roomID) {
 				cl.roomCode = ""
@@ -837,6 +889,15 @@ func (s *Server) finalizeLeave(roomCode string, roomID, connID, peerID uint64, v
 		log.Printf("[signaling] room closed room=%s host_peer=%d", roomCode, peerID)
 		return
 	}
+
+	s.events.ClearRetainedByPeer(roomCode, peerID)
+	s.emitSystemEvent(protocol.TopicSystemMemberLeft, protocol.EventScopeRoom, roomCode, map[string]any{
+		"room_code":   roomCode,
+		"peer_id":     left.PeerID,
+		"player_name": left.PlayerName,
+		"role":        left.Role,
+		"virtual_ip":  left.VirtualIP,
+	})
 
 	if shelfEvt, changed := s.lobby.RemoveShelfItemsByOwner(roomCode, peerID); changed {
 		s.broadcastShelfSync(roomCode, roomID, shelfEvt)

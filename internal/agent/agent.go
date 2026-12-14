@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ljyloi/lanparty/internal/agent/netstack"
+	"github.com/ljyloi/lanparty/internal/agent/sdkbridge"
 	"github.com/ljyloi/lanparty/internal/agent/shortcut"
 	"github.com/ljyloi/lanparty/internal/agent/signaling"
 	"github.com/ljyloi/lanparty/internal/agent/transfer"
@@ -66,6 +67,7 @@ type Agent struct {
 	onSignalingError        func(ep protocol.ErrorPayload)
 	onRoomClosed            func(roomCode string)
 	onLog                   func(tag, message string)
+	sdkGateway              *sdkbridge.Gateway
 }
 
 // Option customizes Agent behavior (primarily for testing or GUI callbacks).
@@ -239,6 +241,13 @@ func WithOnRoomClosed(fn func(roomCode string)) Option {
 func WithOnLog(fn func(tag, message string)) Option {
 	return func(a *Agent) {
 		a.onLog = fn
+	}
+}
+
+// WithSDKGateway attaches a local loopback SDK Gateway to receive and publish room/lobby events.
+func WithSDKGateway(gw *sdkbridge.Gateway) Option {
+	return func(a *Agent) {
+		a.sdkGateway = gw
 	}
 }
 
@@ -993,6 +1002,21 @@ func (a *Agent) Run(ctx context.Context) error {
 				a.onVoiceKey(evt)
 			}
 		},
+		OnEventDeliver: func(evt protocol.EventMessage) {
+			if a.sdkGateway != nil {
+				a.sdkGateway.DeliverEvent(evt)
+			}
+		},
+		OnEventRetained: func(snap protocol.EventRetainedSnapshot) {
+			if a.sdkGateway != nil {
+				a.sdkGateway.DeliverRetained(snap)
+			}
+		},
+		OnEventAck: func(ack protocol.EventAck) {
+			if a.sdkGateway != nil {
+				a.sdkGateway.DeliverAck(ack)
+			}
+		},
 		OnError: func(ep protocol.ErrorPayload) {
 			log.Printf("[agent] server error (%s): %s", ep.Code, ep.Message)
 			if a.onSignalingError != nil {
@@ -1001,11 +1025,18 @@ func (a *Agent) Run(ctx context.Context) error {
 		},
 	}
 
+	if a.sdkGateway != nil {
+		defer a.sdkGateway.SetSignalingSender(nil)
+	}
+
 	for {
 		sigMu.Lock()
 		activeSig = sigClient
 		sigMu.Unlock()
 		reportHostSFU(sigClient)
+		if a.sdkGateway != nil {
+			a.sdkGateway.SetSignalingSender(sendActiveSig)
+		}
 		if a.onSignalingReady != nil {
 			a.onSignalingReady(sigClient)
 		}
@@ -1015,6 +1046,9 @@ func (a *Agent) Run(ctx context.Context) error {
 			activeSig = nil
 		}
 		sigMu.Unlock()
+		if a.sdkGateway != nil {
+			a.sdkGateway.SetSignalingSender(nil)
+		}
 		_ = sigClient.Close()
 		sigClient = nil
 

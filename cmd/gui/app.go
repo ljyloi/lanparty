@@ -13,6 +13,9 @@ import (
 
 	"github.com/ljyloi/lanparty/internal/agent"
 	"github.com/ljyloi/lanparty/internal/agent/netstack"
+	audioplugin "github.com/ljyloi/lanparty/internal/agent/plugin/audio"
+	wasiplugin "github.com/ljyloi/lanparty/internal/agent/plugin/wasi"
+	"github.com/ljyloi/lanparty/internal/agent/sdkbridge"
 	"github.com/ljyloi/lanparty/internal/agent/shortcut"
 	"github.com/ljyloi/lanparty/internal/agent/signaling"
 	"github.com/ljyloi/lanparty/internal/agent/transfer"
@@ -31,28 +34,32 @@ type peerRateSnap struct {
 }
 
 type App struct {
-	ctx            context.Context
-	runCtx         context.Context
-	mu             sync.Mutex
-	cancel         context.CancelFunc
-	done           chan struct{}
-	bind           *netstack.MagicBind
-	engine         tunnel.Engine
-	agentSig       *signaling.Client
-	shortcutMgr    *shortcut.Manager
-	transferMgr    *transfer.Manager
-	shelfHostOnly  bool
-	voice          *voiceSession
-	localPeerID    uint64
-	localRole      protocol.Role
-	roster         []protocol.RoomMember
-	prevStats      map[uint64]peerRateSnap
-	status         SessionStatus
-	lastNetCheck   *NetworkResult
-	lastNetCheckAt time.Time
-	tray           *trayController
-	closeToTray    bool
-	forceQuit      bool
+	ctx             context.Context
+	runCtx          context.Context
+	mu              sync.Mutex
+	cancel          context.CancelFunc
+	done            chan struct{}
+	bind            *netstack.MagicBind
+	engine          tunnel.Engine
+	agentSig        *signaling.Client
+	shortcutMgr     *shortcut.Manager
+	transferMgr     *transfer.Manager
+	shelfHostOnly   bool
+	voice           *voiceSession
+	localPeerID     uint64
+	localRole       protocol.Role
+	roster          []protocol.RoomMember
+	prevStats       map[uint64]peerRateSnap
+	status          SessionStatus
+	lastNetCheck    *NetworkResult
+	lastNetCheckAt  time.Time
+	tray            *trayController
+	closeToTray     bool
+	forceQuit       bool
+	pluginConfigDir string
+	audioPlugins    *audioplugin.Manager
+	wasiTools       *wasiplugin.Manager
+	sdkGW           *sdkbridge.Gateway
 }
 
 type SessionStatus struct {
@@ -209,6 +216,7 @@ func (a *App) startup(ctx context.Context) {
 			a.emit("app:tray-state", map[string]bool{"available": avail})
 		}
 	}
+	a.initPluginsAndSDK("")
 }
 
 func (a *App) currentTrayState() trayState {
@@ -375,6 +383,7 @@ func (a *App) ForceQuit() {
 	if a.tray != nil {
 		a.tray.stop()
 	}
+	a.closePluginsAndSDK()
 	if ctx != nil {
 		wailsruntime.Quit(ctx)
 	}
@@ -384,6 +393,7 @@ func (a *App) shutdown(context.Context) {
 	if a.tray != nil {
 		a.tray.stop()
 	}
+	a.closePluginsAndSDK()
 	_ = a.LeaveVoiceChannel()
 	if a.voice != nil {
 		a.voice.closeBridge()
@@ -751,7 +761,12 @@ func (a *App) StartAgent(req ConnectRequest) error {
 	a.emit("agent:state", status)
 	a.emit("agent:members", []MemberView{})
 
+	a.mu.Lock()
+	sdkGW := a.sdkGW
+	a.mu.Unlock()
+
 	agentInstance := agent.New(cfg,
+		agent.WithSDKGateway(sdkGW),
 		agent.WithBindObserver(func(bind *netstack.MagicBind) {
 			a.mu.Lock()
 			a.bind = bind

@@ -200,6 +200,12 @@ function getViewMeta(name) {
       subtitle: '自动连接信令并检测本机网络 · 大厅内创建或加入房间后建立虚拟局域网'
     };
   }
+  if (name === 'plugins') {
+    return {
+      title: '扩展与事件',
+      subtitle: '音频 Wasm DSP 插件 · WASI 只读工具沙箱 · 本地游戏 SDK 事件总线'
+    };
+  }
   return {
     title: '网络体检',
     subtitle: '双栈 UDP Echo / STUN 探测、代理 TUN 绕过与运行环境自检'
@@ -213,8 +219,8 @@ function updateTopHeading() {
 }
 
 function switchView(name) {
-  activeView = (name === 'diagnostics') ? 'diagnostics' : 'session';
-  ['session', 'diagnostics'].forEach(function (key) {
+  activeView = (name === 'diagnostics' || name === 'plugins') ? name : 'session';
+  ['session', 'diagnostics', 'plugins'].forEach(function (key) {
     const el = $('view-' + key);
     if (el) el.hidden = (key !== activeView);
   });
@@ -222,6 +228,9 @@ function switchView(name) {
     btn.classList.toggle('active', btn.dataset.view === activeView);
   });
   updateTopHeading();
+  if (activeView === 'plugins' && window.LPPluginsUI && typeof window.LPPluginsUI.refresh === 'function') {
+    window.LPPluginsUI.refresh();
+  }
 }
 
 function showSettingsModal() {
@@ -2263,6 +2272,8 @@ function init() {
     },
     showToast: function (msg, isError) { toast(msg, !isError); },
     addLog: addLog,
+    copyText: copyText,
+    switchView: switchView,
     formatBytes: formatBytes,
     formatRate: formatRate,
     rerenderMembers: function () { renderMembers(currentMembers); },
@@ -2276,6 +2287,9 @@ function init() {
     }
     if (window.LPTransferUI && typeof window.LPTransferUI.onRoomStatusChange === 'function') {
       window.LPTransferUI.onRoomStatusChange(st);
+    }
+    if (window.LPPluginsUI && typeof window.LPPluginsUI.onRoomStatusChange === 'function') {
+      window.LPPluginsUI.onRoomStatusChange(st);
     }
   });
   window.runtime.EventsOn('agent:members', renderMembers);
@@ -2318,6 +2332,9 @@ function init() {
   if (window.LPTransferUI && typeof window.LPTransferUI.init === 'function') {
     window.LPTransferUI.init();
   }
+  if (window.LPPluginsUI && typeof window.LPPluginsUI.init === 'function') {
+    window.LPPluginsUI.init();
+  }
 
   backend().Status().then(function (st) {
     updateStatus(st);
@@ -2329,6 +2346,9 @@ function init() {
     }
     if (window.LPTransferUI && typeof window.LPTransferUI.onRoomStatusChange === 'function') {
       window.LPTransferUI.onRoomStatusChange(st);
+    }
+    if (window.LPPluginsUI && typeof window.LPPluginsUI.onRoomStatusChange === 'function') {
+      window.LPPluginsUI.onRoomStatusChange(st);
     }
   }).catch(function () {
     connectSignalingAndRefresh(false);
