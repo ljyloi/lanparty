@@ -31,6 +31,10 @@ func winFirewallRuleDisplayName(adapterName string) string {
 	return fmt.Sprintf("LANParty Virtual LAN (%s)", adapterName)
 }
 
+func winFirewallUnicastRuleDisplayName(adapterName string) string {
+	return fmt.Sprintf("LANParty Virtual LAN Unicast (%s)", adapterName)
+}
+
 // ConfigureAdapter applies IPv4 address, subnet mask, MTU (1280), Interface Metric=1,
 // targeted broadcast/multicast routes, a virtual-subnet-scoped inbound Windows Firewall
 // allow rule, and switches the adapter's Windows Firewall profile from Public to Private.
@@ -77,24 +81,25 @@ func ConfigureAdapter(cfg AdapterConfig) error {
 	}
 
 	// Add an inbound Windows Defender Firewall allow rule synchronously via netsh (~30ms)
-	// scoped strictly to traffic where BOTH local and remote IPs belong to subnetCIDR (10.10.0.0/24).
-	// Doing this synchronously (rather than waiting 2-5s for background PowerShell) guarantees
-	// Host SFU voice UDP (10.10.0.1:48100) and game ports are reachable immediately on room start.
-	ruleName := winFirewallRuleDisplayName(cfg.Name)
-	_ = runNetsh("advfirewall", "firewall", "delete", "rule", fmt.Sprintf("name=%s", ruleName))
+	// scoped strictly to unicast traffic where BOTH local and remote IPs belong to subnetCIDR
+	// (10.10.0.0/24). Doing this synchronously guarantees Host SFU voice UDP (10.10.0.1:48100)
+	// and unicast game ports are reachable immediately on room start before PowerShell finishes.
+	unicastRule := winFirewallUnicastRuleDisplayName(cfg.Name)
+	_ = runNetsh("advfirewall", "firewall", "delete", "rule", fmt.Sprintf("name=%s", unicastRule))
 	if err := runNetsh("advfirewall", "firewall", "add", "rule",
-		fmt.Sprintf("name=%s", ruleName),
+		fmt.Sprintf("name=%s", unicastRule),
 		"dir=in", "action=allow",
 		fmt.Sprintf("localip=%s", subnetCIDR),
 		fmt.Sprintf("remoteip=%s", subnetCIDR),
 		"profile=any",
 	); err == nil {
-		log.Printf("[netcfg/windows] inbound firewall rule added adapter=%s subnet=%s", cfg.Name, subnetCIDR)
+		log.Printf("[netcfg/windows] synchronous unicast firewall rule added adapter=%s subnet=%s", cfg.Name, subnetCIDR)
 	} else {
-		log.Printf("[netcfg/windows] warning: failed to add inbound firewall rule for %s: %v", cfg.Name, err)
+		log.Printf("[netcfg/windows] warning: failed to add synchronous unicast firewall rule for %s: %v", cfg.Name, err)
 	}
 
-	// Cancel and wait for any prior background NLA profile goroutine for this adapter name.
+	// Cancel and wait for any prior background setup goroutine for this adapter name so an
+	// older PowerShell Remove-NetFirewallRule cannot race and delete the newly created rule.
 	profileCtx, cancel := context.WithCancel(context.Background())
 	task := &winProfileTask{
 		cancel: cancel,
@@ -121,7 +126,7 @@ func ConfigureAdapter(cfg AdapterConfig) error {
 			winProfileMu.Unlock()
 			close(task.done)
 		}()
-		setupPrivateNetworkProfile(profileCtx, cfg.Name)
+		setupFirewallAndPrivateProfile(profileCtx, cfg.Name, subnetCIDR)
 	}()
 
 	log.Printf("[netcfg/windows] configured adapter=%s ip=%s mask=%s mtu=%d metric=%d routes=%v",
@@ -129,8 +134,8 @@ func ConfigureAdapter(cfg AdapterConfig) error {
 	return nil
 }
 
-// CleanupAdapter removes temporary broadcast/multicast routes and the temporary virtual-LAN
-// firewall rule; closing the Wintun handle destroys the virtual adapter itself with zero OS residue.
+// CleanupAdapter removes temporary broadcast/multicast routes and temporary virtual-LAN
+// firewall rules; closing the Wintun handle destroys the virtual adapter itself with zero OS residue.
 func CleanupAdapter(name string) error {
 	winProfileMu.Lock()
 	task := winProfileTasks[name]
@@ -150,12 +155,45 @@ func CleanupAdapter(name string) error {
 	}
 	_ = runNetsh("advfirewall", "firewall", "delete", "rule",
 		fmt.Sprintf("name=%s", winFirewallRuleDisplayName(name)))
+	_ = runNetsh("advfirewall", "firewall", "delete", "rule",
+		fmt.Sprintf("name=%s", winFirewallUnicastRuleDisplayName(name)))
 	log.Printf("[netcfg/windows] adapter %s cleaned up and closed", name)
 	return nil
 }
 
-func setupPrivateNetworkProfile(ctx context.Context, adapterName string) {
-	// Switch the NLA profile to Private (best-effort with brief retries) so games
+func setupFirewallAndPrivateProfile(ctx context.Context, adapterName, subnetCIDR string) {
+	ruleName := winFirewallRuleDisplayName(adapterName)
+
+	// 1. Add an interface-scoped inbound allow rule for the LANParty Wintun adapter so LAN
+	// broadcast/multicast discovery packets (255.255.255.255, 224.0.2.60) from peers in
+	// subnetCIDR are also allowed even before NLA switches the profile to Private.
+	const fwScript = `Remove-NetFirewallRule -DisplayName $env:LANPARTY_FW_RULE -ErrorAction SilentlyContinue; ` +
+		`New-NetFirewallRule -DisplayName $env:LANPARTY_FW_RULE -Direction Inbound -Action Allow ` +
+		`-InterfaceAlias $env:LANPARTY_ADAPTER -RemoteAddress $env:LANPARTY_SUBNET -Profile Any -ErrorAction Stop | Out-Null`
+
+	if ctx.Err() == nil {
+		cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", fwScript)
+		hideConsoleWindow(cmd)
+		cmd.Env = append(cmd.Environ(),
+			"LANPARTY_ADAPTER="+adapterName,
+			"LANPARTY_SUBNET="+subnetCIDR,
+			"LANPARTY_FW_RULE="+ruleName,
+		)
+		out, err := cmd.CombinedOutput()
+		if ctx.Err() != nil {
+			// CleanupAdapter canceled us while PowerShell was running; ensure no rule is left behind.
+			_ = runNetsh("advfirewall", "firewall", "delete", "rule", fmt.Sprintf("name=%s", ruleName))
+			return
+		}
+		if err == nil {
+			log.Printf("[netcfg/windows] interface-scoped firewall rule added adapter=%s subnet=%s", adapterName, subnetCIDR)
+		} else {
+			log.Printf("[netcfg/windows] warning: failed to add interface-scoped firewall rule for %s: %v (%s)",
+				adapterName, err, string(out))
+		}
+	}
+
+	// 2. Also switch the NLA profile to Private (best-effort with brief retries) so games
 	// that inspect Windows's network category see a Private LAN.
 	const psScript = `$p = Get-NetConnectionProfile -InterfaceAlias $env:LANPARTY_ADAPTER -ErrorAction Stop; ` +
 		`if ($p.NetworkCategory -ne 'Private') { Set-NetConnectionProfile -InterfaceIndex $p.InterfaceIndex -NetworkCategory Private }`

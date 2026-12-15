@@ -505,13 +505,17 @@ func (a *App) JoinVoiceChannel(req VoiceJoinRequestGUI) (voice.TelemetrySnapshot
 
 	// Check if we are currently inside this exact game room with an active signaling client & MagicBind.
 	a.mu.Lock()
-	inRoom := a.status.Running && a.status.RoomCode == channelID && a.agentSig != nil && a.bind != nil
+	inRoomMatch := a.status.Running && a.status.RoomCode == channelID
 	roomSig := a.agentSig
 	roomBind := a.bind
 	roomPeerID := a.localPeerID
 	roomRole := a.localRole
 	roomVirtIP := strings.TrimSpace(a.status.AssignedIP)
 	a.mu.Unlock()
+
+	if inRoomMatch && (roomSig == nil || roomBind == nil) {
+		return voice.TelemetrySnapshot{}, errors.New("房间信令正在连接，请稍候重试")
+	}
 
 	kp, err := roomcrypto.GenerateKeyPair()
 	if err != nil {
@@ -525,7 +529,7 @@ func (a *App) JoinVoiceChannel(req VoiceJoinRequestGUI) (voice.TelemetrySnapshot
 	deafened := a.voice.deafened
 	a.voice.mu.Unlock()
 
-	if inRoom {
+	if inRoomMatch {
 		return a.joinInRoomVoice(roomSig, roomBind, roomPeerID, roomRole, roomVirtIP, kp, settings, muted, deafened, serverURL, groupSecret, channelID, req.Title, playerName)
 	}
 	if serverURL == "" {

@@ -1473,11 +1473,10 @@ func (e *VoiceEngine) canRecoverToHostLocked() bool {
 		return true
 	}
 	if e.serverRoute.ActiveHub == protocol.VoiceHubVPS && e.serverRoute.Reason == protocol.VoiceReasonHostDegraded {
-		// If this client is the Room Host itself and the server already knows HostVoicePort > 0,
-		// pinging our own local HostSFU (0ms RTT) does not mean remote Guests recovered; only
-		// degraded Guests should probe and clear degradation. If HostVoicePort == 0, allow Host
-		// to probe/recover once its local HostSFU finishes binding.
-		if self, ok := e.roster[e.localPeerID]; ok && self.IsHost && e.serverRoute.HostVoicePort > 0 {
+		// If this client is the Room Host itself, pinging its own local HostSFU (0ms RTT)
+		// does not mean remote Guests recovered, and VoiceEngine does not know the bound
+		// HostSFU port if HostVoicePort==0; agent.go owns HostSFU port re-announcement.
+		if self, ok := e.roster[e.localPeerID]; ok && self.IsHost {
 			return false
 		}
 		return true

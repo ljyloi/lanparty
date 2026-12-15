@@ -1939,9 +1939,8 @@ func TestVoiceEngineHostBindFallbackAndColdStartGrace(t *testing.T) {
 		t.Fatalf("expected engine to stay on Host SFU after fallback bind, got %+v", b)
 	}
 
-	// 2. Verify canRecoverToHostLocked for a Host peer:
-	//    - HostVoicePort == 0 -> allowed (unblocks recovery when HostSFU finishes binding)
-	//    - HostVoicePort > 0  -> blocked (Host must not override remote Guest degradation)
+	// 2. Verify canRecoverToHostLocked stays false for a Host peer regardless of HostVoicePort
+	//    so VoiceEngine never sends portless Ready reports (agent.go owns HostSFU port reporting).
 	eng.mu.Lock()
 	eng.roster[7] = protocol.VoiceMember{PeerID: 7, IsHost: true}
 	eng.serverRoute = protocol.VoiceRouteUpdate{
@@ -1954,11 +1953,8 @@ func TestVoiceEngineHostBindFallbackAndColdStartGrace(t *testing.T) {
 	eng.serverRoute.HostVoicePort = 48100
 	allowKnownPort := eng.canRecoverToHostLocked()
 	eng.mu.Unlock()
-	if !allowZeroPort {
-		t.Fatalf("expected Host peer to allow recovery probe when HostVoicePort == 0")
-	}
-	if allowKnownPort {
-		t.Fatalf("expected Host peer to stay blocked from overriding remote Guest HostDegraded when HostVoicePort > 0")
+	if allowZeroPort || allowKnownPort {
+		t.Fatalf("expected Host peer to stay blocked in VoiceEngine.canRecoverToHostLocked, got zero=%v known=%v", allowZeroPort, allowKnownPort)
 	}
 
 	// 3. Cold-start grace (2x HostTimeout): before any pong arrives, engine must not fail over

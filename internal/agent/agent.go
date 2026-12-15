@@ -778,6 +778,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		hostSFUMembers    []protocol.VoiceMember
 		hasHostSFUMembers bool
 		lastHostSFUReport time.Time
+		reannouncePending bool
 	)
 	buildMemberIPs := func(members []protocol.VoiceMember) map[uint64]net.IP {
 		memberIPs := make(map[uint64]net.IP, len(members))
@@ -824,6 +825,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		hostSFUMu.Lock()
 		sfu := hostSFU
+		if sfu != nil {
+			lastHostSFUReport = time.Now()
+		}
 		hostSFUMu.Unlock()
 		if sfu == nil {
 			return
@@ -838,24 +842,66 @@ func (a *Agent) Run(ctx context.Context) error {
 		if joined.Role != protocol.RoleHost || route.ForceVPS || route.ActiveHub != protocol.VoiceHubVPS {
 			return
 		}
+		// If server already knows HostVoicePort > 0 and Reason is HostDegraded,
+		// remote Guests are degraded while HostSFU itself is ready — let Guests recover.
 		if route.HostVoicePort > 0 && route.Reason != protocol.VoiceReasonHostOffline {
 			return
 		}
+		now := time.Now()
+		cooldown := 2 * time.Second
+		if route.Reason == protocol.VoiceReasonHostDegraded && route.HostVoicePort == 0 {
+			// Host itself was marked not-ready (e.g. transient Host VoiceEngine blip); wait
+			// 10s before re-announcing so we break any VPS deadlock without flapping.
+			cooldown = 10 * time.Second
+		}
+		var (
+			reportNow     bool
+			scheduleDelay time.Duration
+		)
 		hostSFUMu.Lock()
 		sfu := hostSFU
-		now := time.Now()
-		tooSoon := !lastHostSFUReport.IsZero() && now.Sub(lastHostSFUReport) < 2*time.Second
-		if sfu != nil && !tooSoon {
-			lastHostSFUReport = now
+		if sfu != nil && !hostSFUClosed {
+			if lastHostSFUReport.IsZero() || now.Sub(lastHostSFUReport) >= cooldown {
+				lastHostSFUReport = now
+				reportNow = true
+			} else if !reannouncePending {
+				reannouncePending = true
+				scheduleDelay = cooldown - now.Sub(lastHostSFUReport)
+			}
 		}
 		hostSFUMu.Unlock()
-		if sfu == nil || tooSoon {
+		if reportNow {
+			sigMu.Lock()
+			sig := activeSig
+			sigMu.Unlock()
+			reportHostSFU(sig)
 			return
 		}
-		sigMu.Lock()
-		sig := activeSig
-		sigMu.Unlock()
-		reportHostSFU(sig)
+		if scheduleDelay > 0 {
+			go func(wait time.Duration) {
+				timer := time.NewTimer(wait)
+				defer timer.Stop()
+				select {
+				case <-runCtx.Done():
+					hostSFUMu.Lock()
+					reannouncePending = false
+					hostSFUMu.Unlock()
+					return
+				case <-timer.C:
+				}
+				hostSFUMu.Lock()
+				reannouncePending = false
+				closed := hostSFUClosed
+				hostSFUMu.Unlock()
+				if closed || runCtx.Err() != nil {
+					return
+				}
+				sigMu.Lock()
+				sig := activeSig
+				sigMu.Unlock()
+				reportHostSFU(sig)
+			}(scheduleDelay)
+		}
 	}
 	attachHostSFU := func(sfu *voice.HostSFU) bool {
 		hostSFUMu.Lock()

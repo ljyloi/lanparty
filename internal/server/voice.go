@@ -601,6 +601,10 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 				if s.voice.maxMembers > 0 && maxMembers > s.voice.maxMembers {
 					maxMembers = s.voice.maxMembers
 				}
+				initialReason := protocol.VoiceReasonHostOffline
+				if roomHostOnline {
+					initialReason = protocol.VoiceReasonHostDegraded
+				}
 				s.voice.nextVPSChannelID++
 				ch = &VoiceChannelState{
 					ChannelID:      req.ChannelID,
@@ -617,7 +621,7 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 					HostVoiceIP:    roomHostVirtIP,
 					HostOnline:     roomHostOnline,
 					ActiveHub:      protocol.VoiceHubVPS,
-					Reason:         protocol.VoiceReasonHostOffline,
+					Reason:         initialReason,
 					SurvivalTokens: make(map[uint64]voiceSurvivalToken),
 					DegradedPeers:  make(map[uint64]time.Time),
 				}
@@ -1120,6 +1124,7 @@ func (s *Server) onVoiceHostStatus(client *wsClient, env protocol.Envelope) {
 		}
 		if req.Degraded {
 			ch.HostReady = false
+			ch.HostVoicePort = 0
 			ch.HostOnline = true
 			if !ch.ForceVPS {
 				ch.ActiveHub = protocol.VoiceHubVPS
@@ -1267,6 +1272,10 @@ func (s *Server) ensureRoomVoiceChannelLocked(roomCode string, roomID uint64, ti
 	if title == "" {
 		title = roomCode
 	}
+	initialReason := protocol.VoiceReasonHostOffline
+	if hostOnline {
+		initialReason = protocol.VoiceReasonHostDegraded
+	}
 	s.voice.nextVPSChannelID++
 	ch := &VoiceChannelState{
 		ChannelID:      roomCode,
@@ -1283,7 +1292,7 @@ func (s *Server) ensureRoomVoiceChannelLocked(roomCode string, roomID uint64, ti
 		HostVoiceIP:    hostVirtIP,
 		HostOnline:     hostOnline,
 		ActiveHub:      protocol.VoiceHubVPS,
-		Reason:         protocol.VoiceReasonHostOffline,
+		Reason:         initialReason,
 		SurvivalTokens: make(map[uint64]voiceSurvivalToken),
 		DegradedPeers:  make(map[uint64]time.Time),
 	}

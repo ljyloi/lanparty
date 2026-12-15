@@ -2414,4 +2414,33 @@ func TestRoomVoiceHostOnlineNotReadyReasonAndLateBindRecovery(t *testing.T) {
 	if promoted.ActiveHub != protocol.VoiceHubHost || promoted.Reason != protocol.VoiceReasonHostDirect || promoted.HostVoicePort != 48100 || !promoted.HostOnline {
 		t.Fatalf("expected promotion to host_direct on port 48100 after late HostSFU bind, got %+v", promoted)
 	}
+
+	// If Host itself transiently reports Degraded=true, server must clear HostVoicePort=0
+	// (distinguishing Host-not-ready from Guest-only degradation) so Host's agent can
+	// re-announce its real port and restore HostDirect cleanly instead of deadlocking on VPS.
+	sendEnvelope(t, hostWS, protocol.MsgVoiceHostStatus, protocol.VoiceHostStatusReport{
+		ChannelID: "late-sfu",
+		Ready:     false,
+		Degraded:  true,
+	})
+	degraded, err := protocol.UnmarshalPayload[protocol.VoiceRouteUpdate](readUntilType(t, guestWS, protocol.MsgVoiceRouteUpdate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if degraded.ActiveHub != protocol.VoiceHubVPS || degraded.Reason != protocol.VoiceReasonHostDegraded || degraded.HostVoicePort != 0 || !degraded.HostOnline {
+		t.Fatalf("expected Host self-degraded to switch to VPS with HostVoicePort=0, got %+v", degraded)
+	}
+
+	sendEnvelope(t, hostWS, protocol.MsgVoiceHostStatus, protocol.VoiceHostStatusReport{
+		ChannelID:     "late-sfu",
+		HostVoicePort: 48100,
+		Ready:         true,
+	})
+	recovered, err := protocol.UnmarshalPayload[protocol.VoiceRouteUpdate](readUntilType(t, guestWS, protocol.MsgVoiceRouteUpdate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered.ActiveHub != protocol.VoiceHubHost || recovered.Reason != protocol.VoiceReasonHostDirect || recovered.HostVoicePort != 48100 {
+		t.Fatalf("expected clean recovery back to host_direct after Host re-announced port, got %+v", recovered)
+	}
 }
