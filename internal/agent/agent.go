@@ -771,13 +771,13 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 
 	var (
-		hostSFUMu          sync.Mutex
-		hostSFU            *voice.HostSFU
-		hostSFUClosed      bool
-		hostSFUChanID      uint64
-		hostSFUMembers     []protocol.VoiceMember
-		hasHostSFUMembers  bool
-		lastHostSFUReport  time.Time
+		hostSFUMu         sync.Mutex
+		hostSFU           *voice.HostSFU
+		hostSFUClosed     bool
+		hostSFUChanID     uint64
+		hostSFUMembers    []protocol.VoiceMember
+		hasHostSFUMembers bool
+		lastHostSFUReport time.Time
 	)
 	buildMemberIPs := func(members []protocol.VoiceMember) map[uint64]net.IP {
 		memberIPs := make(map[uint64]net.IP, len(members))

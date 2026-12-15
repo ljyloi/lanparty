@@ -2415,4 +2415,3 @@ func TestRoomVoiceHostOnlineNotReadyReasonAndLateBindRecovery(t *testing.T) {
 		t.Fatalf("expected promotion to host_direct on port 48100 after late HostSFU bind, got %+v", promoted)
 	}
 }
-
