@@ -2345,3 +2345,74 @@ func TestExplicitVoiceLeaveRevokesSurvivalTokenAndEndpointHardening(t *testing.T
 		t.Fatalf("expected revoked survival token to fail with invalid_password, got %+v", errResp)
 	}
 }
+
+func TestRoomVoiceHostOnlineNotReadyReasonAndLateBindRecovery(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := DefaultConfig()
+	cfg.HTTPAddr = "127.0.0.1:0"
+	cfg.UDPAddr = "127.0.0.1:0"
+	cfg.ReconnectGrace = 0
+
+	srv := New(cfg)
+	httpAddr, _, _, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hostWS := dialTestWS(t, httpAddr)
+	defer hostWS.Close()
+	sendEnvelope(t, hostWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "late-sfu", Role: protocol.RoleHost, PlayerName: "Host", WGPubKey: "ls-h",
+	})
+	_ = readUntilType(t, hostWS, protocol.MsgRoomJoined)
+
+	guestWS := dialTestWS(t, httpAddr)
+	defer guestWS.Close()
+	sendEnvelope(t, guestWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		RoomCode: "late-sfu", Role: protocol.RoleGuest, PlayerName: "Guest1", WGPubKey: "ls-g1",
+	})
+	_ = readUntilType(t, guestWS, protocol.MsgRoomJoined)
+
+	// Guest joins room voice BEFORE Host has bound HostSFU (HostOnline=true, HostReady=false).
+	// Route must fall back to VPS with Reason=host_degraded, NOT misleading host_offline.
+	sendEnvelope(t, guestWS, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID: "late-sfu", PlayerName: "Guest1", VoicePubKey: "g1-vpk",
+	})
+	joined, err := protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](readUntilType(t, guestWS, protocol.MsgVoiceJoined))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if joined.Route.ActiveHub != protocol.VoiceHubVPS || !joined.Route.HostOnline {
+		t.Fatalf("expected VPS fallback with HostOnline=true before HostSFU binds, got %+v", joined.Route)
+	}
+	if joined.Route.Reason != protocol.VoiceReasonHostDegraded {
+		t.Fatalf("expected Reason=%q when Host is online but HostSFU not ready, got %q", protocol.VoiceReasonHostDegraded, joined.Route.Reason)
+	}
+
+	// Host (not even in voice) must receive MsgVoiceRoster with Guest1 so HostSFU ACL can be primed.
+	hostRoster, err := protocol.UnmarshalPayload[protocol.VoiceRosterEvent](readUntilType(t, hostWS, protocol.MsgVoiceRoster))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hostRoster.Members) != 1 || hostRoster.Members[0].PeerID != joined.PeerID {
+		t.Fatalf("expected Host to receive VoiceRoster containing Guest1, got %+v", hostRoster.Members)
+	}
+
+	// Host finishes delayed HostSFU bind and reports Ready=true, HostVoicePort=48100.
+	// Guest must immediately receive VoiceRouteUpdate promoting channel to Host SFU (host_direct).
+	sendEnvelope(t, hostWS, protocol.MsgVoiceHostStatus, protocol.VoiceHostStatusReport{
+		ChannelID:     "late-sfu",
+		HostVoicePort: 48100,
+		Ready:         true,
+	})
+	promoted, err := protocol.UnmarshalPayload[protocol.VoiceRouteUpdate](readUntilType(t, guestWS, protocol.MsgVoiceRouteUpdate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if promoted.ActiveHub != protocol.VoiceHubHost || promoted.Reason != protocol.VoiceReasonHostDirect || promoted.HostVoicePort != 48100 || !promoted.HostOnline {
+		t.Fatalf("expected promotion to host_direct on port 48100 after late HostSFU bind, got %+v", promoted)
+	}
+}
+
