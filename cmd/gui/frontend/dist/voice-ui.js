@@ -638,6 +638,12 @@
 
   function renderBadgeContent(el, mode, text, isPreview) {
     if (!el) return;
+    const label = text || '未连接语音';
+    const key = (isPreview ? '1' : '0') + '|' + String(mode || '') + '|' + label;
+    if (el.dataset.lpBadgeKey === key && el.childNodes.length > 0) {
+      return;
+    }
+    el.dataset.lpBadgeKey = key;
     el.textContent = '';
     if (isPreview) {
       if (window.LPIcons) el.appendChild(window.LPIcons.create('mic', 11));
@@ -652,7 +658,7 @@
       el.appendChild(dot);
     }
     const sp = document.createElement('span');
-    sp.textContent = text || '未连接语音';
+    sp.textContent = label;
     el.appendChild(sp);
   }
 
@@ -1121,11 +1127,20 @@
     } catch (_) {}
   }
 
-  function applyVoiceSnapshot(snap) {
+  let voiceControlPending = 0;
+  let voiceControlGuardUntil = 0;
+
+  function applyVoiceSnapshot(snap, fromLevels) {
     if (!snap) return;
     const prevConnected = !!voiceState.connected;
     const prevChannelID = voiceState.channel_id || '';
     const prevPeersKey = JSON.stringify(Object.keys(peerStateByID).sort());
+    if (fromLevels && (voiceControlPending > 0 || Date.now() < voiceControlGuardUntil)) {
+      snap = Object.assign({}, snap, {
+        muted: voiceState.muted,
+        deafened: voiceState.deafened
+      });
+    }
     voiceState = snap;
     updatePeerLookup(snap.peers);
     renderVoiceDock();
@@ -1648,31 +1663,63 @@
       });
     }
     async function toggleMuteAction() {
-      if (!voiceState.connected) {
+      if (!voiceState.connected && !voiceState.local_preview_only) {
         if (app()) app().showToast('当前未加入语音频道');
         return;
       }
       if (!backend() || typeof backend().SetVoiceMuted !== 'function') return;
+      const nextMuted = !voiceState.muted;
+      const prevMuted = !!voiceState.muted;
+      const prevDeafened = !!voiceState.deafened;
+      voiceControlPending++;
+      voiceState = Object.assign({}, voiceState, {
+        muted: nextMuted,
+        deafened: nextMuted ? prevDeafened : false
+      });
+      renderVoiceDock();
+      updateInlineMemberVoiceIndicators();
       try {
-        const snap = await backend().SetVoiceMuted(!voiceState.muted);
-        applyVoiceSnapshot(snap);
+        const snap = await backend().SetVoiceMuted(nextMuted);
+        voiceControlGuardUntil = Date.now() + 250;
+        applyVoiceSnapshot(snap, false);
         if (app()) app().showToast(snap.muted ? '已闭麦' : '已开麦');
       } catch (err) {
+        voiceState = Object.assign({}, voiceState, { muted: prevMuted, deafened: prevDeafened });
+        renderVoiceDock();
+        updateInlineMemberVoiceIndicators();
         if (app()) app().showToast('切换麦克风失败：' + (err && err.message ? err.message : err), true);
+      } finally {
+        voiceControlPending = Math.max(0, voiceControlPending - 1);
       }
     }
     async function toggleDeafenAction() {
-      if (!voiceState.connected) {
+      if (!voiceState.connected && !voiceState.local_preview_only) {
         if (app()) app().showToast('当前未加入语音频道');
         return;
       }
       if (!backend() || typeof backend().SetVoiceDeafened !== 'function') return;
+      const nextDeafened = !voiceState.deafened;
+      const prevMuted = !!voiceState.muted;
+      const prevDeafened = !!voiceState.deafened;
+      voiceControlPending++;
+      voiceState = Object.assign({}, voiceState, {
+        deafened: nextDeafened,
+        muted: nextDeafened ? true : prevMuted
+      });
+      renderVoiceDock();
+      updateInlineMemberVoiceIndicators();
       try {
-        const snap = await backend().SetVoiceDeafened(!voiceState.deafened);
-        applyVoiceSnapshot(snap);
+        const snap = await backend().SetVoiceDeafened(nextDeafened);
+        voiceControlGuardUntil = Date.now() + 250;
+        applyVoiceSnapshot(snap, false);
         if (app()) app().showToast(snap.deafened ? '已闭耳' : '已恢复收听');
       } catch (err) {
+        voiceState = Object.assign({}, voiceState, { muted: prevMuted, deafened: prevDeafened });
+        renderVoiceDock();
+        updateInlineMemberVoiceIndicators();
         if (app()) app().showToast('切换耳机静音失败：' + (err && err.message ? err.message : err), true);
+      } finally {
+        voiceControlPending = Math.max(0, voiceControlPending - 1);
       }
     }
     window._lpVoiceToggleMute = toggleMuteAction;
@@ -1777,8 +1824,8 @@
     window.addEventListener('blur', releasePTTFallback);
 
     if (window.runtime && typeof window.runtime.EventsOn === 'function') {
-      window.runtime.EventsOn('voice:state', applyVoiceSnapshot);
-      window.runtime.EventsOn('voice:levels', applyVoiceSnapshot);
+      window.runtime.EventsOn('voice:state', function (snap) { applyVoiceSnapshot(snap, false); });
+      window.runtime.EventsOn('voice:levels', function (snap) { applyVoiceSnapshot(snap, true); });
       window.runtime.EventsOn('voice:route', function (badge) {
         if (!badge) return;
         voiceState.route_badge = badge;

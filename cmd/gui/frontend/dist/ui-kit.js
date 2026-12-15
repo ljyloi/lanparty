@@ -47,8 +47,14 @@
 
   function setButtonIconLabel(btn, iconName, text, size) {
     if (!btn) return;
+    const sz = size || 13;
+    const key = String(iconName || '') + '|' + String(text || '') + '|' + String(sz);
+    if (btn.dataset.lpBtnKey === key && btn.childNodes.length > 0) {
+      return;
+    }
+    btn.dataset.lpBtnKey = key;
     btn.textContent = '';
-    if (iconName) btn.appendChild(createIcon(iconName, size || 13));
+    if (iconName) btn.appendChild(createIcon(iconName, sz));
     if (text) {
       const span = document.createElement('span');
       span.textContent = text;

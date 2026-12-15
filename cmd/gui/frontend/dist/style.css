@@ -2063,6 +2063,11 @@ input[type="number"]:focus {
   font-size: 11px;
 }
 
+.voice-ctrl-btn > *,
+.voice-badge > * {
+  pointer-events: none;
+}
+
 /* Side-by-side Topology + Members starting at 1080px, with 1-click Topology collapse */
 .live-grid {
   grid-template-columns: minmax(224px, 256px) minmax(0, 1fr);
