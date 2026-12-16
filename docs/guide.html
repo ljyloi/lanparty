@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>使用手册 — LANParty 虚拟局域网联机工具</title>
-  <meta name="description" content="LANParty 完整使用手册：Windows/macOS/Linux 安装配置、房间邀请口令开黑、双模 E2EE 语音与设备热切换、房间共享架文件互传、三端原生系统托盘、热门游戏联机步骤、网络体检、VPS 自托管部署与排障指南。">
+  <meta name="description" content="LANParty 完整使用手册：多端安装与应用内 SHA-256 更新、LPN1 节点分享与 lanparty:// 链接、4 档 RNNoise AI 降噪与抗电流麦、房间共享架文件互传、三端原生系统托盘、游戏插件本地控制 API、VPS 自托管与排障指南。">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="site.css">
 </head>
@@ -49,12 +49,12 @@
       <div class="toc-group">
         <div class="toc-title">玩家指南</div>
         <ul class="toc-list">
-          <li><a href="#install">1. 下载与安装</a></li>
-          <li><a href="#session">2. 建房与一键加入</a></li>
+          <li><a href="#install">1. 安装与一键更新</a></li>
+          <li><a href="#session">2. 节点分享与建房加入</a></li>
           <li><a href="#games">3. 热门游戏联机实操</a></li>
-          <li><a href="#voice">4. 开黑语音频道</a></li>
+          <li><a href="#voice">4. 开黑语音与降噪调优</a></li>
           <li><a href="#transfer">5. 文件互传与共享架</a></li>
-          <li><a href="#desktop">6. 系统托盘与快捷键</a></li>
+          <li><a href="#desktop">6. 托盘、单实例与插件 API</a></li>
           <li><a href="#telemetry">7. 网络体检与遥测</a></li>
         </ul>
       </div>
@@ -62,7 +62,7 @@
       <div class="toc-group">
         <div class="toc-title">部署与进阶</div>
         <ul class="toc-list">
-          <li><a href="#vps">8. 自托管 VPS 部署</a></li>
+          <li><a href="#vps">8. 自托管 VPS 与镜像加速</a></li>
           <li><a href="#cli">9. 命令行参数速查</a></li>
           <li><a href="#faq">10. 常见问题排障 FAQ</a></li>
         </ul>
@@ -72,24 +72,24 @@
     <article class="docs-article">
       <h1>LANParty 使用手册</h1>
       <p class="lead">
-        从零上手多端客户端、一分钟联机开黑、使用双模 E2EE 语音与房间共享架文件互传、读懂 NAT 与路径指标，以及部署属于自己朋友圈的轻量级自托管服务器。
+        从零上手多端客户端与应用内一键更新、使用可点击链接 30 秒开黑、调优 4 档 RNNoise AI 降噪与抗电流麦语音、通过共享架直连互传 Mod、接入游戏插件本地控制 API，以及部署带加速镜像的自托管 VPS 服务器。
       </p>
 
       <div id="guideSearchEmpty" class="callout warn" hidden>
         <strong>没有找到匹配的章节</strong>
-        <p>请尝试更换关键字（例如：wintun、macOS、语音、麦克风、共享架、托盘、快捷键、防火墙、对称 NAT、Docker）。</p>
+        <p>请尝试更换关键字（例如：wintun、更新、镜像、降噪、电流麦、LPN1、lanparty://、共享架、托盘、插件、对称 NAT、Docker）。</p>
       </div>
 
       <!-- 1. Install -->
       <section id="install" class="docs-section">
-        <h2>1. 下载与安装</h2>
+        <h2>1. 下载、安装与应用内一键更新</h2>
         <p>
-          前往 <a href="https://github.com/ljyloi/lanparty/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> 下载对应平台的预编译包（桌面 GUI 前端资产已全部内嵌在单个二进制中，无需安装 Node.js 或其他运行时）。也可以先在 <a href="gui-preview.html">在线界面预览</a> 中直接体验完整桌面端 UI。
+          前往 <a href="https://github.com/ljyloi/lanparty/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> 下载对应平台的预编译包（桌面 GUI 前端资产与离线 RNNoise AI 降噪模型已全部内嵌在单个二进制中，无需安装 Node.js 或其他运行时）。也可以先在 <a href="gui-preview.html">在线界面预览</a> 中体验完整桌面端 UI。
         </p>
 
         <h3>Windows（amd64）</h3>
         <ol>
-          <li><strong>推荐（安装版）</strong>：下载 <strong><code>LANParty-Setup-windows-amd64.exe</code></strong> 并双击运行向导，自动安装到 <code>C:\Program Files\LANParty</code>，内置官方签名 <code>wintun.dll</code> 与桌面/开始菜单快捷方式；后续可直接覆盖升级，或在 Windows「设置 → 应用」中一键卸载。</li>
+          <li><strong>推荐（安装版）</strong>：下载 <strong><code>LANParty-Setup-windows-amd64.exe</code></strong> 并双击运行向导，自动安装到 <code>C:\Program Files\LANParty</code>，内置官方签名 <code>wintun.dll</code>、桌面/开始菜单快捷方式与 <code>lanparty://</code> 自定义协议注册；后续支持应用内一键覆盖升级，或在 Windows「设置 → 应用」中干净卸载（自动清理协议注册表）。</li>
           <li><strong>便携（免安装版）</strong>：下载 <code>lanparty-gui-windows-amd64.zip</code>（同样已内置 <code>wintun.dll</code>），解压后直接双击 <code>lanparty-gui.exe</code>。</li>
           <li><strong>一键提权与自动防火墙放行</strong>：程序已嵌入 <code>requireAdministrator</code> 清单，双击即自动弹出 UAC 确认框；启动时自动为虚拟局域网流量添加 Windows 防火墙放行规则（首次运行未商业签名的安装包若触发 SmartScreen 提示，点「更多信息 → 仍要运行」即可）。</li>
         </ol>
@@ -104,7 +104,7 @@
           <li><strong>Apple Silicon（M 系列芯片）</strong>：下载 <code>lanparty-gui-darwin-arm64.zip</code>。</li>
           <li><strong>Intel 芯片</strong>：下载 <code>lanparty-gui-darwin-amd64.zip</code>。</li>
         </ul>
-        <p>解压得到 <code>LANParty.app</code> 后，在「终端 (Terminal)」中执行：</p>
+        <p>解压得到 <code>LANParty.app</code>（已内置 <code>CFBundleURLTypes</code> 支持 <code>lanparty://</code> 深度链接）后，在「终端 (Terminal)」中执行：</p>
         <div class="code-block">
           <div class="code-block-head">
             <span>macOS Terminal</span>
@@ -118,7 +118,7 @@ sudo ./LANParty.app/Contents/MacOS/lanparty-gui</code></pre>
         </div>
 
         <h3>Linux（amd64）</h3>
-        <p>确保系统存在 <code>/dev/net/tun</code> 设备。推荐为二进制授予 <code>CAP_NET_ADMIN</code> 能力，之后直接以普通桌面用户启动，无需每次 <code>sudo</code>：</p>
+        <p>确保系统存在 <code>/dev/net/tun</code> 设备。推荐为二进制授予 <code>CAP_NET_ADMIN</code> 能力，之后直接以普通桌面用户启动（首次启动自动生成用户级 <code>.desktop</code> 并注册 <code>lanparty://</code> 协议）：</p>
         <div class="code-block">
           <div class="code-block-head">
             <span>Linux Shell</span>
@@ -133,22 +133,27 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
         <p>
           Releases 同步提供基于原生 <code>VpnService</code> 与 Jetpack Compose 的 Android 客户端 APK（支持 <code>arm64</code> / <code>amd64</code>），可直接输入信令地址或粘贴 <code>LP1-...</code> 邀请口令加入局域网房间（移动端体验仍在持续打磨中）。
         </p>
+
+        <h3>应用内一键更新（SHA-256 强制校验 + VPS 镜像加速）</h3>
+        <ul>
+          <li><strong>自动检测与一键弹窗</strong>：客户端启动后会静默检查最新版本；有新版时顶栏显示「<strong>发现新版本</strong>」徽章（也可在「网络体检」点击「<strong>检查更新</strong>」），打开应用内更新弹窗即可查看完整更新日志与实时下载进度条。</li>
+          <li><strong>自建 VPS 镜像加速</strong>：若直连 GitHub 缓慢或失败，客户端会自动回落到已配置的 <code>lanparty-server</code> 节点镜像（也可在更新弹窗主动勾选「<strong>优先通过当前 VPS 节点加速下载</strong>」）。</li>
+          <li><strong>强制 SHA-256 完整性校验</strong>：下载安装包前先获取 <code>SHA256SUMS.txt</code>，下载完成后进行恒定时间 SHA-256 校验；任何篡改或损坏都会立即中止并删除临时文件。</li>
+          <li><strong>三端自动应用</strong>：Windows 安装版自动启动更新向导覆盖升级，绿色版退出后自动替换重启；Linux 自动等待单实例锁释放后原地替换重启；macOS 校验解压后自动在 Finder 中高亮新版 <code>LANParty.app</code>。</li>
+        </ul>
       </section>
 
       <!-- 2. Session -->
       <section id="session" class="docs-section">
-        <h2>2. 建房与一键加入</h2>
+        <h2>2. 节点配置分享、建房与一键加入</h2>
 
-        <h3>第一步：连接信令服务器（自动完成网络体检与大厅加载）</h3>
+        <h3>第一步：连接信令服务器（或用好友节点链接一键导入）</h3>
         <p>
           首次启动尚未配置信令服务器时，「<strong>联机大厅</strong>」顶部会弹出引导卡片：填入信令地址（例如 <code>wss://party.example.com/ws</code>）与群密钥（若服务端启用了 <code>-secret</code>），点击「<strong>连接信令并检测网络</strong>」即可。连上信令后不会立即创建虚拟网卡，而是自动完成双栈网络体检（含代理 TUN 绕过状态）并展示在线房间大厅。
         </p>
-        <p>
-          如需管理多个常用节点预设、修改玩家昵称或开启仅中继模式，可随时点击左下角「<strong>节点与玩家设置</strong>」弹窗；也可以在顶栏点击「<strong>断开信令</strong>」随时切换到其他信令服务器。
-        </p>
-        <div class="callout">
-          <strong>朋友不用手动填服务器！</strong>
-          <p>只要房主建好房间后复制 <code>LP1-...</code> 邀请口令发给朋友，朋友无需预先配置信令服务器，直接粘贴到大厅底部输入框点「加入房间」即可自动带入信令地址、群密钥、房间号与密码。</p>
+        <div class="callout ok">
+          <strong>群主 / 房主福利：一键发链接给朋友自动配好 VPS 节点（<code>LPN1-...</code>）</strong>
+          <p>打开左下角「<strong>节点设置 → 好友一键配置</strong>」，点「<strong>复制节点分享链接</strong>」即可得到微信 / QQ 可直接点击的 <code>https://ljyloi.github.io/lanparty/go.html#setup=LPN1-...</code>（或点「复制节点口令」获取 <code>LPN1-...</code>）。口令全程保留在 URL <code>#</code> 锚点后，<strong>不会发送给 GitHub Pages 或任何第三方服务器</strong>；好友点击链接或粘贴到大厅底部输入框，确认后即自动保存节点并连入大厅。</p>
         </div>
 
         <h3>第二步：房主创建房间（Host Hub）</h3>
@@ -156,13 +161,14 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
           <li>如果朋友间不确定谁网络最好，大家连上信令后直接查看大厅顶部的「本机网络状态」（或切到左侧「<strong>网络体检</strong>」查看双栈卡片与打洞可行性评级），优先选<strong>原生 IPv6 可达</strong>或<strong>公网 IPv4 / Cone NAT</strong> 的玩家当房主。</li>
           <li>在「联机大厅」点击右上角「<strong>+ 创建房间</strong>」弹出建房窗口，点选上方的游戏预设（如「文明 6 62900」或「Minecraft 25565」）。</li>
           <li>确认随机生成的 4 位房间号（可选填房间密码），点击「<strong>创建并进入房间</strong>」——此时才建立虚拟局域网连接并进入房间工作台。</li>
-          <li>建房成功后，房主固定获得虚拟 IP <code>10.10.0.1</code>。点击顶部房间指标卡上的高亮按钮「<strong>复制口令</strong>」，发到开黑群里即可。</li>
+          <li>建房成功后，房主固定获得虚拟 IP <code>10.10.0.1</code>。顶部房间指标栏提供三个一键按钮：<strong>房号</strong>（同大厅好友直接填）、<strong>口令</strong>（<code>LP1-...</code>，含服务器/密钥/房号/密码）与<strong>链接</strong>（微信/QQ 可直接点击的 <code>go.html#join=...</code> 网页中转链接）。</li>
         </ol>
 
         <h3>第三步：朋友加入房间（Guest Spoke）</h3>
         <ol>
+          <li><strong>微信 / QQ 点击分享链接一键拉起</strong>：点击房主发来的网页中转链接（或原生 <code>lanparty://join/...</code>），直接唤醒已安装的 LANParty 并弹出确认框，点确认即自动入房。</li>
           <li><strong>大厅一键入房</strong>：在「联机大厅」找到房主房间，直接点击「<strong>进入房间</strong>」（加密房间会弹出密码输入框）；进房后自动建立虚拟局域网并分配 <code>10.10.0.2</code>、<code>10.10.0.3</code>……</li>
-          <li><strong>口令 / 房号快速加入</strong>：在大厅底部「口令 / 房号加入」栏粘贴 <code>LP1-...</code> 邀请口令（或输入房间号与密码），点击「<strong>加入房间</strong>」即可。</li>
+          <li><strong>万能输入框快速识别</strong>：在大厅底部输入框粘贴 <code>LP1-...</code> 邀请口令、<code>LPN1-...</code> 节点口令、<code>lanparty://...</code>、<code>go.html#...</code> 链接或直接输入 4 位房间号，客户端自动识别并一键执行。</li>
         </ol>
 
         <h3>断线重连保护</h3>
@@ -237,9 +243,9 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
 
       <!-- 4. Voice -->
       <section id="voice" class="docs-section">
-        <h2>4. 开黑语音频道</h2>
+        <h2>4. 开黑语音频道与降噪调优</h2>
         <p>
-          LANParty 内置双模端到端加密（<code>roomcrypto</code>：X25519 + ChaCha20-Poly1305）语音引擎，兼顾「未进游戏先聊天」和「房主掉线不断麦」两种开黑场景：
+          LANParty 内置双模端到端加密（<code>roomcrypto</code>：X25519 + ChaCha20-Poly1305）语音引擎，兼顾「未进游戏先聊天」、「房主掉线不断麦」以及复杂电脑环境的 AI 降噪与抗电流麦保护：
         </p>
 
         <h3>大厅语音频道 vs 房间内语音</h3>
@@ -284,12 +290,51 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
           </table>
         </div>
 
-        <h3>麦克风 / 耳机热切换、试听与降噪调音</h3>
+        <h3>4 档语音降噪与抗电流麦引擎</h3>
+        <p>打开底部语音条「<strong>设置</strong>」可在 4 种降噪模式间热切换，配合「<strong>本地试麦</strong>」边说边实时 A/B 试听效果：</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>降噪模式</th>
+                <th>核心算法管线</th>
+                <th>适用场景</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="tag ok">AI (RNNoise)</span></td>
+                <td>离线内嵌 <code>rnnoise.wasm</code> 神经网络（AudioWorklet 独立线程）</td>
+                <td><strong>默认推荐</strong>：强力过滤机械键盘、风扇与突发杂音，人声自然清晰</td>
+              </tr>
+              <tr>
+                <td><span class="tag v6">强力频域 (STFT)</span></td>
+                <td>纯 Go 48 kHz 24-Bark STFT MMSE-LSA 频谱抑制</td>
+                <td>低 CPU 占用或禁用 WASM 时的强力降噪备选，稳态底噪压制明显</td>
+              </tr>
+              <tr>
+                <td><span class="tag v4">标准</span></td>
+                <td>系统 WebRTC 轻量降噪</td>
+                <td>环境安静、追求最低介入与原声保留</td>
+              </tr>
+              <tr>
+                <td><span class="tag">关闭</span></td>
+                <td>仅保留基础高通与电平处理</td>
+                <td>已有专业外置声卡 / 硬件降噪时使用</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout">
+          <strong>底层三重抗电流声 / 防爆音保护</strong>
+          <p>音频桥自动启用 <strong>44.1 kHz 连续相位四点三次 Hermite 重采样</strong>（根除部分 USB 麦在重采样时产生的 ~345 Hz 数字蜂鸣）、<strong>自适应 50/60 Hz 交流工频谐波陷波</strong>（抑制机箱接地或充电器导致的「嗡嗡电流麦」），以及<strong>播放端 3 ms 淡入淡出交叉淡变</strong>（消除丢包欠载时的咔哒爆破音）。</p>
+        </div>
+
+        <h3>麦克风 / 耳机热切换、试听与按键说话（PTT）</h3>
         <ul>
-          <li><strong>麦克风与耳机切选即生效</strong>：点击底部语音条「<strong>设置</strong>」进入语音设置弹窗，自动完成权限预热枚举并展示真实硬件名称（如 <code>HyperX QuadCast S</code>、<code>AirPods Pro</code>）。在下拉框切换输入或输出设备后会<strong>立即持久化并热切换到当前通话 / 回环</strong>，无需退出频道。</li>
+          <li><strong>麦克风与耳机切选即生效</strong>：语音设置弹窗自动完成权限预热枚举并展示真实硬件名称（如 <code>HyperX QuadCast S</code>、<code>AirPods Pro</code>）。在下拉框切换输入或输出设备后会<strong>立即持久化并热切换到当前通话 / 回环</strong>，无需退出频道。</li>
           <li><strong>一键试听耳机 &amp; 热插拔自动恢复</strong>：点击「<strong>试听耳机</strong>」会直接通过当前选中的输出设备播放三音提示音确认通路；通话中途拔掉 USB/蓝牙麦或耳机时，客户端自动检测设备变更并回退到系统默认设备重启音频桥，不卡死麦克风。（注：部分不支持浏览器 <code>setSinkId</code> 的 WebView 平台会自动由操作系统默认音频输出接管，弹窗会明确给出提示。）</li>
-          <li><strong>自由麦 / 按键说话（PTT）与本地试麦</strong>：默认自由麦（VAD 门限 + 300ms 尾音保持防吃字）；切至 PTT 可自定义快捷键，Windows 支持游戏全屏下全局监听。内置回声消除（AEC）、降噪与自动增益（AGC），点「<strong>本地试麦</strong>」可实时回听处理后人声。</li>
-          <li><strong>每人独立音量</strong>：在语音频道成员列表中可单独调节每位队友音量（<code>0%</code>–<code>200%</code>，带防爆音软限幅）或仅本地静音某位队友。</li>
+          <li><strong>自由麦 / 按键说话（PTT）与每人独立音量</strong>：默认自由麦（VAD 门限 + 300ms 尾音保持防吃字）；切至 PTT 可自定义快捷键，Windows 支持游戏全屏下全局监听。成员列表中可单独调节每位队友音量（<code>0%</code>–<code>200%</code>，带防爆音软限幅）或仅本地静音某位队友。</li>
         </ul>
       </section>
 
@@ -312,18 +357,18 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
         </ul>
       </section>
 
-      <!-- 6. Desktop Tray & Shortcuts -->
+      <!-- 6. Desktop Tray, Single Instance, Shortcuts & Plugin API -->
       <section id="desktop" class="docs-section">
-        <h2>6. 系统托盘与全局快捷键</h2>
+        <h2>6. 系统托盘、单实例锁、快捷键与插件接口</h2>
 
-        <h3>三端原生系统托盘（零外部依赖）</h3>
+        <h3>三端原生系统托盘与单实例锁（SingleInstanceLock）</h3>
         <p>
-          桌面端在 Windows（Win32 <code>Shell_NotifyIconW</code>）、macOS（原生菜单栏 <code>NSStatusBar</code>）与 Linux（D-Bus <code>StatusNotifierItem</code>）均内置原生系统托盘：
+          桌面端内置 Wails <strong>单实例锁</strong>，并在 Windows（Win32 <code>Shell_NotifyIconW</code>）、macOS（原生菜单栏 <code>NSStatusBar</code>）与 Linux（D-Bus <code>StatusNotifierItem</code>）均内置零依赖原生系统托盘：
         </p>
         <ul>
+          <li><strong>防多开唤醒</strong>：客户端已最小化或收进托盘时，再次双击图标或点击外部 <code>lanparty://</code> 链接会直接把现有窗口拉回前台并处理事件，不会启动重复进程。</li>
           <li><strong>动态右键菜单</strong>：无需切出游戏窗口即可直接查看当前房间/语音状态、显示主窗口、一键复制 <code>LP1-...</code> 邀请口令、快速闭麦 / 全静音，或彻底退出程序。</li>
-          <li><strong>关闭窗口收进托盘</strong>：在左下角「节点与玩家设置」中勾选「<strong>关闭窗口时直接收进系统托盘</strong>」，点击窗口关闭按钮即可隐藏到托盘后台挂机。</li>
-          <li><strong>活动会话防误关确认</strong>：未开启直接收进托盘时，如果当前正处于房间联机、语音频道或文件传输中，点击关闭按钮会弹出防误关确认，支持一键「收进托盘继续挂机」或安全断开并退出。</li>
+          <li><strong>关闭窗口收进托盘 &amp; 防误关确认</strong>：在左下角「节点设置」勾选「<strong>关闭窗口时直接收进系统托盘</strong>」即可直接隐藏后台挂机；未勾选时若正处于房间、语音或传文件状态，关闭会弹出防误关确认。</li>
         </ul>
 
         <h3>桌面端快捷键速查</h3>
@@ -339,11 +384,23 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
               <tr><td class="mono">Ctrl + M / ⌘ + M</td><td>切换语音闭麦 / 开麦（输入框聚焦时自动忽略防误触）</td></tr>
               <tr><td class="mono">Ctrl + D / ⌘ + D</td><td>切换语音全静音（同时静音耳机与麦克风）</td></tr>
               <tr><td class="mono">Ctrl + K / ⌘ + K</td><td>大厅视图聚焦房间搜索框；房间视图打开「上架到共享架」弹窗</td></tr>
-              <tr><td class="mono">Ctrl + , / ⌘ + ,</td><td>打开「节点与玩家设置」弹窗</td></tr>
-              <tr><td class="mono">Esc</td><td>关闭当前打开的弹窗或抽屉</td></tr>
+              <tr><td class="mono">Ctrl + , / ⌘ + ,</td><td>打开「节点设置」弹窗</td></tr>
+              <tr><td class="mono">Esc</td><td>关闭当前打开的弹窗（含更新弹窗）或抽屉</td></tr>
             </tbody>
           </table>
         </div>
+
+        <h3>游戏 Mod / 启动器一键拉起与本机控制 API</h3>
+        <p>
+          想要在 Minecraft / 泰拉瑞亚 / 星露谷等局域网游戏内点击「开放局域网」时自动拉起 LANParty 建房并生成邀请链接？客户端内置了两套零依赖本机集成能力：
+        </p>
+        <ul>
+          <li><strong>静默协议拉起</strong>：调用 <code>lanparty://launch?minimized=1</code> 在后台静默启动客户端（不抢占游戏全屏焦点）。</li>
+          <li><strong>鉴权本机 HTTP / SSE API</strong>：客户端运行时在用户目录写入 <code>0600</code> 权限的 <code>ipc.json</code>（含随机回环端口与 Bearer 令牌，可在「节点设置」一键复制路径），暴露 <code>GET /v1/status</code>、<code>POST /v1/room/host</code>、<code>POST /v1/room/join</code>、<code>POST /v1/room/leave</code> 与 <code>GET /v1/events</code>（SSE），并支持 <code>owner_pid</code> 进程看门狗在游戏退出或崩溃后 3 秒内自动关房。</li>
+        </ul>
+        <p>
+          完整接口字段、安全约束与 Python 调用示例见 <a href="https://github.com/ljyloi/lanparty/blob/main/docs/plugin-api.md" target="_blank" rel="noopener">游戏插件与本机控制 API 文档 (docs/plugin-api.md) →</a>
+        </p>
       </section>
 
       <!-- 7. Telemetry -->
@@ -411,7 +468,7 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
 
       <!-- 8. VPS -->
       <section id="vps" class="docs-section">
-        <h2>8. 自托管 VPS 部署</h2>
+        <h2>8. 自托管 VPS 与镜像加速</h2>
         <p>
           LANParty 服务端非常轻量（内存占用通常 &lt; 30 MB，1 核 512 MB 的入门 VPS 即可轻松带几十人开黑）。双栈 VPS 可同时提供 IPv6 Echo 探测与中继；如果只有<strong>纯 IPv4 VPS</strong>（包括海外廉价 VPS）也完全可用——客户端会自动探测本机公网 IPv6 地址并通过信令交换，双栈玩家之间依然直接建立 4-over-6 国内直连。
         </p>
@@ -427,7 +484,7 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
               </tr>
             </thead>
             <tbody>
-              <tr><td class="mono">80 / 443</td><td class="mono">TCP</td><td>Caddy 自动申请/续签 Let's Encrypt TLS 证书与 HTTPS / WSS 信令</td></tr>
+              <tr><td class="mono">80 / 443</td><td class="mono">TCP</td><td>Caddy 自动申请/续签 Let's Encrypt TLS 证书、WSS 信令与同群更新镜像代理</td></tr>
               <tr><td class="mono">3478</td><td class="mono">UDP</td><td>主 UDP 加密中继、VPS 语音 SFU 与公网地址探测（Echo 端口 1）</td></tr>
               <tr><td class="mono">3479</td><td class="mono">UDP</td><td><strong>推荐放行</strong>：第二 Echo 端口（默认主端口 +1），用于双端口对称 NAT 精确分类</td></tr>
             </tbody>
@@ -460,6 +517,14 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=换一把你自己的群密钥
           <strong>手头暂时没有域名？</strong>
           <p>使用 <strong>Caddy 2.10+</strong> 即可直接给纯公网 IPv4 签发 Let's Encrypt 短期 IP 证书（<code>issuer acme { profile shortlived }</code>）；若 <code>443</code> 端口已被其他服务占用，可改用 <code>9443/tcp</code> 并保留 <code>80/tcp</code> 供 HTTP-01 自动续签，客户端填写 <code>wss://你的VPS_IP:9443/ws</code> 即可立即使用。后续绑定双栈域名（<code>A</code> + <code>AAAA</code>）后即可解锁 IPv4/IPv6 双栈中继择优。</p>
         </div>
+
+        <h3>内置客户端更新加速镜像（升级服务端零配置即用）</h3>
+        <p>升级到新版 <code>lanparty-server</code> 后，服务端自动为同群玩家提供白名单 Release 代理，彻底解决国内好友直连 GitHub 更新慢或超时的问题：</p>
+        <ul>
+          <li><strong><code>GET /api/release/latest</code></strong>：返回最新稳定版发布元信息，内置 <code>5 分钟</code> 内存缓存。</li>
+          <li><strong><code>GET /api/release/download/&lt;tag&gt;/&lt;asset&gt;</code></strong>：流式透传官方安装包与 <code>SHA256SUMS.txt</code>，严格限制仅放行官方白名单文件名与 <code>vX.Y.Z</code> 版本号（单文件上限 <code>64 MiB</code>，并发上限 <code>4</code>，重定向仅允许 <code>github.com</code> / <code>*.githubusercontent.com</code> 并自动剥离认证头）。</li>
+          <li><strong>群密钥保护</strong>：两个接口均强制校验 <code>X-LANParty-Secret</code>，不会被外部滥用为开放代理。</li>
+        </ul>
       </section>
 
       <!-- 9. CLI -->
@@ -528,11 +593,33 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=换一把你自己的群密钥
         </details>
 
         <details class="faq-item">
+          <summary>语音有电流麦、键盘风扇杂音或滋滋声怎么调？</summary>
+          <div class="faq-body">
+            <p>1. <strong>开启 AI / 强力频域降噪</strong>：打开底部语音「设置」，优先选择 <strong><code>AI (RNNoise)</code></strong>（离线神经网络过滤键盘/风扇/鼠标声）或 <strong><code>强力频域 (STFT)</code></strong>，点开「<strong>本地试麦</strong>」边说话边实时 A/B 切换对比。</p>
+            <p>2. <strong>抗电流麦底层保护</strong>：音频桥已内置 44.1 kHz 连续相位重采样（消除 ~345 Hz 数字蜂鸣）与自适应 50/60 Hz 交流工频谐波陷波（抑制接地嗡嗡声）。若仍有轻微环境底噪，可适当提高自由麦 VAD 灵敏度阈值或切换至按键说话（PTT）。</p>
+          </div>
+        </details>
+
+        <details class="faq-item">
           <summary>语音里看不到具体麦克风名称、切换耳机没反应或没有声音？</summary>
           <div class="faq-body">
             <p>1. <strong>设备名显示为空或通用名称</strong>：打开底部语音「设置」点击「<strong>刷新设备</strong>」，允许系统/WebView 的麦克风权限后即可显示真实硬件名称。</p>
             <p>2. <strong>确认耳机通路</strong>：在下拉框选好输出设备后直接点击「<strong>试听耳机</strong>」听三音提示音；若使用 macOS / Linux WebKit 提示由系统默认音频输出接管，直接在操作系统声音设置中切换默认输出设备即可立即生效。</p>
             <p>3. <strong>排查麦克风输入</strong>：开启「<strong>本地试麦</strong>」边说话边观察输入电平条，确认未被系统静音或物理静音键锁住，并适当调低自由麦（VAD）灵敏度阈值。</p>
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary>国内点击「检查更新」或下载更新很慢怎么办？</summary>
+          <div class="faq-body">
+            <p>先连上已升级到最新版的自建 <code>lanparty-server</code> 节点，然后在应用内更新弹窗中勾选「<strong>优先通过当前 VPS 节点加速下载</strong>」（如果 GitHub 直连超时也会自动回落到 VPS 镜像）。无论从哪个源下载，客户端都会强制用 <code>SHA256SUMS.txt</code> 做完整性校验后再安装。</p>
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary>在微信 / QQ 里点分享链接没有自动拉起客户端怎么办？</summary>
+          <div class="faq-body">
+            <p>部分聊天软件内置浏览器会拦截自定义协议拉起。此时静态中转页（<code>go.html</code>）会提供「用系统浏览器打开」或一键「<strong>复制口令</strong>」按钮：复制 <code>LP1-...</code>（房间）或 <code>LPN1-...</code>（节点）后，直接粘贴到 LANParty 大厅底部输入框即可自动识别执行。</p>
           </div>
         </details>
 
@@ -546,7 +633,7 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=换一把你自己的群密钥
         <details class="faq-item">
           <summary>关闭窗口时怎样收进系统托盘？Linux 托盘不显示怎么办？</summary>
           <div class="faq-body">
-            <p>在左下角「节点与玩家设置」中开启「<strong>关闭窗口时直接收进系统托盘</strong>」，即可点击关闭按钮直接后台挂机（右键托盘图标可快速闭麦、复制口令或彻底退出）。在 Linux 桌面环境（如 GNOME）下，需要启用系统 AppIndicator / StatusNotifierItem 托盘扩展；若当前桌面不支持托盘，客户端会自动隐藏该开关并优雅降级为最小化窗口挂机。</p>
+            <p>在左下角「节点设置」中开启「<strong>关闭窗口时直接收进系统托盘</strong>」，即可点击关闭按钮直接后台挂机（右键托盘图标可快速闭麦、复制口令或彻底退出）。在 Linux 桌面环境（如 GNOME）下，需要启用系统 AppIndicator / StatusNotifierItem 托盘扩展；若当前桌面不支持托盘，客户端会自动隐藏该开关并优雅降级为最小化窗口挂机。</p>
           </div>
         </details>
 
