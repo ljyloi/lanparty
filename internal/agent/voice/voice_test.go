@@ -2009,3 +2009,288 @@ func TestVoiceEngineHostBindFallbackAndColdStartGrace(t *testing.T) {
 		t.Fatalf("expected failover to VPS after 2x HostTimeout, got %+v", b)
 	}
 }
+
+func TestSpectralDenoiserExactCOLAReconstruction(t *testing.T) {
+	sd := newSpectralDenoiser()
+	passProf := spectralProfile{enabled: false}
+
+	// Generate 4 hops (1920 samples) of multi-tone signal and verify exact 1-hop-delayed
+	// Constant Overlap-Add reconstruction with < 1e-12 sample error.
+	total := stftHop * 4
+	in := make([]float64, total)
+	out := make([]float64, total)
+	for i := 0; i < total; i++ {
+		ts := float64(i) / float64(SampleRate)
+		in[i] = 0.45*math.Sin(2*math.Pi*261.63*ts) + 0.30*math.Sin(2*math.Pi*1046.5*ts) + 0.15*math.Cos(2*math.Pi*4400.0*ts)
+	}
+	for h := 0; h < 4; h++ {
+		off := h * stftHop
+		sd.processHop(out[off:off+stftHop], in[off:off+stftHop], passProf)
+	}
+
+	maxErr := 0.0
+	// After the first hop delay (480 samples), out[i] must match in[i-stftHop] to machine precision.
+	for i := stftHop; i < total; i++ {
+		diff := math.Abs(out[i] - in[i-stftHop])
+		if diff > maxErr {
+			maxErr = diff
+		}
+	}
+	if maxErr > 1e-12 {
+		t.Fatalf("STFT COLA reconstruction max error = %g, want <= 1e-12", maxErr)
+	}
+}
+
+func TestSpectralDenoiserSuppressesFanNoiseDuringSpeech(t *testing.T) {
+	cfg := DefaultSettings()
+	cfg.DenoiseMode = DenoiseModeStrong
+	cfg.AGCEnabled = false
+	cfg.VADThreshold = 0.025
+	dsp := NewCaptureDSP(cfg)
+
+	// Deterministic pseudo-random fan/static hiss (broadband white + low-freq fan hum).
+	var seed uint32 = 0x13579BDF
+	nextRand := func() float64 {
+		seed = seed*1664525 + 1013904223
+		return (float64(seed)/float64(0xFFFFFFFF))*2.0 - 1.0
+	}
+	genNoiseFrame := func(frameIdx int) []int16 {
+		buf := make([]int16, FrameSamples)
+		for i := 0; i < FrameSamples; i++ {
+			ts := float64(frameIdx*FrameSamples+i) / float64(SampleRate)
+			hiss := nextRand() * 900.0
+			fan := 350.0 * math.Sin(2*math.Pi*120.0*ts)
+			buf[i] = floatToInt16((hiss + fan) / 32768.0)
+		}
+		return buf
+	}
+
+	// 1. Feed 25 frames (500 ms) of steady fan/hiss noise alone.
+	var inNoiseRMS, outNoiseRMS float64
+	var lastNoise CaptureResult
+	for f := 0; f < 25; f++ {
+		nf := genNoiseFrame(f)
+		res := dsp.Process(nf, false)
+		if f >= 15 {
+			inNoiseRMS += float64(FrameRMS(nf))
+			outNoiseRMS += float64(res.Level)
+		}
+		lastNoise = res
+	}
+	noiseAttenDB := 20.0 * math.Log10((outNoiseRMS+1e-9)/(inNoiseRMS+1e-9))
+	if noiseAttenDB > -14.0 {
+		t.Fatalf("expected >14 dB attenuation on steady fan/hiss noise, got %.1f dB", noiseAttenDB)
+	}
+	if lastNoise.Speaking {
+		t.Fatalf("expected Speaking=false on steady fan/hiss noise (level=%.4f)", lastNoise.Level)
+	}
+
+	// 2. Now mix clear speech harmonics (300/600/1200 Hz) WITH the exact same steady fan/hiss!
+	// Measure high-frequency (>4 kHz) energy where ONLY fan hiss exists (zero speech).
+	// A broadband gate would give 0 dB attenuation here; STFT MMSE-LSA must still suppress >10 dB WHILE speaking!
+	hfEnergy := func(pcm []int16) float64 {
+		var re, im [stftFFTSize]float64
+		for i := 0; i < stftWinLen && i < len(pcm); i++ {
+			re[i] = (float64(pcm[i]) / 32768.0) * stftSqrtHann[i]
+		}
+		fft1024(&re, &im, false)
+		var e float64
+		// Bins 90..350 (~4.2 kHz .. 16.4 kHz) contain pure hiss and zero 300/600/1200 Hz speech.
+		for k := 90; k <= 350; k++ {
+			e += re[k]*re[k] + im[k]*im[k]
+		}
+		return e
+	}
+
+	var inHF, outHF float64
+	var speechRes CaptureResult
+	for f := 25; f < 45; f++ {
+		nf := genNoiseFrame(f)
+		mixed := make([]int16, FrameSamples)
+		for i := 0; i < FrameSamples; i++ {
+			ts := float64(f*FrameSamples+i) / float64(SampleRate)
+			sp := 0.22*math.Sin(2*math.Pi*300.0*ts) + 0.14*math.Sin(2*math.Pi*600.0*ts) + 0.08*math.Sin(2*math.Pi*1200.0*ts)
+			mixed[i] = floatToInt16(clampFloat64(sp+float64(nf[i])/32768.0, -1, 1))
+		}
+		speechRes = dsp.Process(mixed, false)
+		if f >= 30 {
+			inHF += hfEnergy(mixed)
+			outHF += hfEnergy(speechRes.PCM)
+		}
+	}
+	if !speechRes.Speaking {
+		t.Fatalf("expected Speaking=true during speech+noise, level=%.4f", speechRes.Level)
+	}
+	inSpeechHissDB := 10.0 * math.Log10((outHF+1e-12)/(inHF+1e-12))
+	if inSpeechHissDB > -10.0 {
+		t.Fatalf("expected >10 dB out-of-band hiss suppression DURING active speech, got %.1f dB", inSpeechHissDB)
+	}
+}
+
+func TestDenoiseModeNormalizationAndExternalAwareness(t *testing.T) {
+	// Legacy DenoiseEnabled=false -> off; DenoiseEnabled=true -> ai.
+	sOff := Settings{DenoiseEnabled: false}.Normalized()
+	if sOff.DenoiseMode != DenoiseModeOff || sOff.DenoiseEnabled {
+		t.Fatalf("legacy off normalization failed: %+v", sOff)
+	}
+	sOn := Settings{DenoiseEnabled: true}.Normalized()
+	if sOn.DenoiseMode != DenoiseModeAI || !sOn.DenoiseEnabled {
+		t.Fatalf("legacy on normalization failed: %+v", sOn)
+	}
+	sStd := Settings{DenoiseMode: "standard"}.Normalized()
+	if sStd.DenoiseMode != DenoiseModeStandard || !sStd.DenoiseEnabled {
+		t.Fatalf("explicit standard normalization failed: %+v", sStd)
+	}
+	sExplicitOff := Settings{DenoiseEnabled: true, DenoiseMode: "off"}.Normalized()
+	if sExplicitOff.DenoiseMode != DenoiseModeOff || sExplicitOff.DenoiseEnabled {
+		t.Fatalf("explicit off must override DenoiseEnabled: %+v", sExplicitOff)
+	}
+
+	// Verify AI profile avoids heavy double-suppression when external RNNoise WASM is active,
+	// and falls back to strong Go STFT MMSE-LSA when external RNNoise is inactive.
+	pExt := profileForMode(DenoiseModeAI, true)
+	pFallback := profileForMode(DenoiseModeAI, false)
+	if !pExt.enabled || pExt.gMin <= pFallback.gMin*5 {
+		t.Fatalf("expected lighter gMin when external RNNoise is active: ext=%+v fallback=%+v", pExt, pFallback)
+	}
+	if !pFallback.enabled || pFallback.gMin > 0.05 {
+		t.Fatalf("expected strong STFT fallback when external RNNoise is inactive: %+v", pFallback)
+	}
+}
+
+func TestAdaptiveHumNotch50HzAnd60HzSuppression(t *testing.T) {
+	goertzelPower := func(samples []float64, freqHz float64) float64 {
+		coef := 2.0 * math.Cos(2.0*math.Pi*freqHz/float64(SampleRate))
+		var s1, s2 float64
+		n := len(samples)
+		for i, x := range samples {
+			w := 0.5 * (1.0 - math.Cos(2.0*math.Pi*float64(i)/float64(n)))
+			s0 := w*x + coef*s1 - s2
+			s2 = s1
+			s1 = s0
+		}
+		p := s1*s1 + s2*s2 - coef*s1*s2
+		if p < 0 {
+			return 0
+		}
+		return p
+	}
+
+	// 1. 50 Hz ground-loop hum (50/100/150/200 Hz) mixed with speech (330/660/1320 Hz).
+	hum50 := newAdaptiveHumNotch()
+	const totalFrames = 50 // 1.0 s @ 48 kHz
+	var inTail, outTail []float64
+	for f := 0; f < totalFrames; f++ {
+		buf := make([]float64, FrameSamples)
+		for i := 0; i < FrameSamples; i++ {
+			ts := float64(f*FrameSamples+i) / float64(SampleRate)
+			hum := 0.06*math.Sin(2*math.Pi*50*ts) +
+				0.04*math.Sin(2*math.Pi*100*ts) +
+				0.025*math.Sin(2*math.Pi*150*ts) +
+				0.015*math.Sin(2*math.Pi*200*ts)
+			speech := 0.18*math.Sin(2*math.Pi*330*ts) +
+				0.10*math.Sin(2*math.Pi*660*ts) +
+				0.06*math.Sin(2*math.Pi*1320*ts)
+			buf[i] = hum + speech
+		}
+		orig := append([]float64(nil), buf...)
+		hum50.Process(buf)
+		if f >= 35 { // last 300 ms after lock + smooth ramp
+			inTail = append(inTail, orig...)
+			outTail = append(outTail, buf...)
+		}
+	}
+	if hum50.activeGrid != 50 {
+		t.Fatalf("expected 50 Hz grid lock, got %d", hum50.activeGrid)
+	}
+	for _, hz := range []float64{50, 100, 150, 200} {
+		attenDB := 10.0 * math.Log10((goertzelPower(outTail, hz)+1e-18)/(goertzelPower(inTail, hz)+1e-18))
+		if attenDB > -25.0 {
+			t.Fatalf("expected >25 dB attenuation at %.0f Hz hum, got %.1f dB", hz, attenDB)
+		}
+	}
+	for _, hz := range []float64{330, 660, 1320} {
+		deltaDB := math.Abs(10.0 * math.Log10((goertzelPower(outTail, hz)+1e-18)/(goertzelPower(inTail, hz)+1e-18)))
+		if deltaDB > 1.0 {
+			t.Fatalf("speech tone %.0f Hz altered by %.2f dB, want <= 1.0 dB", hz, deltaDB)
+		}
+	}
+
+	// 2. 60 Hz mains hum (60/120/180 Hz) must lock to 60 Hz grid and crush >25 dB.
+	hum60 := newAdaptiveHumNotch()
+	inTail = nil
+	outTail = nil
+	for f := 0; f < totalFrames; f++ {
+		buf := make([]float64, FrameSamples)
+		for i := 0; i < FrameSamples; i++ {
+			ts := float64(f*FrameSamples+i) / float64(SampleRate)
+			buf[i] = 0.05*math.Sin(2*math.Pi*60*ts) +
+				0.035*math.Sin(2*math.Pi*120*ts) +
+				0.02*math.Sin(2*math.Pi*180*ts)
+		}
+		orig := append([]float64(nil), buf...)
+		hum60.Process(buf)
+		if f >= 35 {
+			inTail = append(inTail, orig...)
+			outTail = append(outTail, buf...)
+		}
+	}
+	if hum60.activeGrid != 60 {
+		t.Fatalf("expected 60 Hz grid lock, got %d", hum60.activeGrid)
+	}
+	for _, hz := range []float64{60, 120, 180} {
+		attenDB := 10.0 * math.Log10((goertzelPower(outTail, hz)+1e-18)/(goertzelPower(inTail, hz)+1e-18))
+		if attenDB > -25.0 {
+			t.Fatalf("expected >25 dB attenuation at %.0f Hz hum, got %.1f dB", hz, attenDB)
+		}
+	}
+
+	// 3. AI mode with external RNNoise active must STILL strip residual 100/200 Hz hum.
+	cfgAI := DefaultSettings()
+	cfgAI.DenoiseMode = DenoiseModeAI
+	cfgAI.AGCEnabled = false
+	dspAI := NewCaptureDSP(cfgAI)
+	dspAI.SetExternalDenoiseActive(true)
+	var inRMS, outRMS float64
+	for f := 0; f < 55; f++ {
+		pcm := make([]int16, FrameSamples)
+		for i := 0; i < FrameSamples; i++ {
+			ts := float64(f*FrameSamples+i) / float64(SampleRate)
+			v := 0.05*math.Sin(2*math.Pi*100*ts) + 0.03*math.Sin(2*math.Pi*200*ts)
+			pcm[i] = floatToInt16(v)
+		}
+		res := dspAI.Process(pcm, false)
+		if f >= 40 {
+			inRMS += float64(FrameRMS(pcm))
+			outRMS += float64(res.Level)
+		}
+	}
+	aiAttenDB := 20.0 * math.Log10((outRMS+1e-9)/(inRMS+1e-9))
+	if aiAttenDB > -20.0 {
+		t.Fatalf("expected >20 dB residual 100/200 Hz hum suppression in AI external mode, got %.1f dB", aiAttenDB)
+	}
+
+	// 4. Clean mic with pitch-varying speech (no AC mains hum) must stay at unity bypass.
+	humClean := newAdaptiveHumNotch()
+	phase := 0.0
+	for f := 0; f < 40; f++ {
+		buf := make([]float64, FrameSamples)
+		for i := 0; i < FrameSamples; i++ {
+			ts := float64(f*FrameSamples+i) / float64(SampleRate)
+			// Realistic male speech pitch glide sweeping 115 Hz -> 230 Hz
+			instFreq := 170.0 + 55.0*math.Sin(2*math.Pi*2.3*ts)
+			phase += 2.0 * math.Pi * instFreq / float64(SampleRate)
+			buf[i] = 0.20*math.Sin(phase) + 0.12*math.Sin(2*phase)
+		}
+		orig := append([]float64(nil), buf...)
+		humClean.Process(buf)
+		for i := range buf {
+			if math.Abs(buf[i]-orig[i]) > 1e-12 {
+				t.Fatalf("clean pitch-varying speech was altered at frame %d sample %d: diff=%g (grid=%d)", f, i, buf[i]-orig[i], humClean.activeGrid)
+			}
+		}
+	}
+	if humClean.activeGrid != 0 {
+		t.Fatalf("expected clean mic to stay bypassed (activeGrid=0), got %d", humClean.activeGrid)
+	}
+}

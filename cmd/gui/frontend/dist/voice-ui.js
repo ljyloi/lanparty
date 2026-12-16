@@ -31,17 +31,40 @@
     peers: []
   };
 
+  function normalizeDenoiseMode(mode, enabledFallback) {
+    const m = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
+    if (m === 'off' || m === 'standard' || m === 'strong' || m === 'ai') return m;
+    return enabledFallback === false ? 'off' : 'ai';
+  }
+
   let voiceSettings = {
     input_mode: 'vad',
     vad_threshold: 0.025,
     ptt_hotkey: 'V',
     aec_enabled: true,
     denoise_enabled: true,
+    denoise_mode: 'ai',
     agc_enabled: true,
     bitrate_kbps: 48,
     route_preference: 'auto',
     loopback_test: false
   };
+
+  let rnnoiseWasmCachePromise = null;
+  function loadRNNoiseWasmBytes() {
+    if (!rnnoiseWasmCachePromise) {
+      rnnoiseWasmCachePromise = fetch('vendor/rnnoise/rnnoise.wasm')
+        .then(function (resp) {
+          if (!resp.ok) throw new Error('HTTP ' + resp.status);
+          return resp.arrayBuffer();
+        })
+        .catch(function (err) {
+          rnnoiseWasmCachePromise = null;
+          throw err;
+        });
+    }
+    return rnnoiseWasmCachePromise;
+  }
 
   let peerStateByID = {};
   let lobbyChannels = [];
@@ -65,12 +88,14 @@
       if (!raw) return;
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== 'object') return;
+      const dMode = normalizeDenoiseMode(parsed.denoise_mode, parsed.denoise_enabled !== false);
       voiceSettings = {
         input_mode: parsed.input_mode === 'ptt' ? 'ptt' : 'vad',
         vad_threshold: typeof parsed.vad_threshold === 'number' && parsed.vad_threshold > 0 ? parsed.vad_threshold : 0.025,
         ptt_hotkey: typeof parsed.ptt_hotkey === 'string' && parsed.ptt_hotkey ? parsed.ptt_hotkey : 'V',
         aec_enabled: parsed.aec_enabled !== false,
-        denoise_enabled: parsed.denoise_enabled !== false,
+        denoise_enabled: dMode !== 'off',
+        denoise_mode: dMode,
         agc_enabled: parsed.agc_enabled !== false,
         bitrate_kbps: typeof parsed.bitrate_kbps === 'number' && parsed.bitrate_kbps >= 16 ? parsed.bitrate_kbps : 48,
         route_preference: parsed.route_preference === 'force_vps' ? 'force_vps' : 'auto',
@@ -87,7 +112,7 @@
     } catch (_) {}
   }
 
-  // --- Inline AudioWorklet Processor Source (Capture + Smooth Ring-Buffer Playback) ---
+  // --- Inline AudioWorklet Processor Source (Capture + RNNoise WASM + Smooth Ring-Buffer Playback) ---
   const WORKLET_PROCESSOR_SOURCE = [
     'class LPCaptureProcessor extends AudioWorkletProcessor {',
     '  constructor(options) {',
@@ -95,22 +120,145 @@
     '    const po = (options && options.processorOptions) || {};',
     '    this.targetRate = po.targetRate || 48000;',
     '    this.frameSamples = po.frameSamples || 960;',
+    '    this.rnnoiseEnabled = !!po.rnnoiseEnabled;',
     '    this.acc = new Float32Array(this.frameSamples * 4);',
     '    this.accLen = 0;',
+    '    this.rsPos = 0;',
+    '    this.rsH0 = 0;',
+    '    this.rsH1 = 0;',
+    '    this.rsH2 = 0;',
+    '    this.rsReady = false;',
+    '    this.rsOut = new Float32Array(256);',
+    '    this.rnn = null;',
+    '    this.rnnMem = null;',
+    '    this.rnnState = 0;',
+    '    this.rnnInPtr = 0;',
+    '    this.rnnOutPtr = 0;',
+    '    this.disposed = false;',
+    '    this.port.onmessage = (ev) => {',
+    '      const msg = ev && ev.data;',
+    '      if (!msg || typeof msg !== "object") return;',
+    '      if (msg.type === "rnnoise-enable") {',
+    '        this.rnnoiseEnabled = !!msg.enabled;',
+    '        this.port.postMessage({ type: "rnnoise-status", ready: !!this.rnn, active: !!(this.rnn && this.rnnoiseEnabled) });',
+    '      } else if (msg.type === "rnnoise-wasm" && msg.bytes instanceof ArrayBuffer) {',
+    '        this.initRNNoise(msg.bytes);',
+    '      } else if (msg.type === "dispose") {',
+    '        this.disposeRNNoise();',
+    '      }',
+    '    };',
+    '  }',
+    '  initRNNoise(bytes) {',
+    '    if (this.disposed || this.rnn || typeof WebAssembly === "undefined") return;',
+    '    let mem = null;',
+    '    const imports = {',
+    '      a: {',
+    '        a: (req) => {',
+    '          if (!mem) return 0;',
+    '          try {',
+    '            const pages = ((req - mem.buffer.byteLength + 65535) >>> 16);',
+    '            if (pages > 0) mem.grow(pages);',
+    '            return 1;',
+    '          } catch (_) { return 0; }',
+    '        },',
+    '        b: (dest, src, num) => {',
+    '          if (!mem) return;',
+    '          new Uint8Array(mem.buffer).copyWithin(dest, src, src + num);',
+    '        }',
+    '      }',
+    '    };',
+    '    WebAssembly.instantiate(bytes, imports).then((res) => {',
+    '      const ex = res && res.instance && res.instance.exports;',
+    '      if (this.disposed || !ex || !ex.c || !ex.f || !ex.g || !ex.j) {',
+    '        this.port.postMessage({ type: "rnnoise-status", ready: false, active: false });',
+    '        return;',
+    '      }',
+    '      mem = ex.c;',
+    '      if (typeof ex.d === "function") ex.d();',
+    '      const st = ex.f(0);',
+    '      const inPtr = ex.g(480 * 4);',
+    '      const outPtr = ex.g(480 * 4);',
+    '      if (!st || !inPtr || !outPtr) {',
+    '        this.port.postMessage({ type: "rnnoise-status", ready: false, active: false });',
+    '        return;',
+    '      }',
+    '      this.rnn = ex;',
+    '      this.rnnMem = mem;',
+    '      this.rnnState = st;',
+    '      this.rnnInPtr = inPtr;',
+    '      this.rnnOutPtr = outPtr;',
+    '      this.port.postMessage({ type: "rnnoise-status", ready: true, active: !!this.rnnoiseEnabled });',
+    '    }).catch(() => {',
+    '      this.port.postMessage({ type: "rnnoise-status", ready: false, active: false });',
+    '    });',
+    '  }',
+    '  disposeRNNoise() {',
+    '    this.disposed = true;',
+    '    if (this.rnn) {',
+    '      try {',
+    '        if (this.rnnInPtr && this.rnn.i) this.rnn.i(this.rnnInPtr);',
+    '        if (this.rnnOutPtr && this.rnn.i) this.rnn.i(this.rnnOutPtr);',
+    '        if (this.rnnState && this.rnn.h) this.rnn.h(this.rnnState);',
+    '      } catch (_) {}',
+    '    }',
+    '    this.rnn = null;',
+    '    this.rnnMem = null;',
+    '    this.rnnState = 0;',
+    '    this.rnnInPtr = 0;',
+    '    this.rnnOutPtr = 0;',
     '  }',
     '  resample(input, fromRate, toRate) {',
     '    if (!fromRate || fromRate === toRate) return input;',
-    '    const ratio = fromRate / toRate;',
-    '    const outLen = Math.max(1, Math.round(input.length / ratio));',
-    '    const out = new Float32Array(outLen);',
-    '    for (let i = 0; i < outLen; i++) {',
-    '      const idx = i * ratio;',
-    '      const lo = Math.floor(idx);',
-    '      const hi = Math.min(input.length - 1, lo + 1);',
-    '      const frac = idx - lo;',
-    '      out[i] = input[lo] * (1 - frac) + input[hi] * frac;',
+    '    const n = input.length;',
+    '    if (n === 0) return input;',
+    '    if (!this.rsReady) {',
+    '      this.rsH0 = input[0];',
+    '      this.rsH1 = input[0];',
+    '      this.rsH2 = input[0];',
+    '      this.rsPos = 0;',
+    '      this.rsReady = true;',
     '    }',
-    '    return out;',
+    '    const ratio = fromRate / toRate;',
+    '    const need = Math.ceil((n + 4) / ratio) + 4;',
+    '    if (this.rsOut.length < need) {',
+    '      this.rsOut = new Float32Array(need * 2);',
+    '    }',
+    '    const out = this.rsOut;',
+    '    const h0 = this.rsH0;',
+    '    const h1 = this.rsH1;',
+    '    const h2 = this.rsH2;',
+    '    let pos = this.rsPos;',
+    '    let written = 0;',
+    '    if (n >= 3) {',
+    '      const limit = n - 2;',
+    '      while (pos < limit) {',
+    '        const i = Math.floor(pos);',
+    '        const t = pos - i;',
+    '        const im1 = i - 1;',
+    '        const y0 = im1 >= 0 ? input[im1] : (im1 === -1 ? h2 : (im1 === -2 ? h1 : h0));',
+    '        const y1 = i >= 0 ? input[i] : (i === -1 ? h2 : h1);',
+    '        const ip1 = i + 1;',
+    '        const y2 = ip1 >= 0 ? input[ip1] : h2;',
+    '        const y3 = input[i + 2];',
+    '        const c0 = y1;',
+    '        const c1 = 0.5 * (y2 - y0);',
+    '        const c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;',
+    '        const c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);',
+    '        out[written++] = ((c3 * t + c2) * t + c1) * t + c0;',
+    '        pos += ratio;',
+    '      }',
+    '      this.rsH0 = input[n - 3];',
+    '      this.rsH1 = input[n - 2];',
+    '      this.rsH2 = input[n - 1];',
+    '    } else {',
+    '      for (let k = 0; k < n; k++) {',
+    '        this.rsH0 = this.rsH1;',
+    '        this.rsH1 = this.rsH2;',
+    '        this.rsH2 = input[k];',
+    '      }',
+    '    }',
+    '    this.rsPos = pos - n;',
+    '    return out.subarray(0, written);',
     '  }',
     '  process(inputs) {',
     '    const ch = inputs && inputs[0] && inputs[0][0];',
@@ -124,11 +272,33 @@
     '    this.acc.set(data, this.accLen);',
     '    this.accLen += data.length;',
     '    let offset = 0;',
+    '    const useRNN = !!(this.rnnoiseEnabled && this.rnn && this.rnnState && this.targetRate === 48000 && (this.frameSamples % 480 === 0));',
     '    while (offset + this.frameSamples <= this.accLen) {',
     '      const pcm = new Int16Array(this.frameSamples);',
-    '      for (let i = 0; i < this.frameSamples; i++) {',
-    '        const s = Math.max(-1, Math.min(1, this.acc[offset + i]));',
-    '        pcm[i] = s < 0 ? (s * 32768) : (s * 32767);',
+    '      if (useRNN) {',
+    '        const hops = this.frameSamples / 480;',
+    '        for (let h = 0; h < hops; h++) {',
+    '          const base = offset + h * 480;',
+    '          const inView = new Float32Array(this.rnnMem.buffer, this.rnnInPtr, 480);',
+    '          for (let i = 0; i < 480; i++) {',
+    '            let s = this.acc[base + i];',
+    '            if (s > 1) s = 1; else if (s < -1) s = -1;',
+    '            inView[i] = s * 32768.0;',
+    '          }',
+    '          this.rnn.j(this.rnnState, this.rnnOutPtr, this.rnnInPtr);',
+    '          const outView = new Float32Array(this.rnnMem.buffer, this.rnnOutPtr, 480);',
+    '          const dstBase = h * 480;',
+    '          for (let i = 0; i < 480; i++) {',
+    '            let v = Math.round(outView[i]);',
+    '            if (v > 32767) v = 32767; else if (v < -32768) v = -32768;',
+    '            pcm[dstBase + i] = v;',
+    '          }',
+    '        }',
+    '      } else {',
+    '        for (let i = 0; i < this.frameSamples; i++) {',
+    '          const s = Math.max(-1, Math.min(1, this.acc[offset + i]));',
+    '          pcm[i] = s < 0 ? (s * 32768) : (s * 32767);',
+    '        }',
     '      }',
     '      this.port.postMessage(pcm.buffer, [pcm.buffer]);',
     '      offset += this.frameSamples;',
@@ -154,52 +324,134 @@
     '    this.primed = false;',
     '    this.minPrime = Math.round(sampleRate * 0.03);',
     '    this.maxBuffered = Math.round(sampleRate * 0.16);',
+    '    this.fadeLen = Math.max(32, Math.round(sampleRate * 0.003));',
+    '    this.fadeInLeft = 0;',
+    '    this.fadeStart = 0;',
+    '    this.lastOut = 0;',
+    '    this.rsPos = 0;',
+    '    this.rsH0 = 0;',
+    '    this.rsH1 = 0;',
+    '    this.rsH2 = 0;',
+    '    this.rsReady = false;',
     '    this.port.onmessage = (ev) => {',
     '      if (!(ev.data instanceof ArrayBuffer)) return;',
     '      const int16 = new Int16Array(ev.data);',
-    '      if (!int16.length) return;',
-    '      const ratio = this.sourceRate / sampleRate;',
-    '      const outLen = Math.max(1, Math.round(int16.length / ratio));',
-    '      for (let i = 0; i < outLen; i++) {',
-    '        const idx = i * ratio;',
-    '        const lo = Math.floor(idx);',
-    '        const hi = Math.min(int16.length - 1, lo + 1);',
-    '        const frac = idx - lo;',
-    '        const s = (int16[lo] * (1 - frac) + int16[hi] * frac) / 32768.0;',
-    '        this.ring[this.writeIdx] = s;',
-    '        this.writeIdx = (this.writeIdx + 1) % this.capacity;',
-    '        if (this.available < this.capacity) {',
-    '          this.available++;',
-    '        } else {',
-    '          this.readIdx = (this.readIdx + 1) % this.capacity;',
+    '      const n = int16.length;',
+    '      if (!n) return;',
+    '      if (this.sourceRate === sampleRate) {',
+    '        for (let i = 0; i < n; i++) {',
+    '          this.pushSample(int16[i] / 32768.0);',
     '        }',
+    '      } else {',
+    '        if (!this.rsReady) {',
+    '          const first = int16[0] / 32768.0;',
+    '          this.rsH0 = first;',
+    '          this.rsH1 = first;',
+    '          this.rsH2 = first;',
+    '          this.rsPos = 0;',
+    '          this.rsReady = true;',
+    '        }',
+    '        const ratio = this.sourceRate / sampleRate;',
+    '        const h0 = this.rsH0;',
+    '        const h1 = this.rsH1;',
+    '        const h2 = this.rsH2;',
+    '        let pos = this.rsPos;',
+    '        if (n >= 3) {',
+    '          const limit = n - 2;',
+    '          while (pos < limit) {',
+    '            const i = Math.floor(pos);',
+    '            const t = pos - i;',
+    '            const im1 = i - 1;',
+    '            const y0 = im1 >= 0 ? (int16[im1] / 32768.0) : (im1 === -1 ? h2 : (im1 === -2 ? h1 : h0));',
+    '            const y1 = i >= 0 ? (int16[i] / 32768.0) : (i === -1 ? h2 : h1);',
+    '            const ip1 = i + 1;',
+    '            const y2 = ip1 >= 0 ? (int16[ip1] / 32768.0) : h2;',
+    '            const y3 = int16[i + 2] / 32768.0;',
+    '            const c0 = y1;',
+    '            const c1 = 0.5 * (y2 - y0);',
+    '            const c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;',
+    '            const c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);',
+    '            let s = ((c3 * t + c2) * t + c1) * t + c0;',
+    '            if (s > 1) s = 1; else if (s < -1) s = -1;',
+    '            this.pushSample(s);',
+    '            pos += ratio;',
+    '          }',
+    '          this.rsH0 = int16[n - 3] / 32768.0;',
+    '          this.rsH1 = int16[n - 2] / 32768.0;',
+    '          this.rsH2 = int16[n - 1] / 32768.0;',
+    '        } else {',
+    '          for (let k = 0; k < n; k++) {',
+    '            this.rsH0 = this.rsH1;',
+    '            this.rsH1 = this.rsH2;',
+    '            this.rsH2 = int16[k] / 32768.0;',
+    '          }',
+    '        }',
+    '        this.rsPos = pos - n;',
     '      }',
     '      if (this.available > this.maxBuffered) {',
     '        const drop = this.available - this.minPrime;',
-    '        this.readIdx = (this.readIdx + drop) % this.capacity;',
+    '        const newRead = (this.readIdx + drop) % this.capacity;',
+    '        const xfade = Math.min(this.fadeLen, this.minPrime, drop);',
+    '        for (let k = 0; k < xfade; k++) {',
+    '          const t = (k + 1) / (xfade + 1);',
+    '          const oldPos = (this.readIdx + k) % this.capacity;',
+    '          const newPos = (newRead + k) % this.capacity;',
+    '          this.ring[newPos] = this.ring[oldPos] * (1 - t) + this.ring[newPos] * t;',
+    '        }',
+    '        this.readIdx = newRead;',
     '        this.available -= drop;',
     '      }',
     '      if (!this.primed && this.available >= this.minPrime) {',
     '        this.primed = true;',
+    '        this.fadeInLeft = this.fadeLen;',
+    '        this.fadeStart = this.lastOut;',
     '      }',
     '    };',
+    '  }',
+    '  pushSample(s) {',
+    '    this.ring[this.writeIdx] = s;',
+    '    this.writeIdx = (this.writeIdx + 1) % this.capacity;',
+    '    if (this.available < this.capacity) {',
+    '      this.available++;',
+    '    } else {',
+    '      this.readIdx = (this.readIdx + 1) % this.capacity;',
+    '    }',
     '  }',
     '  process(_inputs, outputs) {',
     '    const out = outputs && outputs[0] && outputs[0][0];',
     '    if (!out) return true;',
     '    if (!this.primed || this.available === 0) {',
-    '      out.fill(0);',
     '      this.primed = false;',
+    '      if (this.lastOut === 0) {',
+    '        out.fill(0);',
+    '      } else {',
+    '        for (let i = 0; i < out.length; i++) {',
+    '          this.lastOut *= 0.96;',
+    '          if (Math.abs(this.lastOut) < 1e-5) this.lastOut = 0;',
+    '          out[i] = this.lastOut;',
+    '        }',
+    '      }',
     '      return true;',
     '    }',
     '    for (let i = 0; i < out.length; i++) {',
     '      if (this.available > 0) {',
-    '        out[i] = this.ring[this.readIdx];',
+    '        let s = this.ring[this.readIdx];',
     '        this.readIdx = (this.readIdx + 1) % this.capacity;',
     '        this.available--;',
+    '        if (this.fadeInLeft > 0) {',
+    '          const progress = 1 - (this.fadeInLeft / this.fadeLen);',
+    '          const g = 0.5 - 0.5 * Math.cos(Math.PI * progress);',
+    '          s = this.fadeStart * (1 - g) + s * g;',
+    '          this.fadeInLeft--;',
+    '        }',
+    '        if (s > 1) s = 1; else if (s < -1) s = -1;',
+    '        out[i] = s;',
+    '        this.lastOut = s;',
     '      } else {',
-    '        out[i] = 0;',
     '        this.primed = false;',
+    '        this.lastOut *= 0.96;',
+    '        if (Math.abs(this.lastOut) < 1e-5) this.lastOut = 0;',
+    '        out[i] = this.lastOut;',
     '      }',
     '    }',
     '    return true;',
@@ -245,7 +497,10 @@
     activeOutputDeviceId: '',
     activeAEC: true,
     activeDenoise: true,
+    activeDenoiseMode: 'ai',
     activeAGC: true,
+    rnnoiseReady: false,
+    rnnoiseActive: false,
     startGen: 0,
     reconnectTimer: null,
     reconnectAttempts: 0,
@@ -256,6 +511,34 @@
 
     hasActiveResources() {
       return !!(this.ctx || this.stream || this.ws || this.reconnectTimer || this.sinkAudio);
+    },
+
+    setExternalDenoise(active) {
+      const next = !!active;
+      this.rnnoiseActive = next;
+      if (backend() && typeof backend().SetVoiceExternalDenoise === 'function') {
+        try { backend().SetVoiceExternalDenoise(next); } catch (_) {}
+      }
+      updateDenoiseRuntimeHint();
+    },
+
+    setDenoiseMode(mode) {
+      const norm = normalizeDenoiseMode(mode, true);
+      this.activeDenoiseMode = norm;
+      this.activeDenoise = norm !== 'off';
+      const wantAI = norm === 'ai';
+      if (this.captureNode && this.usingWorklet && this.captureNode.port) {
+        try {
+          this.captureNode.port.postMessage({ type: 'rnnoise-enable', enabled: wantAI });
+        } catch (_) {}
+        if (!wantAI) {
+          this.setExternalDenoise(false);
+        } else if (this.rnnoiseReady) {
+          this.setExternalDenoise(true);
+        }
+      } else {
+        this.setExternalDenoise(false);
+      }
     },
 
     async setOutputDevice(deviceId) {
@@ -290,7 +573,10 @@
       }
       if (this.captureNode) {
         try {
-          if (this.captureNode.port) this.captureNode.port.onmessage = null;
+          if (this.captureNode.port) {
+            try { this.captureNode.port.postMessage({ type: 'dispose' }); } catch (_) {}
+            this.captureNode.port.onmessage = null;
+          }
           if ('onaudioprocess' in this.captureNode) this.captureNode.onaudioprocess = null;
           this.captureNode.disconnect();
         } catch (_) {}
@@ -341,6 +627,8 @@
         this.ctx = null;
       }
       this.usingWorklet = false;
+      this.rnnoiseReady = false;
+      this.setExternalDenoise(false);
       this.pcmAcc = new Float32Array(0);
     },
 
@@ -497,16 +785,22 @@
           this.nextPlayTime += buf.duration;
         };
 
+        const dMode = normalizeDenoiseMode(voiceSettings.denoise_mode, voiceSettings.denoise_enabled !== false);
         this.activeInputDeviceId = selectedInputDeviceId;
         this.activeAEC = !!voiceSettings.aec_enabled;
-        this.activeDenoise = !!voiceSettings.denoise_enabled;
+        this.activeDenoiseMode = dMode;
+        this.activeDenoise = dMode !== 'off';
         this.activeAGC = !!voiceSettings.agc_enabled;
 
         if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+          // Disable browser built-in noiseSuppression and autoGainControl so:
+          //   1) RNNoise WASM / Go 48kHz STFT MMSE-LSA receives clean raw audio (no double-suppression distortion)
+          //   2) Go post-denoise AGC runs strictly AFTER denoising (no pre-denoise noise pumping).
+          // Keep Chromium WebRTC AEC3 when AEC is enabled.
           const audioConstraints = {
             echoCancellation: this.activeAEC,
-            noiseSuppression: this.activeDenoise,
-            autoGainControl: this.activeAGC,
+            noiseSuppression: false,
+            autoGainControl: false,
             channelCount: 1,
             sampleRate: this.sampleRate
           };
@@ -541,34 +835,57 @@
             this.silentGain = silent;
 
             if (this.usingWorklet) {
+              const wantAI = this.activeDenoiseMode === 'ai';
               const capNode = new AudioWorkletNode(this.ctx, 'lp-capture-processor', {
                 numberOfInputs: 1,
                 numberOfOutputs: 1,
                 outputChannelCount: [1],
                 processorOptions: {
                   targetRate: this.sampleRate,
-                  frameSamples: this.frameSamples
+                  frameSamples: this.frameSamples,
+                  rnnoiseEnabled: wantAI
                 }
               });
               capNode.port.onmessage = (ev) => {
-                if (gen === this.startGen && this.ws && this.ws.readyState === WebSocket.OPEN && ev.data instanceof ArrayBuffer) {
-                  this.ws.send(ev.data);
+                if (gen !== this.startGen) return;
+                const d = ev && ev.data;
+                if (d instanceof ArrayBuffer) {
+                  if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                    this.ws.send(d);
+                  }
+                } else if (d && typeof d === 'object' && d.type === 'rnnoise-status') {
+                  this.rnnoiseReady = !!d.ready;
+                  this.setExternalDenoise(!!d.active);
                 }
               };
               this.captureNode = capNode;
               this.source.connect(capNode);
               capNode.connect(silent);
               silent.connect(this.ctx.destination);
+
+              // Load local embedded rnnoise.wasm asynchronously and hand it to AudioWorklet.
+              // Until ready (or if unavailable), Go CaptureDSP automatically runs strong STFT MMSE-LSA.
+              loadRNNoiseWasmBytes().then((bytes) => {
+                if (gen !== this.startGen || this.captureNode !== capNode || !bytes) return;
+                const copy = bytes.slice(0);
+                capNode.port.postMessage({ type: 'rnnoise-wasm', bytes: copy }, [copy]);
+              }).catch(() => {
+                if (gen === this.startGen) {
+                  this.rnnoiseReady = false;
+                  this.setExternalDenoise(false);
+                }
+              });
             } else {
               // Fallback for WebViews without AudioWorklet support.
               const proc = this.ctx.createScriptProcessor(1024, 1, 1);
               this.captureNode = proc;
               this.pcmAcc = new Float32Array(0);
               const inRate = this.ctx.sampleRate || this.sampleRate;
+              const resampler = createContinuousResampler(inRate, this.sampleRate);
               proc.onaudioprocess = (e) => {
                 if (gen !== this.startGen || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
                 const input = e.inputBuffer.getChannelData(0);
-                const resampled = resampleLinear(input, inRate, this.sampleRate);
+                const resampled = resampler(input);
                 const combined = new Float32Array(this.pcmAcc.length + resampled.length);
                 combined.set(this.pcmAcc, 0);
                 combined.set(resampled, this.pcmAcc.length);
@@ -611,19 +928,63 @@
     }
   };
 
-  function resampleLinear(input, fromRate, toRate) {
-    if (!fromRate || fromRate === toRate) return input;
-    const ratio = fromRate / toRate;
-    const outLen = Math.max(1, Math.round(input.length / ratio));
-    const out = new Float32Array(outLen);
-    for (let i = 0; i < outLen; i++) {
-      const idx = i * ratio;
-      const lo = Math.floor(idx);
-      const hi = Math.min(input.length - 1, lo + 1);
-      const frac = idx - lo;
-      out[i] = input[lo] * (1 - frac) + input[hi] * frac;
+  function createContinuousResampler(fromRate, toRate) {
+    if (!fromRate || fromRate === toRate) {
+      return (input) => input;
     }
-    return out;
+    const ratio = fromRate / toRate;
+    let pos = 0;
+    let h0 = 0;
+    let h1 = 0;
+    let h2 = 0;
+    let ready = false;
+    let outBuf = new Float32Array(2048);
+    return (input) => {
+      const n = input.length;
+      if (!n) return input;
+      if (!ready) {
+        h0 = input[0];
+        h1 = input[0];
+        h2 = input[0];
+        pos = 0;
+        ready = true;
+      }
+      const need = Math.ceil((n + 4) / ratio) + 4;
+      if (outBuf.length < need) {
+        outBuf = new Float32Array(need * 2);
+      }
+      let written = 0;
+      if (n >= 3) {
+        const limit = n - 2;
+        while (pos < limit) {
+          const i = Math.floor(pos);
+          const t = pos - i;
+          const im1 = i - 1;
+          const y0 = im1 >= 0 ? input[im1] : (im1 === -1 ? h2 : (im1 === -2 ? h1 : h0));
+          const y1 = i >= 0 ? input[i] : (i === -1 ? h2 : h1);
+          const ip1 = i + 1;
+          const y2 = ip1 >= 0 ? input[ip1] : h2;
+          const y3 = input[i + 2];
+          const c0 = y1;
+          const c1 = 0.5 * (y2 - y0);
+          const c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+          const c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+          outBuf[written++] = ((c3 * t + c2) * t + c1) * t + c0;
+          pos += ratio;
+        }
+        h0 = input[n - 3];
+        h1 = input[n - 2];
+        h2 = input[n - 1];
+      } else {
+        for (let k = 0; k < n; k++) {
+          h0 = h1;
+          h1 = h2;
+          h2 = input[k];
+        }
+      }
+      pos -= n;
+      return outBuf.subarray(0, written);
+    };
   }
 
   function badgeClass(mode) {
@@ -1465,12 +1826,37 @@
     }
   }
 
+  function updateDenoiseRuntimeHint() {
+    const el = $('voiceDenoiseRuntimeHint');
+    if (!el) return;
+    const mode = normalizeDenoiseMode(
+      ($('voiceDenoiseMode') && $('voiceDenoiseMode').value) || voiceSettings.denoise_mode,
+      voiceSettings.denoise_enabled !== false
+    );
+    if (mode === 'off') {
+      el.textContent = '已关闭（仅 80Hz 高通滤波）';
+    } else if (mode === 'standard') {
+      el.textContent = '纯 Go 48kHz MMSE-LSA 频域 · 自然人声';
+    } else if (mode === 'strong') {
+      el.textContent = '纯 Go 48kHz MMSE-LSA 强力频域 + 键盘抑制';
+    } else if (audioBridge.rnnoiseActive) {
+      el.textContent = 'RNNoise AI 引擎运行中（10ms 极低延迟）';
+    } else if (audioBridge.isRunning()) {
+      el.textContent = 'RNNoise 加载中 / 已自动切换 Go 强力频域兜底';
+    } else {
+      el.textContent = 'RNNoise AI（10ms 极低延迟，离线内置）';
+    }
+  }
+
   async function openVoiceSettingsModal() {
     if (backend() && typeof backend().VoiceSettings === 'function') {
       try {
         voiceSettings = await backend().VoiceSettings();
       } catch (_) {}
     }
+    const dMode = normalizeDenoiseMode(voiceSettings.denoise_mode, voiceSettings.denoise_enabled !== false);
+    voiceSettings.denoise_mode = dMode;
+    voiceSettings.denoise_enabled = dMode !== 'off';
     if ($('voiceInputMode')) $('voiceInputMode').value = voiceSettings.input_mode || 'vad';
     if ($('voicePTTHotkey')) $('voicePTTHotkey').value = voiceSettings.ptt_hotkey || 'V';
     if ($('voiceVADThreshold')) {
@@ -1478,11 +1864,12 @@
       updateVADThresholdUI();
     }
     if ($('voiceAECCheck')) $('voiceAECCheck').checked = !!voiceSettings.aec_enabled;
-    if ($('voiceDenoiseCheck')) $('voiceDenoiseCheck').checked = !!voiceSettings.denoise_enabled;
+    if ($('voiceDenoiseMode')) $('voiceDenoiseMode').value = dMode;
     if ($('voiceAGCCheck')) $('voiceAGCCheck').checked = !!voiceSettings.agc_enabled;
     if ($('voiceLoopbackCheck')) $('voiceLoopbackCheck').checked = !!voiceSettings.loopback_test;
     if ($('voiceRoutePref')) $('voiceRoutePref').value = voiceSettings.route_preference || 'auto';
     if ($('voiceBitrate')) $('voiceBitrate').value = String(voiceSettings.bitrate_kbps || 48);
+    updateDenoiseRuntimeHint();
 
     const st = app() ? app().getStatus() : {};
     const hostPolicyWrap = $('voiceRoomPolicyWrap');
@@ -1504,12 +1891,14 @@
   }
 
   function readModalVoiceSettings() {
+    const dMode = normalizeDenoiseMode($('voiceDenoiseMode') && $('voiceDenoiseMode').value, true);
     return {
       input_mode: ($('voiceInputMode') && $('voiceInputMode').value) || 'vad',
       vad_threshold: Number(($('voiceVADThreshold') && $('voiceVADThreshold').value) || 0.025),
       ptt_hotkey: ($('voicePTTHotkey') && $('voicePTTHotkey').value) || 'V',
       aec_enabled: !!($('voiceAECCheck') && $('voiceAECCheck').checked),
-      denoise_enabled: !!($('voiceDenoiseCheck') && $('voiceDenoiseCheck').checked),
+      denoise_enabled: dMode !== 'off',
+      denoise_mode: dMode,
       agc_enabled: !!($('voiceAGCCheck') && $('voiceAGCCheck').checked),
       bitrate_kbps: Number(($('voiceBitrate') && $('voiceBitrate').value) || 48),
       route_preference: ($('voiceRoutePref') && $('voiceRoutePref').value) || 'auto',
@@ -1521,21 +1910,36 @@
     const needAudio = !!voiceState.connected || !!next.loopback_test;
     if (!needAudio) {
       audioBridge.stop();
+      updateDenoiseRuntimeHint();
       return;
     }
 
     const micConstraintsChanged =
       selectedInputDeviceId !== prevInDev ||
-      !!next.aec_enabled !== audioBridge.activeAEC ||
-      !!next.denoise_enabled !== audioBridge.activeDenoise ||
-      !!next.agc_enabled !== audioBridge.activeAGC;
+      !!next.aec_enabled !== audioBridge.activeAEC;
 
     if (!audioBridge.isRunning() || micConstraintsChanged) {
       await audioBridge.start();
-    } else if (selectedOutputDeviceId !== prevOutDev) {
-      // Seamless output device hot-switch without dropping WS or mic capture.
-      await audioBridge.setOutputDevice(selectedOutputDeviceId);
+    } else {
+      // Seamless hot-switch of denoise mode (RNNoise vs Go STFT vs Off) and output device without dropping capture.
+      audioBridge.setDenoiseMode(next.denoise_mode);
+      if (selectedOutputDeviceId !== prevOutDev) {
+        await audioBridge.setOutputDevice(selectedOutputDeviceId);
+      }
     }
+    updateDenoiseRuntimeHint();
+  }
+
+  async function handleLiveDenoiseModeChange() {
+    const next = readModalVoiceSettings();
+    voiceSettings = next;
+    persistVoiceSettings();
+    audioBridge.setDenoiseMode(next.denoise_mode);
+    if (backend() && typeof backend().SetVoiceSettings === 'function') {
+      const snap = await backend().SetVoiceSettings(next);
+      applyVoiceSnapshot(snap, false);
+    }
+    updateDenoiseRuntimeHint();
   }
 
   async function handleLiveLoopbackToggle() {
@@ -1762,6 +2166,11 @@
     }
     if ($('saveVoiceSettingsBtn')) $('saveVoiceSettingsBtn').addEventListener('click', saveVoiceSettings);
     if ($('voiceVADThreshold')) $('voiceVADThreshold').addEventListener('input', updateVADThresholdUI);
+    if ($('voiceDenoiseMode')) {
+      $('voiceDenoiseMode').addEventListener('change', function () {
+        handleLiveDenoiseModeChange().catch(function () {});
+      });
+    }
     if ($('voiceLoopbackCheck')) {
       $('voiceLoopbackCheck').addEventListener('change', function () {
         handleLiveLoopbackToggle().catch(function () {});

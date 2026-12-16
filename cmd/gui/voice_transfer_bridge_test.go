@@ -283,3 +283,38 @@ func TestInspectDropPathAndCloseGuardForVoice(t *testing.T) {
 		t.Fatal("expected forceQuit to bypass beforeClose guard")
 	}
 }
+
+func TestSetVoiceDenoiseModeAndExternalDenoiseBridge(t *testing.T) {
+	app := NewApp()
+	defer app.shutdown(nil)
+
+	app.SetVoiceSettings(VoiceSettingsGUI{
+		InputMode:       "vad",
+		VADThreshold:    0.025,
+		AECEnabled:      true,
+		DenoiseMode:     voice.DenoiseModeStrong,
+		AGCEnabled:      true,
+		BitrateKbps:     48,
+		RoutePreference: "auto",
+		LoopbackTest:    true,
+	})
+	got := app.VoiceSettings()
+	if got.DenoiseMode != voice.DenoiseModeStrong || !got.DenoiseEnabled {
+		t.Fatalf("expected DenoiseMode=%q DenoiseEnabled=true, got %+v", voice.DenoiseModeStrong, got)
+	}
+
+	// Verify SetVoiceExternalDenoise toggles cleanly across active previewEngine and persisted session state.
+	app.SetVoiceExternalDenoise(true)
+	app.voice.mu.Lock()
+	extOn := app.voice.externalDenoise
+	app.voice.mu.Unlock()
+	if !extOn {
+		t.Fatalf("expected externalDenoise=true after SetVoiceExternalDenoise(true)")
+	}
+	app.SetVoiceExternalDenoise(false)
+
+	diag := app.ExportDiagnostics("ws://127.0.0.1:8080/ws", nil)
+	if !strings.Contains(diag, "降噪=strong") {
+		t.Fatalf("expected diagnostics to include 降噪=strong, got:\n%s", diag)
+	}
+}

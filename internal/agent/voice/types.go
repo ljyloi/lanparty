@@ -52,6 +52,18 @@ type RouteBadge struct {
 	ToastMessage string                `json:"toast_message,omitempty"`
 }
 
+const (
+	// DenoiseModeOff disables spectral and neural noise suppression.
+	DenoiseModeOff = "off"
+	// DenoiseModeStandard runs pure-Go 48 kHz STFT MMSE-LSA spectral denoising (~-22 dB floor).
+	DenoiseModeStandard = "standard"
+	// DenoiseModeStrong runs aggressive pure-Go 48 kHz STFT MMSE-LSA + transient click suppression (~-32 dB floor).
+	DenoiseModeStrong = "strong"
+	// DenoiseModeAI prefers desktop AudioWorklet RNNoise WASM (~10ms latency) and automatically
+	// falls back to strong pure-Go STFT MMSE-LSA when RNNoise is unavailable (e.g. Android/CLI).
+	DenoiseModeAI = "ai"
+)
+
 // Settings holds user-configurable capture, DSP, routing, and testing options.
 type Settings struct {
 	InputMode       string  `json:"input_mode"`    // "vad" | "ptt"
@@ -59,6 +71,7 @@ type Settings struct {
 	PTTHotkey       string  `json:"ptt_hotkey"`    // e.g. "V", "Alt", "CapsLock", "F2"
 	AECEnabled      bool    `json:"aec_enabled"`
 	DenoiseEnabled  bool    `json:"denoise_enabled"`
+	DenoiseMode     string  `json:"denoise_mode,omitempty"` // "off" | "standard" | "strong" | "ai"
 	AGCEnabled      bool    `json:"agc_enabled"`
 	BitrateKbps     int     `json:"bitrate_kbps"`     // default 48
 	RoutePreference string  `json:"route_preference"` // "auto" | "force_vps"
@@ -73,6 +86,7 @@ func DefaultSettings() Settings {
 		PTTHotkey:       "V",
 		AECEnabled:      true,
 		DenoiseEnabled:  true,
+		DenoiseMode:     DenoiseModeAI,
 		AGCEnabled:      true,
 		BitrateKbps:     48,
 		RoutePreference: "auto",
@@ -97,6 +111,26 @@ func (s Settings) Normalized() Settings {
 	out.PTTHotkey = strings.TrimSpace(out.PTTHotkey)
 	if out.PTTHotkey == "" {
 		out.PTTHotkey = "V"
+	}
+	switch strings.ToLower(strings.TrimSpace(out.DenoiseMode)) {
+	case DenoiseModeOff:
+		out.DenoiseMode = DenoiseModeOff
+		out.DenoiseEnabled = false
+	case DenoiseModeStandard:
+		out.DenoiseMode = DenoiseModeStandard
+		out.DenoiseEnabled = true
+	case DenoiseModeStrong:
+		out.DenoiseMode = DenoiseModeStrong
+		out.DenoiseEnabled = true
+	case DenoiseModeAI:
+		out.DenoiseMode = DenoiseModeAI
+		out.DenoiseEnabled = true
+	default:
+		if out.DenoiseEnabled {
+			out.DenoiseMode = DenoiseModeAI
+		} else {
+			out.DenoiseMode = DenoiseModeOff
+		}
 	}
 	if out.BitrateKbps <= 0 {
 		out.BitrateKbps = 48

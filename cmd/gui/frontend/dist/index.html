@@ -706,17 +706,23 @@
         <input id="voiceVADThreshold" type="range" min="0.005" max="0.2" step="0.005" value="0.025">
       </div>
 
+      <div class="field">
+        <label for="voiceDenoiseMode">智能降噪引擎（支持试麦时实时切换对比）<span id="voiceDenoiseRuntimeHint" class="mono muted" style="margin-left:8px;font-size:11px;">RNNoise AI · 10ms 极低延迟</span></label>
+        <select id="voiceDenoiseMode">
+          <option value="ai" selected>AI 智能降噪（RNNoise · 推荐：压制风扇、电流底噪与键盘声）</option>
+          <option value="strong">强力频域降噪（48kHz MMSE-LSA：纯频域重噪压制，无 AI 音色变化）</option>
+          <option value="standard">标准频域降噪（48kHz MMSE-LSA：自然人声，轻度滤除环境底噪）</option>
+          <option value="off">关闭降噪（仅保留 80Hz 防喷麦高通滤波）</option>
+        </select>
+      </div>
+
       <div class="voice-toggles-grid">
         <label class="switch-row compact">
           <span class="switch-text"><strong>回声消除 (AEC)</strong><span>消除扬声器外放回声</span></span>
           <input id="voiceAECCheck" type="checkbox" checked>
         </label>
         <label class="switch-row compact">
-          <span class="switch-text"><strong>智能降噪</strong><span>压制键盘、风扇与底噪</span></span>
-          <input id="voiceDenoiseCheck" type="checkbox" checked>
-        </label>
-        <label class="switch-row compact">
-          <span class="switch-text"><strong>自动增益 (AGC)</strong><span>自动平衡远近音量</span></span>
+          <span class="switch-text"><strong>自动增益 (AGC)</strong><span>降噪后温和平衡远近音量</span></span>
           <input id="voiceAGCCheck" type="checkbox" checked>
         </label>
         <label class="switch-row compact">

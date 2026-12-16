@@ -153,9 +153,9 @@ func (a *App) ExportDiagnostics(serverURL string, clientLogs []string) string {
 	if voiceCfg.InputMode == "ptt" {
 		inputDesc = fmt.Sprintf("ptt(hotkey=%s, os_global=%t)", emptyDash(voiceCfg.PTTHotkey), voiceSnap.PTTSupported)
 	}
-	fmt.Fprintf(&b, "采集与DSP: 模式=%s | AEC=%t Denoise=%t AGC=%t | 码率=%dkbps | 路由偏好=%s\n",
+	fmt.Fprintf(&b, "采集与DSP: 模式=%s | AEC=%t Denoise=%t AGC=%t | 降噪=%s | 码率=%dkbps | 路由偏好=%s\n",
 		inputDesc, voiceCfg.AECEnabled, voiceCfg.DenoiseEnabled, voiceCfg.AGCEnabled,
-		voiceCfg.BitrateKbps, emptyDash(voiceCfg.RoutePreference))
+		emptyDash(voiceCfg.DenoiseMode), voiceCfg.BitrateKbps, emptyDash(voiceCfg.RoutePreference))
 
 	b.WriteString("\n[共享架与文件传输]\n")
 	fmt.Fprintf(&b, "临时直连(/32): %d 条 | 共享架条目: %d 个 (host_only=%t) | 传输任务: %d 个\n",
