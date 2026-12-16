@@ -31,28 +31,34 @@ type peerRateSnap struct {
 }
 
 type App struct {
-	ctx            context.Context
-	runCtx         context.Context
-	mu             sync.Mutex
-	cancel         context.CancelFunc
-	done           chan struct{}
-	bind           *netstack.MagicBind
-	engine         tunnel.Engine
-	agentSig       *signaling.Client
-	shortcutMgr    *shortcut.Manager
-	transferMgr    *transfer.Manager
-	shelfHostOnly  bool
-	voice          *voiceSession
-	localPeerID    uint64
-	localRole      protocol.Role
-	roster         []protocol.RoomMember
-	prevStats      map[uint64]peerRateSnap
-	status         SessionStatus
-	lastNetCheck   *NetworkResult
-	lastNetCheckAt time.Time
-	tray           *trayController
-	closeToTray    bool
-	forceQuit      bool
+	ctx               context.Context
+	runCtx            context.Context
+	mu                sync.Mutex
+	cancel            context.CancelFunc
+	done              chan struct{}
+	bind              *netstack.MagicBind
+	engine            tunnel.Engine
+	agentSig          *signaling.Client
+	shortcutMgr       *shortcut.Manager
+	transferMgr       *transfer.Manager
+	shelfHostOnly     bool
+	voice             *voiceSession
+	localPeerID       uint64
+	localRole         protocol.Role
+	roster            []protocol.RoomMember
+	prevStats         map[uint64]peerRateSnap
+	status            SessionStatus
+	lastNetCheck      *NetworkResult
+	lastNetCheckAt    time.Time
+	tray              *trayController
+	closeToTray       bool
+	forceQuit         bool
+	localCfg          LocalConfig
+	configDirOverride string
+	ipcDirOverride    string
+	localAPI          *localAPIServer
+	pendingDeepLink   *DeepLinkAction
+	startMinimized    bool
 }
 
 type SessionStatus struct {
@@ -63,6 +69,9 @@ type SessionStatus struct {
 	AssignedIP     string `json:"assigned_ip,omitempty"`
 	HostIP         string `json:"host_ip,omitempty"`
 	PeerID         string `json:"peer_id,omitempty"`
+	Game           string `json:"game,omitempty"`
+	Title          string `json:"title,omitempty"`
+	GamePort       int    `json:"game_port,omitempty"`
 	SignalingState string `json:"signaling_state,omitempty"`
 	Message        string `json:"message,omitempty"`
 	LastError      string `json:"last_error,omitempty"`
@@ -194,6 +203,11 @@ func (a *App) startup(ctx context.Context) {
 	a.mu.Lock()
 	a.ctx = ctx
 	a.mu.Unlock()
+	a.loadLocalConfigFromDisk()
+	_ = registerOSProtocolHandler()
+	if _, err := a.startLocalAPI(); err != nil {
+		a.emit("agent:log", LogEvent{Tag: "warn", Message: "本地插件控制接口启动失败：" + err.Error()})
+	}
 	if ctx != nil {
 		wailsruntime.OnFileDrop(ctx, func(x, y int, paths []string) {
 			a.handleNativeFileDrop(x, y, paths)
@@ -381,6 +395,13 @@ func (a *App) ForceQuit() {
 }
 
 func (a *App) shutdown(context.Context) {
+	a.mu.Lock()
+	localAPI := a.localAPI
+	a.localAPI = nil
+	a.mu.Unlock()
+	if localAPI != nil {
+		localAPI.close()
+	}
 	if a.tray != nil {
 		a.tray.stop()
 	}
@@ -743,6 +764,9 @@ func (a *App) StartAgent(req ConnectRequest) error {
 		Role:           string(cfg.Role),
 		RoomCode:       cfg.RoomCode,
 		InviteCode:     inviteCode,
+		Game:           cfg.Game,
+		Title:          cfg.Title,
+		GamePort:       int(cfg.GamePort),
 		SignalingState: "connecting",
 		Message:        "正在连接",
 	}
@@ -1186,9 +1210,33 @@ func measurementResult(m netstack.UDPMeasurement) MeasurementResult {
 	return result
 }
 
+func (a *App) currentMembersSnapshot() []MemberView {
+	a.mu.Lock()
+	roster := append([]protocol.RoomMember(nil), a.roster...)
+	localPeerID := a.localPeerID
+	localRole := a.localRole
+	bind := a.bind
+	a.mu.Unlock()
+	if len(roster) == 0 {
+		return []MemberView{}
+	}
+	var paths map[uint64]netstack.Candidate
+	var strategies map[uint64]protocol.PunchStrategy
+	var stats map[uint64]netstack.PeerStats
+	if bind != nil {
+		paths = bind.AllPeerPaths()
+		strategies = bind.AllPeerStrategies()
+		stats = bind.AllPeerStats()
+	}
+	return buildMemberViews(roster, localPeerID, localRole, paths, strategies, stats, nil)
+}
+
 func (a *App) emit(event string, data any) {
 	if event == "agent:state" || event == "agent:members" || event == "voice:state" {
 		a.syncTray()
+	}
+	if event == "agent:state" || event == "agent:members" {
+		a.notifyLocalAPISubscribers("status")
 	}
 	a.mu.Lock()
 	ctx := a.ctx

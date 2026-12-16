@@ -1,4 +1,4 @@
-﻿; LANParty Windows Installer Script (Inno Setup 6)
+; LANParty Windows Installer Script (Inno Setup 6)
 ; Built via: ISCC.exe /DAppVersion=0.2.0 /DStageDir=... /DOutputDir=... deploy\windows\installer.iss
 
 #ifndef AppVersion
@@ -55,6 +55,12 @@ Source: "{#StageDir}\THIRD_PARTY_LICENSES.txt"; DestDir: "{app}"; Flags: ignorev
 Name: "{autoprograms}\LANParty\LANParty"; Filename: "{app}\lanparty-gui.exe"; WorkingDir: "{app}"; IconFilename: "{app}\lanparty-gui.exe"
 Name: "{autoprograms}\LANParty\Uninstall LANParty"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\LANParty"; Filename: "{app}\lanparty-gui.exe"; WorkingDir: "{app}"; IconFilename: "{app}\lanparty-gui.exe"; Tasks: desktopicon
+
+[Registry]
+Root: HKCR; Subkey: "lanparty"; ValueType: string; ValueName: ""; ValueData: "URL:LANParty Protocol"; Flags: uninsdeletekey
+Root: HKCR; Subkey: "lanparty"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCR; Subkey: "lanparty\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\lanparty-gui.exe"",0"
+Root: HKCR; Subkey: "lanparty\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\lanparty-gui.exe"" ""%1"""
 
 [Run]
 Filename: "{app}\lanparty-gui.exe"; Description: "Launch LANParty (立即启动 LANParty)"; Flags: nowait postinstall skipifsilent shellexec

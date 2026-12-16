@@ -13,6 +13,7 @@ import (
 
 var (
 	diagInviteTokenRe   = regexp.MustCompile(`LP1-[A-Za-z0-9_-]+`)
+	diagNodeTokenRe     = regexp.MustCompile(`LPN1-[A-Za-z0-9_-]+`)
 	diagURLTokenRe      = regexp.MustCompile(`(?:https?|wss?)://[^\s\)\]]+`)
 	diagKVSecretRe      = regexp.MustCompile(`(?i)\b(transfer_token|survival_token|relay_token|session_token|group_secret|room_pass|token|secret|password)\s*([=:])\s*([^\s&,;)"'\]]+)`)
 	diagHexSecretRe     = regexp.MustCompile(`\b[0-9a-fA-F]{32,64}\b`)
@@ -208,6 +209,7 @@ func (a *App) ExportDiagnostics(serverURL string, clientLogs []string) string {
 
 func redactDiagnosticText(s string) string {
 	s = diagInviteTokenRe.ReplaceAllString(s, "LP1-[REDACTED]")
+	s = diagNodeTokenRe.ReplaceAllString(s, "LPN1-[REDACTED]")
 	s = diagURLTokenRe.ReplaceAllStringFunc(s, sanitizeServerURL)
 	s = diagKVSecretRe.ReplaceAllString(s, "${1}${2}[REDACTED]")
 	s = diagHexSecretRe.ReplaceAllString(s, "[REDACTED_HEX]")

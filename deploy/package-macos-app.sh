@@ -53,6 +53,19 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <string>LANParty 需要访问本地局域网，以发现同网段联机玩家并建立 P2P 虚拟局域网直连。</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>LANParty 需要访问麦克风，用于在开黑语音频道中与队友进行端到端加密语音通话与本地试麦。</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleURLName</key>
+      <string>io.github.ljyloi.lanparty</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>lanparty</string>
+      </array>
+    </dict>
+  </array>
 </dict>
 </plist>
 EOF

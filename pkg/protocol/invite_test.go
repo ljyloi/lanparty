@@ -25,12 +25,18 @@ func TestEncodeDecodeInviteRoundTrip(t *testing.T) {
 		t.Fatalf("expected prefix %q, got %q", InvitePrefix, code)
 	}
 
-	got, err := DecodeInvite("  lanparty://join/" + code + "\n")
-	if err != nil {
-		t.Fatalf("DecodeInvite failed: %v", err)
-	}
-	if got != want {
-		t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", got, want)
+	for _, wrapped := range []string{
+		"  lanparty://join/" + code + "\n",
+		"lanparty://join?invite=" + code,
+		"https://ljyloi.github.io/lanparty/go.html#join=" + code,
+	} {
+		got, err := DecodeInvite(wrapped)
+		if err != nil {
+			t.Fatalf("DecodeInvite(%q) failed: %v", wrapped, err)
+		}
+		if got != want {
+			t.Fatalf("round-trip mismatch for %q:\ngot:  %+v\nwant: %+v", wrapped, got, want)
+		}
 	}
 }
 
@@ -45,5 +51,41 @@ func TestDecodeInviteValidation(t *testing.T) {
 		if _, err := DecodeInvite(bad); err == nil {
 			t.Fatalf("expected DecodeInvite(%q) to fail", bad)
 		}
+	}
+}
+
+func TestEncodeDecodeNodeConfigRoundTrip(t *testing.T) {
+	want := NodeConfigPayload{
+		Name:        "日本 VPS",
+		ServerURL:   "wss://party.example.com:8443/ws",
+		GroupSecret: "group-secret-xyz",
+		RelayAddr:   "party.example.com:3478",
+	}
+	code, err := EncodeNodeConfig(want)
+	if err != nil {
+		t.Fatalf("EncodeNodeConfig failed: %v", err)
+	}
+	if !strings.HasPrefix(code, NodeConfigPrefix) {
+		t.Fatalf("expected prefix %q, got %q", NodeConfigPrefix, code)
+	}
+	for _, wrapped := range []string{
+		code,
+		"lanparty://setup/" + code,
+		"lanparty://setup?code=" + code,
+		"https://ljyloi.github.io/lanparty/go.html#setup=" + code,
+	} {
+		got, err := DecodeNodeConfig(wrapped)
+		if err != nil {
+			t.Fatalf("DecodeNodeConfig(%q) failed: %v", wrapped, err)
+		}
+		if got != want {
+			t.Fatalf("node config mismatch for %q:\ngot:  %+v\nwant: %+v", wrapped, got, want)
+		}
+	}
+	if _, err := EncodeNodeConfig(NodeConfigPayload{Name: "Empty"}); err == nil {
+		t.Fatal("expected error when ServerURL is empty")
+	}
+	if _, err := DecodeNodeConfig("LP1-abc"); err == nil {
+		t.Fatal("expected DecodeNodeConfig to reject LP1 invite prefix")
 	}
 }
