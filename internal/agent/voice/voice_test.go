@@ -1884,3 +1884,128 @@ func TestVoiceEngineEchoesVPSReturnRoutabilityChallenge(t *testing.T) {
 		t.Fatalf("expected no immediate bounce ping on challenge-reply pong, got %d packets", countAfter)
 	}
 }
+
+func TestVoiceEngineHostBindFallbackAndColdStartGrace(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 1. Unbindable HostBindAddr (RFC 5737 TEST-NET-1) must transparently fall back to wildcard
+	//    so Host SFU pings succeed instead of silently stalling on a nil socket.
+	const vpsChanID uint64 = 909
+	hostSFU, err := NewHostSFU("127.0.0.1:0", vpsChanID)
+	if err != nil {
+		t.Fatalf("NewHostSFU: %v", err)
+	}
+	defer hostSFU.Close()
+	hostSFU.SetMembers([]uint64{7})
+
+	eng, err := NewEngine(Config{
+		LocalPeerID:  7,
+		SessionToken: 7007,
+		HostBindAddr: "192.0.2.1:0", // unbindable non-local IP -> must fall back to 0.0.0.0:0
+		PingInterval: 40 * time.Millisecond,
+		HostTimeout:  300 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+	if err := eng.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	eng.ApplyRouteUpdate(protocol.VoiceRouteUpdate{
+		ChannelID:      "room-fallback",
+		ActiveHub:      protocol.VoiceHubHost,
+		Reason:         protocol.VoiceReasonHostDirect,
+		HostVoiceIP:    "127.0.0.1",
+		HostVoicePort:  hostSFU.Port(),
+		VPSChannelID:   vpsChanID,
+		KeyCoordinator: 7,
+		HostOnline:     true,
+	})
+
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if hostSFU.Stats().PingsReplied > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := hostSFU.Stats().PingsReplied; got == 0 {
+		t.Fatalf("expected HostSFU to receive pings via wildcard fallback when HostBindAddr is unbindable")
+	}
+	if b := eng.RouteBadge(); b.ActiveHub != protocol.VoiceHubHost {
+		t.Fatalf("expected engine to stay on Host SFU after fallback bind, got %+v", b)
+	}
+
+	// 2. Verify canRecoverToHostLocked stays false for a Host peer regardless of HostVoicePort
+	//    so VoiceEngine never sends portless Ready reports (agent.go owns HostSFU port reporting).
+	eng.mu.Lock()
+	eng.roster[7] = protocol.VoiceMember{PeerID: 7, IsHost: true}
+	eng.serverRoute = protocol.VoiceRouteUpdate{
+		ActiveHub:     protocol.VoiceHubVPS,
+		Reason:        protocol.VoiceReasonHostDegraded,
+		HostOnline:    true,
+		HostVoicePort: 0,
+	}
+	allowZeroPort := eng.canRecoverToHostLocked()
+	eng.serverRoute.HostVoicePort = 48100
+	allowKnownPort := eng.canRecoverToHostLocked()
+	eng.mu.Unlock()
+	if allowZeroPort || allowKnownPort {
+		t.Fatalf("expected Host peer to stay blocked in VoiceEngine.canRecoverToHostLocked, got zero=%v known=%v", allowZeroPort, allowKnownPort)
+	}
+
+	// 3. Cold-start grace (2x HostTimeout): before any pong arrives, engine must not fail over
+	//    at 1x HostTimeout, and must fail over once 2x HostTimeout elapses.
+	deadHost, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen deadHost: %v", err)
+	}
+	deadPort := uint16(deadHost.LocalAddr().(*net.UDPAddr).Port)
+	_ = deadHost.Close()
+
+	eng2, err := NewEngine(Config{
+		LocalPeerID:  8,
+		SessionToken: 8008,
+		PingInterval: 40 * time.Millisecond,
+		HostTimeout:  200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine eng2: %v", err)
+	}
+	defer eng2.Close()
+	if err := eng2.Start(ctx); err != nil {
+		t.Fatalf("Start eng2: %v", err)
+	}
+
+	eng2.ApplyRouteUpdate(protocol.VoiceRouteUpdate{
+		ChannelID:      "room-coldstart",
+		ActiveHub:      protocol.VoiceHubHost,
+		Reason:         protocol.VoiceReasonHostDirect,
+		HostVoiceIP:    "127.0.0.1",
+		HostVoicePort:  deadPort,
+		VPSChannelID:   910,
+		KeyCoordinator: 8,
+		HostOnline:     true,
+	})
+
+	// At ~240ms (> 1x 200ms, < 2x 400ms), cold-start grace must still hold on Host.
+	time.Sleep(240 * time.Millisecond)
+	if b := eng2.RouteBadge(); b.ActiveHub != protocol.VoiceHubHost {
+		t.Fatalf("premature cold-start failover before 2x HostTimeout: %+v", b)
+	}
+
+	// After 2x HostTimeout (~400ms) + ticker slack, engine must fail over cleanly to VPS.
+	failoverDeadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(failoverDeadline) {
+		if eng2.RouteBadge().ActiveHub == protocol.VoiceHubVPS {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if b := eng2.RouteBadge(); b.ActiveHub != protocol.VoiceHubVPS {
+		t.Fatalf("expected failover to VPS after 2x HostTimeout, got %+v", b)
+	}
+}

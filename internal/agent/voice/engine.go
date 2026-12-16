@@ -1474,7 +1474,8 @@ func (e *VoiceEngine) canRecoverToHostLocked() bool {
 	}
 	if e.serverRoute.ActiveHub == protocol.VoiceHubVPS && e.serverRoute.Reason == protocol.VoiceReasonHostDegraded {
 		// If this client is the Room Host itself, pinging its own local HostSFU (0ms RTT)
-		// does not mean remote Guests recovered; only degraded Guests should probe and clear degradation.
+		// does not mean remote Guests recovered, and VoiceEngine does not know the bound
+		// HostSFU port if HostVoicePort==0; agent.go owns HostSFU port re-announcement.
 		if self, ok := e.roster[e.localPeerID]; ok && self.IsHost {
 			return false
 		}
@@ -1531,6 +1532,9 @@ func (e *VoiceEngine) sendPingWithChallenge(hub protocol.VoiceHubMode, challenge
 	if !e.connected {
 		e.mu.Unlock()
 		return
+	}
+	if hub == protocol.VoiceHubHost && e.hostConn == nil && e.hostUDPAddr != nil && e.running {
+		_ = e.ensureHostSocketLocked()
 	}
 	frameToken := e.sessionToken
 	if hub == protocol.VoiceHubHost {
@@ -1646,10 +1650,14 @@ func (e *VoiceEngine) evaluateStateLocked(now time.Time, tunnelPath netstack.Pat
 			e.hostDegradedSince = time.Time{}
 		} else {
 			lastRef := e.hostHealth.lastAlive
+			timeout := e.cfg.HostTimeout
 			if lastRef.IsZero() {
+				// Allow 2x HostTimeout during initial cold-start probe so WireGuard handshake
+				// and Host SFU ACL sync can settle without premature failover to VPS.
 				lastRef = e.hostProbeStarted
+				timeout = e.cfg.HostTimeout * 2
 			}
-			if !lastRef.IsZero() && now.Sub(lastRef) > e.cfg.HostTimeout {
+			if !lastRef.IsZero() && now.Sub(lastRef) > timeout {
 				// Host SFU heartbeat/audio timeout -> immediate failover to VPS SFU.
 				e.localFailover = true
 				e.effectiveHub = protocol.VoiceHubVPS
@@ -1776,21 +1784,32 @@ func (e *VoiceEngine) ensureHostSocketLocked() error {
 	if e.hostConn != nil || e.hostUDPAddr == nil || !e.running {
 		return nil
 	}
+	wildcardAddr := "0.0.0.0:0"
+	if e.hostUDPAddr.IP.To4() == nil {
+		wildcardAddr = "[::]:0"
+	}
 	bindAddr := e.cfg.HostBindAddr
 	if bindAddr == "" {
-		if e.hostUDPAddr.IP.To4() != nil {
-			bindAddr = "0.0.0.0:0"
-		} else {
-			bindAddr = "[::]:0"
+		bindAddr = wildcardAddr
+	}
+	listenOn := func(addr string) (*net.UDPConn, error) {
+		ua, err := net.ResolveUDPAddr("udp", addr)
+		if err != nil {
+			return nil, fmt.Errorf("resolve host voice client addr %q: %w", addr, err)
 		}
+		conn, err := net.ListenUDP("udp", ua)
+		if err != nil {
+			return nil, fmt.Errorf("listen host voice client socket %q: %w", addr, err)
+		}
+		return conn, nil
 	}
-	ua, err := net.ResolveUDPAddr("udp", bindAddr)
-	if err != nil {
-		return fmt.Errorf("resolve host voice client addr %q: %w", bindAddr, err)
+	conn, err := listenOn(bindAddr)
+	if err != nil && bindAddr != wildcardAddr {
+		// Fall back to wildcard if the virtual IP is temporarily not bindable yet.
+		conn, err = listenOn(wildcardAddr)
 	}
-	conn, err := net.ListenUDP("udp", ua)
 	if err != nil {
-		return fmt.Errorf("listen host voice client socket: %w", err)
+		return err
 	}
 	_ = conn.SetReadBuffer(1 << 20)
 	_ = conn.SetWriteBuffer(1 << 20)

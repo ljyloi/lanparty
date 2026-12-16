@@ -505,12 +505,17 @@ func (a *App) JoinVoiceChannel(req VoiceJoinRequestGUI) (voice.TelemetrySnapshot
 
 	// Check if we are currently inside this exact game room with an active signaling client & MagicBind.
 	a.mu.Lock()
-	inRoom := a.status.Running && a.status.RoomCode == channelID && a.agentSig != nil && a.bind != nil
+	inRoomMatch := a.status.Running && a.status.RoomCode == channelID
 	roomSig := a.agentSig
 	roomBind := a.bind
 	roomPeerID := a.localPeerID
 	roomRole := a.localRole
+	roomVirtIP := strings.TrimSpace(a.status.AssignedIP)
 	a.mu.Unlock()
+
+	if inRoomMatch && (roomSig == nil || roomBind == nil) {
+		return voice.TelemetrySnapshot{}, errors.New("房间信令正在连接，请稍候重试")
+	}
 
 	kp, err := roomcrypto.GenerateKeyPair()
 	if err != nil {
@@ -524,8 +529,8 @@ func (a *App) JoinVoiceChannel(req VoiceJoinRequestGUI) (voice.TelemetrySnapshot
 	deafened := a.voice.deafened
 	a.voice.mu.Unlock()
 
-	if inRoom {
-		return a.joinInRoomVoice(roomSig, roomBind, roomPeerID, roomRole, kp, settings, muted, deafened, serverURL, groupSecret, channelID, req.Title, playerName)
+	if inRoomMatch {
+		return a.joinInRoomVoice(roomSig, roomBind, roomPeerID, roomRole, roomVirtIP, kp, settings, muted, deafened, serverURL, groupSecret, channelID, req.Title, playerName)
 	}
 	if serverURL == "" {
 		return voice.TelemetrySnapshot{}, errors.New("请先连接信令服务器")
@@ -538,6 +543,7 @@ func (a *App) joinInRoomVoice(
 	roomBind *netstack.MagicBind,
 	localPeerID uint64,
 	localRole protocol.Role,
+	localVirtIP string,
 	kp roomcrypto.KeyPair,
 	settings voice.Settings,
 	muted, deafened bool,
@@ -552,6 +558,11 @@ func (a *App) joinInRoomVoice(
 		engSettings.RoutePreference = "auto"
 	}
 
+	var hostBindAddr string
+	if ip := net.ParseIP(localVirtIP); ip != nil && ip.To4() != nil {
+		hostBindAddr = net.JoinHostPort(ip.To4().String(), "0")
+	}
+
 	var eng *voice.VoiceEngine
 	var err error
 	eng, err = voice.NewEngine(voice.Config{
@@ -559,6 +570,7 @@ func (a *App) joinInRoomVoice(
 		SessionToken: roomBind.SessionToken(),
 		KeyPair:      kp,
 		Settings:     engSettings,
+		HostBindAddr: hostBindAddr,
 		TunnelPath: func() netstack.PathKind {
 			a.mu.Lock()
 			role := a.localRole

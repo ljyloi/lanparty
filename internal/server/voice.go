@@ -184,9 +184,9 @@ func (ch *VoiceChannelState) recomputeRouteLocked() {
 		ch.Reason = protocol.VoiceReasonHostDirect
 	} else {
 		ch.ActiveHub = protocol.VoiceHubVPS
-		if ch.Reason != protocol.VoiceReasonHostOffline {
-			ch.Reason = protocol.VoiceReasonHostDegraded
-		}
+		// Host is online (otherwise the !ch.HostOnline branch above would have matched),
+		// so never mislabel an online Host awaiting HostSFU readiness as HostOffline.
+		ch.Reason = protocol.VoiceReasonHostDegraded
 	}
 	ch.KeyCoordinator = ch.electKeyCoordinatorLocked()
 }
@@ -601,6 +601,10 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 				if s.voice.maxMembers > 0 && maxMembers > s.voice.maxMembers {
 					maxMembers = s.voice.maxMembers
 				}
+				initialReason := protocol.VoiceReasonHostOffline
+				if roomHostOnline {
+					initialReason = protocol.VoiceReasonHostDegraded
+				}
 				s.voice.nextVPSChannelID++
 				ch = &VoiceChannelState{
 					ChannelID:      req.ChannelID,
@@ -617,7 +621,7 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 					HostVoiceIP:    roomHostVirtIP,
 					HostOnline:     roomHostOnline,
 					ActiveHub:      protocol.VoiceHubVPS,
-					Reason:         protocol.VoiceReasonHostOffline,
+					Reason:         initialReason,
 					SurvivalTokens: make(map[uint64]voiceSurvivalToken),
 					DegradedPeers:  make(map[uint64]time.Time),
 				}
@@ -734,16 +738,9 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 		return
 	}
 
-	_ = client.send(protocol.MsgVoiceJoined, protocol.VoiceJoinedResponse{
-		ChannelID:     req.ChannelID,
-		Title:         title,
-		PeerID:        peerID,
-		RelayToken:    relayToken,
-		SurvivalToken: survivalToken,
-		Route:         route,
-		Members:       roster,
-	})
-
+	// Notify existing members (including the room host, who runs HostSFU)
+	// BEFORE telling the joining client that join succeeded, so HostSFU
+	// refreshes its peer IP allowlist ahead of the guest's first VoicePing.
 	rosterRecipients := s.roomVoiceRosterRecipients(req.ChannelID, chRoomID, others, peerID)
 	if len(rosterRecipients) > 0 {
 		rosterEvt := protocol.VoiceRosterEvent{
@@ -754,6 +751,16 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 			_ = cl.send(protocol.MsgVoiceRoster, rosterEvt)
 		}
 	}
+
+	_ = client.send(protocol.MsgVoiceJoined, protocol.VoiceJoinedResponse{
+		ChannelID:     req.ChannelID,
+		Title:         title,
+		PeerID:        peerID,
+		RelayToken:    relayToken,
+		SurvivalToken: survivalToken,
+		Route:         route,
+		Members:       roster,
+	})
 	if routeChanged && len(others) > 0 {
 		for _, cl := range others {
 			_ = cl.send(protocol.MsgVoiceRouteUpdate, route)
@@ -1117,6 +1124,7 @@ func (s *Server) onVoiceHostStatus(client *wsClient, env protocol.Envelope) {
 		}
 		if req.Degraded {
 			ch.HostReady = false
+			ch.HostVoicePort = 0
 			ch.HostOnline = true
 			if !ch.ForceVPS {
 				ch.ActiveHub = protocol.VoiceHubVPS
@@ -1264,6 +1272,10 @@ func (s *Server) ensureRoomVoiceChannelLocked(roomCode string, roomID uint64, ti
 	if title == "" {
 		title = roomCode
 	}
+	initialReason := protocol.VoiceReasonHostOffline
+	if hostOnline {
+		initialReason = protocol.VoiceReasonHostDegraded
+	}
 	s.voice.nextVPSChannelID++
 	ch := &VoiceChannelState{
 		ChannelID:      roomCode,
@@ -1280,7 +1292,7 @@ func (s *Server) ensureRoomVoiceChannelLocked(roomCode string, roomID uint64, ti
 		HostVoiceIP:    hostVirtIP,
 		HostOnline:     hostOnline,
 		ActiveHub:      protocol.VoiceHubVPS,
-		Reason:         protocol.VoiceReasonHostOffline,
+		Reason:         initialReason,
 		SurvivalTokens: make(map[uint64]voiceSurvivalToken),
 		DegradedPeers:  make(map[uint64]time.Time),
 	}

@@ -770,29 +770,17 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.onTransferReady(tm)
 	}
 
-	var hostSFU *voice.HostSFU
-	if a.customTUN == nil && joined.Role == protocol.RoleHost && joined.AssignedIP != "" {
-		bindAddr := net.JoinHostPort(joined.AssignedIP, strconv.Itoa(int(voice.DefaultHostVoicePort)))
-		sfu, sfuErr := voice.NewHostSFU(bindAddr, 0)
-		if sfuErr != nil {
-			sfu, sfuErr = voice.NewHostSFU(net.JoinHostPort(joined.AssignedIP, "0"), 0)
-		}
-		if sfuErr == nil {
-			hostSFU = sfu
-			// Enforce strict member ACL immediately from startup before any voice roster arrives.
-			hostSFU.SetMemberIPs(map[uint64]net.IP{})
-			engine.SetVoicePriorityPort(hostSFU.Port())
-			defer hostSFU.Close()
-			log.Printf("[voice] host SFU listening on %s", hostSFU.Addr())
-			a.emitLog("voice", "房主语音 SFU 已就绪 (%s)", hostSFU.Addr())
-		} else {
-			log.Printf("[voice] host SFU unavailable on %s: %v", joined.AssignedIP, sfuErr)
-		}
-	}
-	updateHostSFUMembers := func(members []protocol.VoiceMember) {
-		if hostSFU == nil {
-			return
-		}
+	var (
+		hostSFUMu         sync.Mutex
+		hostSFU           *voice.HostSFU
+		hostSFUClosed     bool
+		hostSFUChanID     uint64
+		hostSFUMembers    []protocol.VoiceMember
+		hasHostSFUMembers bool
+		lastHostSFUReport time.Time
+		reannouncePending bool
+	)
+	buildMemberIPs := func(members []protocol.VoiceMember) map[uint64]net.IP {
 		memberIPs := make(map[uint64]net.IP, len(members))
 		for _, m := range members {
 			ip := net.ParseIP(strings.TrimSpace(m.VirtualIP))
@@ -805,17 +793,224 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 			memberIPs[m.PeerID] = ip
 		}
-		hostSFU.SetMemberIPs(memberIPs)
+		return memberIPs
+	}
+	setHostSFUChannelID := func(chanID uint64) {
+		if chanID == 0 {
+			return
+		}
+		hostSFUMu.Lock()
+		hostSFUChanID = chanID
+		sfu := hostSFU
+		hostSFUMu.Unlock()
+		if sfu != nil {
+			sfu.SetChannelID(chanID)
+		}
+	}
+	updateHostSFUMembers := func(members []protocol.VoiceMember) {
+		copied := append([]protocol.VoiceMember(nil), members...)
+		memberIPs := buildMemberIPs(copied)
+		hostSFUMu.Lock()
+		hostSFUMembers = copied
+		hasHostSFUMembers = true
+		sfu := hostSFU
+		hostSFUMu.Unlock()
+		if sfu != nil {
+			sfu.SetMemberIPs(memberIPs)
+		}
 	}
 	reportHostSFU := func(sig *signaling.Client) {
-		if hostSFU == nil || sig == nil {
+		if sig == nil {
+			return
+		}
+		hostSFUMu.Lock()
+		sfu := hostSFU
+		if sfu != nil {
+			lastHostSFUReport = time.Now()
+		}
+		hostSFUMu.Unlock()
+		if sfu == nil {
 			return
 		}
 		_ = sig.Send(protocol.MsgVoiceHostStatus, protocol.VoiceHostStatusReport{
 			ChannelID:     joined.RoomCode,
-			HostVoicePort: hostSFU.Port(),
+			HostVoicePort: sfu.Port(),
 			Ready:         true,
 		})
+	}
+	maybeReannounceHostSFU := func(route protocol.VoiceRouteUpdate) {
+		if joined.Role != protocol.RoleHost || route.ForceVPS || route.ActiveHub != protocol.VoiceHubVPS {
+			return
+		}
+		// If server already knows HostVoicePort > 0 and Reason is HostDegraded,
+		// remote Guests are degraded while HostSFU itself is ready — let Guests recover.
+		if route.HostVoicePort > 0 && route.Reason != protocol.VoiceReasonHostOffline {
+			return
+		}
+		now := time.Now()
+		cooldown := 2 * time.Second
+		if route.Reason == protocol.VoiceReasonHostDegraded && route.HostVoicePort == 0 {
+			// Host itself was marked not-ready (e.g. transient Host VoiceEngine blip); wait
+			// 10s before re-announcing so we break any VPS deadlock without flapping.
+			cooldown = 10 * time.Second
+		}
+		var (
+			reportNow     bool
+			scheduleDelay time.Duration
+		)
+		hostSFUMu.Lock()
+		sfu := hostSFU
+		if sfu != nil && !hostSFUClosed {
+			if lastHostSFUReport.IsZero() || now.Sub(lastHostSFUReport) >= cooldown {
+				lastHostSFUReport = now
+				reportNow = true
+			} else if !reannouncePending {
+				reannouncePending = true
+				scheduleDelay = cooldown - now.Sub(lastHostSFUReport)
+			}
+		}
+		hostSFUMu.Unlock()
+		if reportNow {
+			sigMu.Lock()
+			sig := activeSig
+			sigMu.Unlock()
+			reportHostSFU(sig)
+			return
+		}
+		if scheduleDelay > 0 {
+			go func(wait time.Duration) {
+				timer := time.NewTimer(wait)
+				defer timer.Stop()
+				select {
+				case <-runCtx.Done():
+					hostSFUMu.Lock()
+					reannouncePending = false
+					hostSFUMu.Unlock()
+					return
+				case <-timer.C:
+				}
+				hostSFUMu.Lock()
+				reannouncePending = false
+				closed := hostSFUClosed
+				hostSFUMu.Unlock()
+				if closed || runCtx.Err() != nil {
+					return
+				}
+				sigMu.Lock()
+				sig := activeSig
+				sigMu.Unlock()
+				reportHostSFU(sig)
+			}(scheduleDelay)
+		}
+	}
+	attachHostSFU := func(sfu *voice.HostSFU) bool {
+		hostSFUMu.Lock()
+		if hostSFUClosed || hostSFU != nil {
+			hostSFUMu.Unlock()
+			_ = sfu.Close()
+			return false
+		}
+		chanID := hostSFUChanID
+		hasMembers := hasHostSFUMembers
+		members := append([]protocol.VoiceMember(nil), hostSFUMembers...)
+		hostSFU = sfu
+		hostSFUMu.Unlock()
+
+		if chanID != 0 {
+			sfu.SetChannelID(chanID)
+		}
+		if hasMembers {
+			sfu.SetMemberIPs(buildMemberIPs(members))
+		} else {
+			// Enforce strict member ACL immediately from startup before any voice roster arrives.
+			sfu.SetMemberIPs(map[uint64]net.IP{})
+		}
+		engine.SetVoicePriorityPort(sfu.Port())
+		log.Printf("[voice] host SFU listening on %s", sfu.Addr())
+		a.emitLog("voice", "房主语音 SFU 已就绪 (%s)", sfu.Addr())
+		return true
+	}
+	defer func() {
+		hostSFUMu.Lock()
+		hostSFUClosed = true
+		sfu := hostSFU
+		hostSFU = nil
+		hostSFUMu.Unlock()
+		if sfu != nil {
+			_ = sfu.Close()
+		}
+	}()
+
+	if a.customTUN == nil && joined.Role == protocol.RoleHost && joined.AssignedIP != "" {
+		tryBindHostSFU := func(allowEphemeral bool) (*voice.HostSFU, error) {
+			bindAddr := net.JoinHostPort(joined.AssignedIP, strconv.Itoa(int(voice.DefaultHostVoicePort)))
+			sfu, err := voice.NewHostSFU(bindAddr, 0)
+			if err != nil && allowEphemeral {
+				sfu, err = voice.NewHostSFU(net.JoinHostPort(joined.AssignedIP, "0"), 0)
+			}
+			return sfu, err
+		}
+
+		// On Windows (WinTUN + netsh) and macOS (utun + ifconfig), the virtual IPv4 address
+		// may stay in tentative/initializing state briefly after ConfigureAdapter returns.
+		// Retry quickly before falling back to background initialization so rooms never get
+		// permanently stuck on VPS voice relay due to a transient bind race.
+		var (
+			sfu    *voice.HostSFU
+			sfuErr error
+		)
+		const syncBindAttempts = 8
+		for attempt := 0; attempt < syncBindAttempts; attempt++ {
+			sfu, sfuErr = tryBindHostSFU(attempt >= 2)
+			if sfuErr == nil {
+				break
+			}
+			if attempt == syncBindAttempts-1 {
+				break
+			}
+			select {
+			case <-runCtx.Done():
+				break
+			case <-time.After(150 * time.Millisecond):
+			}
+			if runCtx.Err() != nil {
+				break
+			}
+		}
+		if sfuErr == nil && sfu != nil {
+			attachHostSFU(sfu)
+		} else if runCtx.Err() == nil {
+			log.Printf("[voice] host SFU initial bind failed on %s (%v); retrying in background", joined.AssignedIP, sfuErr)
+			a.emitLog("voice", "房主语音 SFU 暂未就绪（%s），将在后台自动重试", joined.AssignedIP)
+			go func() {
+				ticker := time.NewTicker(500 * time.Millisecond)
+				defer ticker.Stop()
+				deadline := time.Now().Add(30 * time.Second)
+				for {
+					select {
+					case <-runCtx.Done():
+						return
+					case <-ticker.C:
+						lateSFU, err := tryBindHostSFU(true)
+						if err != nil {
+							if time.Now().After(deadline) {
+								log.Printf("[voice] host SFU unavailable on %s after retries: %v", joined.AssignedIP, err)
+								a.emitLog("voice", "房主语音 SFU 绑定 %s 失败（%v），房间语音将由 VPS 兜底", joined.AssignedIP, err)
+								return
+							}
+							continue
+						}
+						if attachHostSFU(lateSFU) {
+							sigMu.Lock()
+							sig := activeSig
+							sigMu.Unlock()
+							reportHostSFU(sig)
+						}
+						return
+					}
+				}
+			}()
+		}
 	}
 
 	log.Printf("[agent] ready room=%s role=%s ip=%s peer_id=%d relay=%s",
@@ -956,19 +1151,16 @@ func (a *Agent) Run(ctx context.Context) error {
 				if evt.Route.HostVoicePort > 0 {
 					engine.SetVoicePriorityPort(evt.Route.HostVoicePort)
 				}
-				if hostSFU != nil {
-					if evt.Route.VPSChannelID != 0 {
-						hostSFU.SetChannelID(evt.Route.VPSChannelID)
-					}
-					updateHostSFUMembers(evt.Members)
-				}
+				setHostSFUChannelID(evt.Route.VPSChannelID)
+				updateHostSFUMembers(evt.Members)
+				maybeReannounceHostSFU(evt.Route)
 			}
 			if a.onVoiceJoined != nil {
 				a.onVoiceJoined(evt)
 			}
 		},
 		OnVoiceRoster: func(evt protocol.VoiceRosterEvent) {
-			if hostSFU != nil && evt.ChannelID == joined.RoomCode {
+			if evt.ChannelID == joined.RoomCode {
 				updateHostSFUMembers(evt.Members)
 			}
 			if a.onVoiceRoster != nil {
@@ -980,9 +1172,8 @@ func (a *Agent) Run(ctx context.Context) error {
 				if evt.HostVoicePort > 0 {
 					engine.SetVoicePriorityPort(evt.HostVoicePort)
 				}
-				if hostSFU != nil && evt.VPSChannelID != 0 {
-					hostSFU.SetChannelID(evt.VPSChannelID)
-				}
+				setHostSFUChannelID(evt.VPSChannelID)
+				maybeReannounceHostSFU(evt)
 			}
 			if a.onVoiceRoute != nil {
 				a.onVoiceRoute(evt)
