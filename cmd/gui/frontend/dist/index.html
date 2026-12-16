@@ -650,6 +650,39 @@
     </div>
   </div>
 
+  <!-- In-App Auto-Update Modal -->
+  <div id="updateModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="updateModalTitle">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <div>
+          <h3 id="updateModalTitle">发现新版本</h3>
+          <span id="updateVersionMeta" class="panel-kicker">SHA-256 VERIFIED · AUTO UPDATE</span>
+        </div>
+        <button id="closeUpdateModal" class="btn btn-sm" type="button">关闭</button>
+      </div>
+      <div id="updateAssetLine" class="muted" style="font-size: 13px; margin-bottom: 10px;"></div>
+      <div id="updateNotesBox" style="background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; font-size: 12.5px; line-height: 1.6; max-height: 168px; overflow-y: auto; white-space: pre-wrap; margin-bottom: 12px;"></div>
+      <label id="updatePreferMirrorRow" class="switch-row" hidden>
+        <span class="switch-text">
+          <strong>优先通过当前 VPS 节点加速下载</strong>
+          <span>国内直连 GitHub 较慢或超时时，通过你已连接的 lanparty-server 节点安全中转官方安装包并校验 SHA-256</span>
+        </span>
+        <input id="updatePreferMirror" type="checkbox">
+      </label>
+      <div id="updateProgressWrap" hidden style="margin: 12px 0 4px;">
+        <div style="height: 8px; border-radius: 999px; background: rgba(255,255,255,0.08); overflow: hidden;">
+          <div id="updateProgressBar" style="height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--ok)); transition: width 0.15s ease;"></div>
+        </div>
+        <div id="updateProgressText" class="muted" style="font-size: 12px; margin-top: 6px;">准备下载...</div>
+      </div>
+      <div class="modal-actions">
+        <button id="openUpdateReleasePage" class="btn" type="button">浏览器打开发布页 ↗</button>
+        <button id="cancelUpdateModal" class="btn" type="button">稍后</button>
+        <button id="startAutoUpdateBtn" class="btn btn-primary" type="button">一键下载并更新</button>
+      </div>
+    </div>
+  </div>
+
   <!-- KOOK-style Voice Settings Modal -->
   <div id="voiceSettingsModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="voiceSettingsTitle">
     <div class="modal-card modal-wide">

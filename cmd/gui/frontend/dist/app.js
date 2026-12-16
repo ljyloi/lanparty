@@ -1702,7 +1702,117 @@ async function copyDiagnosticsReport() {
   }
 }
 
-/* Update check */
+/* Update check & In-App Auto-Update Modal */
+let updateDownloadBusy = false;
+
+function showUpdateModal(info) {
+  const modal = $('updateModal');
+  if (!modal || !info) return;
+  latestUpdateInfo = info;
+  const curVer = info.current_version || currentVersionLabel || 'dev';
+  const latestVer = info.latest_version || '';
+  if ($('updateModalTitle')) {
+    $('updateModalTitle').textContent = info.has_update
+      ? ('发现新版本 ' + latestVer)
+      : ('软件更新（最新正式版 ' + latestVer + '）');
+  }
+  if ($('updateVersionMeta')) {
+    const srcLabel = info.source === 'vps_mirror' ? 'VPS 节点镜像' : 'GitHub 官方源';
+    $('updateVersionMeta').textContent = curVer + ' → ' + latestVer + ' · ' + srcLabel + ' · SHA-256 校验';
+  }
+  if ($('updateAssetLine')) {
+    const parts = [];
+    if (info.asset_name) parts.push('匹配安装包：' + info.asset_name);
+    if (info.asset_size > 0) parts.push(formatBytes(info.asset_size));
+    $('updateAssetLine').textContent = parts.length ? parts.join(' · ') : '点击下方按钮查看发布页并下载对应平台安装包。';
+  }
+  if ($('updateNotesBox')) {
+    $('updateNotesBox').textContent = info.body || info.summary || '包含最新稳定性修复与性能优化。';
+  }
+  const mirrorRow = $('updatePreferMirrorRow');
+  const mirrorChk = $('updatePreferMirror');
+  if (mirrorRow && mirrorChk) {
+    mirrorRow.hidden = !info.mirror_ready;
+    mirrorChk.checked = info.source === 'vps_mirror';
+  }
+  const startBtn = $('startAutoUpdateBtn');
+  if (startBtn) {
+    const supported = !!(info.can_auto_apply && typeof backend().DownloadAndApplyUpdate === 'function');
+    startBtn.hidden = !supported;
+    startBtn.disabled = updateDownloadBusy;
+    startBtn.textContent = updateDownloadBusy ? '正在更新...' : '一键下载并更新';
+  }
+  if (!updateDownloadBusy && $('updateProgressWrap')) {
+    $('updateProgressWrap').hidden = true;
+  }
+  modal.hidden = false;
+}
+
+function hideUpdateModal() {
+  if (updateDownloadBusy) return;
+  const modal = $('updateModal');
+  if (modal) modal.hidden = true;
+}
+
+function handleUpdateProgress(ev) {
+  if (!ev) return;
+  const wrap = $('updateProgressWrap');
+  const bar = $('updateProgressBar');
+  const txt = $('updateProgressText');
+  if (wrap) wrap.hidden = false;
+  if (bar && typeof ev.percent === 'number') {
+    bar.style.width = Math.max(0, Math.min(100, ev.percent)) + '%';
+  }
+  if (txt) {
+    if (ev.phase === 'error') {
+      txt.textContent = '更新失败：' + (ev.error || ev.message || '未知错误');
+    } else if (ev.phase === 'downloading') {
+      const srcTag = ev.source === 'vps_mirror' ? 'VPS 加速' : 'GitHub';
+      const sizeStr = ev.total_bytes > 0
+        ? (formatBytes(ev.downloaded_bytes) + ' / ' + formatBytes(ev.total_bytes))
+        : formatBytes(ev.downloaded_bytes);
+      txt.textContent = '正在下载（' + srcTag + '）' + ev.percent + '% · ' + sizeStr;
+    } else {
+      txt.textContent = ev.message || '正在处理更新...';
+    }
+  }
+}
+
+async function startAutoUpdate() {
+  if (updateDownloadBusy || typeof backend().DownloadAndApplyUpdate !== 'function') return;
+  updateDownloadBusy = true;
+  const startBtn = $('startAutoUpdateBtn');
+  const cancelBtn = $('cancelUpdateModal');
+  const closeBtn = $('closeUpdateModal');
+  if (startBtn) {
+    startBtn.disabled = true;
+    startBtn.textContent = '正在下载校验...';
+  }
+  if (cancelBtn) cancelBtn.disabled = true;
+  if (closeBtn) closeBtn.disabled = true;
+  const preferMirror = !!($('updatePreferMirror') && !$('updatePreferMirrorRow').hidden && $('updatePreferMirror').checked);
+  try {
+    const res = await backend().DownloadAndApplyUpdate(preferMirror);
+    addLog('sys', res.message || ('已完成 ' + res.version + ' 更新准备'));
+    toast(res.message || '校验通过，正在启动更新...', true);
+    if (!res.will_quit && startBtn) {
+      startBtn.textContent = '已就绪';
+    }
+  } catch (err) {
+    const msg = errorText(err);
+    addLog('err', '自动更新失败：' + msg);
+    toast('自动更新失败：' + msg);
+    if (startBtn) {
+      startBtn.disabled = false;
+      startBtn.textContent = '重试下载更新';
+    }
+  } finally {
+    updateDownloadBusy = false;
+    if (cancelBtn) cancelBtn.disabled = false;
+    if (closeBtn) closeBtn.disabled = false;
+  }
+}
+
 async function checkForUpdates(manual) {
   if (typeof backend().CheckUpdate !== 'function') return;
   const btn = $('checkUpdateBtn');
@@ -1717,7 +1827,7 @@ async function checkForUpdates(manual) {
     if (badge) {
       if (info && info.has_update) {
         badge.textContent = '发现新版本 ' + info.latest_version + ' ↗';
-        badge.title = info.summary || ('前往下载 ' + info.latest_version);
+        badge.title = info.summary || ('点击一键更新至 ' + info.latest_version);
         badge.hidden = false;
       } else {
         badge.hidden = true;
@@ -1726,7 +1836,7 @@ async function checkForUpdates(manual) {
     if (lastPreflightRes) renderPreflightTable(lastPreflightRes);
     if (manual) {
       if (info && info.has_update) {
-        toast('发现新版本 ' + info.latest_version + '，可点击顶部徽章前往下载', true);
+        showUpdateModal(info);
       } else if (info && info.latest_version) {
         const isDev = !info.current_version || info.current_version === 'dev';
         if (isDev) {
@@ -2330,6 +2440,10 @@ function init() {
   });
 
   $('updateBadge').addEventListener('click', function () {
+    if (latestUpdateInfo && $('updateModal')) {
+      showUpdateModal(latestUpdateInfo);
+      return;
+    }
     const url = (latestUpdateInfo && latestUpdateInfo.release_url) || '';
     if (typeof backend().OpenReleaseURL === 'function') {
       backend().OpenReleaseURL(url).catch(function (err) {
@@ -2337,6 +2451,26 @@ function init() {
       });
     }
   });
+  if ($('closeUpdateModal')) $('closeUpdateModal').addEventListener('click', hideUpdateModal);
+  if ($('cancelUpdateModal')) $('cancelUpdateModal').addEventListener('click', hideUpdateModal);
+  if ($('updateModal')) {
+    $('updateModal').addEventListener('click', function (e) {
+      if (e.target === $('updateModal')) hideUpdateModal();
+    });
+  }
+  if ($('openUpdateReleasePage')) {
+    $('openUpdateReleasePage').addEventListener('click', function () {
+      const url = (latestUpdateInfo && latestUpdateInfo.release_url) || '';
+      if (typeof backend().OpenReleaseURL === 'function') {
+        backend().OpenReleaseURL(url).catch(function (err) {
+          toast('打开下载页失败：' + errorText(err));
+        });
+      }
+    });
+  }
+  if ($('startAutoUpdateBtn')) {
+    $('startAutoUpdateBtn').addEventListener('click', startAutoUpdate);
+  }
 
   $('closeGuardCancel').addEventListener('click', hideCloseGuard);
   $('closeGuardMinimise').addEventListener('click', function () {
@@ -2521,6 +2655,7 @@ function init() {
   window.runtime.EventsOn('agent:members', renderMembers);
   window.runtime.EventsOn('app:confirm-close', showCloseGuard);
   window.runtime.EventsOn('app:deeplink', handleDeepLinkAction);
+  window.runtime.EventsOn('app:update-progress', handleUpdateProgress);
   window.runtime.EventsOn('app:file-drop', function (evt) {
     if (window.LPTransferUI && typeof window.LPTransferUI.handleFileDrop === 'function') {
       window.LPTransferUI.handleFileDrop(evt);
