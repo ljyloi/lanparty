@@ -3,12 +3,21 @@
 package main
 
 import (
+	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"unicode/utf16"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
+
+var procShellExecuteW = windows.NewLazySystemDLL("shell32.dll").NewProc("ShellExecuteW")
 
 func detectWindowsInstalled() bool {
 	exe, err := os.Executable()
@@ -23,11 +32,66 @@ func detectWindowsInstalled() bool {
 	return false
 }
 
+func shellExecuteOpen(filePath, params, workDir string) error {
+	verbPtr, err := windows.UTF16PtrFromString("open")
+	if err != nil {
+		return err
+	}
+	filePtr, err := windows.UTF16PtrFromString(filePath)
+	if err != nil {
+		return err
+	}
+	var paramsPtr *uint16
+	if params != "" {
+		paramsPtr, err = windows.UTF16PtrFromString(params)
+		if err != nil {
+			return err
+		}
+	}
+	var dirPtr *uint16
+	if workDir != "" {
+		dirPtr, err = windows.UTF16PtrFromString(workDir)
+		if err != nil {
+			return err
+		}
+	}
+	const swShowNormal = 1
+	r, _, callErr := procShellExecuteW.Call(
+		0,
+		uintptr(unsafe.Pointer(verbPtr)),
+		uintptr(unsafe.Pointer(filePtr)),
+		uintptr(unsafe.Pointer(paramsPtr)),
+		uintptr(unsafe.Pointer(dirPtr)),
+		swShowNormal,
+	)
+	// ShellExecuteW returns > 32 on success.
+	if r <= 32 {
+		if callErr != nil && callErr != syscall.Errno(0) {
+			return fmt.Errorf("ShellExecuteW failed (code %d): %w", r, callErr)
+		}
+		return fmt.Errorf("ShellExecuteW failed with code %d", r)
+	}
+	return nil
+}
+
+func psQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func encodePowerShellUTF16LE(script string) string {
+	u16 := utf16.Encode([]rune(script))
+	buf := make([]byte, len(u16)*2)
+	for i, v := range u16 {
+		binary.LittleEndian.PutUint16(buf[i*2:], v)
+	}
+	return base64.StdEncoding.EncodeToString(buf)
+}
+
 func (a *App) applyVerifiedUpdate(tag, assetName, downloadedPath, stageDir string) (UpdateApplyResult, error) {
 	if strings.HasSuffix(strings.ToLower(assetName), ".exe") {
-		// Inno Setup installer: launch detached with /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS and quit.
-		cmd := exec.Command("cmd.exe", "/C", "start", "", downloadedPath, "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS")
-		if err := cmd.Start(); err != nil {
+		// Launch Inno Setup installer via native ShellExecuteW so paths with spaces/special chars
+		// and UAC elevation prompts are handled cleanly without cmd.exe quoting hazards.
+		if err := shellExecuteOpen(downloadedPath, "/CLOSEAPPLICATIONS /RESTARTAPPLICATIONS", stageDir); err != nil {
 			return UpdateApplyResult{}, fmt.Errorf("启动安装程序失败: %w", err)
 		}
 		return UpdateApplyResult{
@@ -37,7 +101,8 @@ func (a *App) applyVerifiedUpdate(tag, assetName, downloadedPath, stageDir strin
 		}, nil
 	}
 
-	// Portable ZIP build: extract new lanparty-gui.exe and hand off swap to a detached batch helper.
+	// Portable ZIP build: extract new lanparty-gui.exe and hand off swap to a detached PowerShell
+	// helper encoded in UTF-16LE base64 (immune to cmd.exe %/&/^ escaping and PID substring issues).
 	exePath, err := os.Executable()
 	if err != nil {
 		return UpdateApplyResult{}, err
@@ -48,26 +113,30 @@ func (a *App) applyVerifiedUpdate(tag, assetName, downloadedPath, stageDir strin
 		return UpdateApplyResult{}, err
 	}
 
-	scriptPath := filepath.Join(stageDir, "apply-update.cmd")
-	pid := os.Getpid()
-	script := fmt.Sprintf(`@echo off
-setlocal
-:waitloop
-tasklist /FI "PID eq %d" 2>NUL | find /I "%d" >NUL
-if "%%ERRORLEVEL%%"=="0" (
-  timeout /t 1 /nobreak >NUL
-  goto waitloop
-)
-move /Y "%s" "%s" >NUL
-if errorlevel 1 copy /Y "%s" "%s" >NUL
-start "" /D "%s" "%s"
-del /Q "%s" >NUL 2>&1
-`, pid, pid, stagedExe, exePath, stagedExe, exePath, exeDir, exePath, downloadedPath)
+	psScript := fmt.Sprintf(
+		`$ErrorActionPreference = 'SilentlyContinue'
+Wait-Process -Id %d -Timeout 30
+Start-Sleep -Milliseconds 300
+Move-Item -LiteralPath %s -Destination %s -Force
+if (-not (Test-Path -LiteralPath %s)) { Copy-Item -LiteralPath %s -Destination %s -Force }
+Start-Process -FilePath %s -WorkingDirectory %s
+Remove-Item -LiteralPath %s -Recurse -Force
+`,
+		os.Getpid(),
+		psQuote(stagedExe), psQuote(exePath),
+		psQuote(exePath), psQuote(stagedExe), psQuote(exePath),
+		psQuote(exePath), psQuote(exeDir),
+		psQuote(stageDir),
+	)
 
-	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
-		return UpdateApplyResult{}, err
-	}
-	cmd := exec.Command("cmd.exe", "/C", "start", "/MIN", "", "cmd.exe", "/C", scriptPath)
+	cmd := exec.Command(
+		"powershell.exe",
+		"-NoProfile",
+		"-NonInteractive",
+		"-WindowStyle", "Hidden",
+		"-EncodedCommand", encodePowerShellUTF16LE(psScript),
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	if err := cmd.Start(); err != nil {
 		return UpdateApplyResult{}, fmt.Errorf("启动便携版替换脚本失败: %w", err)
 	}

@@ -50,13 +50,37 @@ type releaseProxy struct {
 }
 
 func newReleaseProxy() *releaseProxy {
-	return &releaseProxy{
+	p := &releaseProxy{
 		latestAPIURL:    defaultGitHubReleaseAPIURL,
 		downloadBaseURL: defaultGitHubReleaseDownloadURL,
 		metaClient:      &http.Client{Timeout: 8 * time.Second},
-		downloadClient:  &http.Client{Timeout: 120 * time.Second},
 		dlSem:           make(chan struct{}, releaseMaxConcurrentDownloads),
 	}
+	p.downloadClient = &http.Client{
+		Timeout: 120 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 6 {
+				return http.ErrUseLastResponse
+			}
+			req.Header.Del(protocol.GroupSecretHeader)
+			req.Header.Del("Authorization")
+			p.mu.Lock()
+			isDefaultUpstream := p.downloadBaseURL == defaultGitHubReleaseDownloadURL
+			p.mu.Unlock()
+			if !isDefaultUpstream {
+				return nil
+			}
+			if !strings.EqualFold(req.URL.Scheme, "https") {
+				return http.ErrUseLastResponse
+			}
+			host := strings.ToLower(req.URL.Hostname())
+			if host == "github.com" || host == "objects.githubusercontent.com" || strings.HasSuffix(host, ".githubusercontent.com") {
+				return nil
+			}
+			return http.ErrUseLastResponse
+		},
+	}
+	return p
 }
 
 func (s *Server) handleReleaseLatest(w http.ResponseWriter, r *http.Request) {

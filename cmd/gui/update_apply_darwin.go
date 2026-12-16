@@ -20,15 +20,23 @@ func (a *App) applyVerifiedUpdate(tag, assetName, downloadedPath, stageDir strin
 	// Extract the verified LANParty.app into ~/Downloads/LANParty-<tag> (or stageDir fallback)
 	// and reveal it in Finder so macOS code signing and Gatekeeper stay clean.
 	outDir := stageDir
+	cleanupStage := false
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		dlDir := filepath.Join(home, "Downloads", "LANParty-"+tag)
 		if err := os.MkdirAll(dlDir, 0o755); err == nil {
 			outDir = dlDir
+			cleanupStage = true
 		}
 	}
 
+	// Clean any stale LANParty.app from a previous download attempt before extracting.
+	_ = os.RemoveAll(filepath.Join(outDir, "LANParty.app"))
+
 	if err := extractZipSafe(downloadedPath, outDir); err != nil {
 		return UpdateApplyResult{}, fmt.Errorf("解压 macOS 更新包失败: %w", err)
+	}
+	if cleanupStage {
+		_ = os.RemoveAll(stageDir)
 	}
 
 	revealTarget := filepath.Join(outDir, "LANParty.app")
@@ -58,6 +66,11 @@ func extractZipSafe(zipPath, destDir string) error {
 		if !strings.HasPrefix(filepath.Clean(target)+string(os.PathSeparator), cleanDest) && filepath.Clean(target) != filepath.Clean(destDir) {
 			return fmt.Errorf("zip path traversal blocked: %s", f.Name)
 		}
+		// Never materialize symlinks from untrusted archives outside destDir; LANParty.app
+		// bundles contain regular files only.
+		if f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("unexpected symlink in update archive: %s", f.Name)
+		}
 		if f.FileInfo().IsDir() {
 			if err := os.MkdirAll(target, 0o755); err != nil {
 				return err
@@ -71,7 +84,11 @@ func extractZipSafe(zipPath, destDir string) error {
 		if err != nil {
 			return err
 		}
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, f.Mode())
+		perm := f.Mode().Perm()
+		if perm == 0 {
+			perm = 0o644
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
 		if err != nil {
 			rc.Close()
 			return err

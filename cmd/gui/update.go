@@ -99,20 +99,48 @@ type githubReleasePayload struct {
 // automatically falling back to the user's configured lanparty-server VPS mirror
 // when GitHub is unreachable.
 func (a *App) CheckUpdate() (UpdateInfo, error) {
+	return a.checkUpdate(false)
+}
+
+func (a *App) checkUpdate(preferMirror bool) (UpdateInfo, error) {
 	cfg := a.GetLocalConfig()
 	mirrorBase := deriveServerHTTPBase(cfg.ServerURL)
-	info, err := checkUpdateWith(context.Background(), latestReleaseAPIURL, version.Version)
+
+	tryGitHub := func() (UpdateInfo, error) {
+		info, err := checkUpdateWith(context.Background(), latestReleaseAPIURL, version.Version)
+		if err == nil {
+			info.Source = "github"
+			info.MirrorReady = mirrorBase != ""
+		}
+		return info, err
+	}
+	tryMirror := func() (UpdateInfo, error) {
+		if mirrorBase == "" {
+			return UpdateInfo{}, errors.New("未配置信令节点镜像")
+		}
+		mirrorURL := mirrorBase + "/api/release/latest"
+		info, err := checkUpdateWithHeaders(context.Background(), mirrorURL, version.Version, cfg.GroupSecret)
+		if err == nil {
+			info.Source = "vps_mirror"
+			info.MirrorReady = true
+		}
+		return info, err
+	}
+
+	if preferMirror && mirrorBase != "" {
+		if info, err := tryMirror(); err == nil {
+			return info, nil
+		}
+		return tryGitHub()
+	}
+
+	info, err := tryGitHub()
 	if err == nil {
-		info.Source = "github"
-		info.MirrorReady = mirrorBase != ""
 		return info, nil
 	}
 	if mirrorBase != "" {
-		mirrorURL := mirrorBase + "/api/release/latest"
-		mInfo, mErr := checkUpdateWithHeaders(context.Background(), mirrorURL, version.Version, cfg.GroupSecret)
+		mInfo, mErr := tryMirror()
 		if mErr == nil {
-			mInfo.Source = "vps_mirror"
-			mInfo.MirrorReady = true
 			return mInfo, nil
 		}
 		return UpdateInfo{}, fmt.Errorf("GitHub 与 VPS 镜像检查更新均失败（GitHub: %v；VPS: %v）", err, mErr)
@@ -205,7 +233,7 @@ func (a *App) DownloadAndApplyUpdate(preferMirror bool) (UpdateApplyResult, erro
 	}
 
 	emitProg(UpdateProgressEvent{Phase: "checking", Percent: 2, Message: "正在获取最新版本信息..."})
-	info, err := a.CheckUpdate()
+	info, err := a.checkUpdate(preferMirror)
 	if err != nil {
 		emitProg(UpdateProgressEvent{Phase: "error", Error: err.Error(), Message: "检查更新失败"})
 		return UpdateApplyResult{}, err

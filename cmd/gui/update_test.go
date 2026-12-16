@@ -111,6 +111,12 @@ func TestCheckUpdateFallsBackToVPSMirror(t *testing.T) {
 	if sawSecret != "mirror-secret-42" {
 		t.Fatalf("expected VPS mirror to receive GroupSecret header, got %q", sawSecret)
 	}
+
+	// Verify preferMirror=true hits VPS mirror immediately without stalling on GitHub.
+	infoPrefer, err := app.checkUpdate(true)
+	if err != nil || infoPrefer.Source != "vps_mirror" || infoPrefer.LatestVersion != "v9.9.9" {
+		t.Fatalf("checkUpdate(true) failed: info=%+v err=%v", infoPrefer, err)
+	}
 }
 
 func TestDownloadAssetProgressAndArchiveExtraction(t *testing.T) {

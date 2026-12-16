@@ -2505,6 +2505,7 @@ function init() {
       if ($('settingsModal') && !$('settingsModal').hidden) hideSettingsModal();
       if ($('joinPassModal') && !$('joinPassModal').hidden) hideJoinPassModal();
       if ($('closeGuardModal') && !$('closeGuardModal').hidden) hideCloseGuard();
+      if ($('updateModal') && !$('updateModal').hidden) hideUpdateModal();
       if ($('voiceSettingsModal') && !$('voiceSettingsModal').hidden) $('voiceSettingsModal').hidden = true;
       if ($('publishShelfModal') && !$('publishShelfModal').hidden) $('publishShelfModal').hidden = true;
       return;

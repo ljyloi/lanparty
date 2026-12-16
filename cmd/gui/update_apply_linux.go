@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 )
 
 func detectWindowsInstalled() bool {
@@ -32,7 +33,17 @@ func (a *App) applyVerifiedUpdate(tag, assetName, downloadedPath, stageDir strin
 	}
 	_ = os.RemoveAll(stageDir)
 
-	cmd := exec.Command(exePath)
+	// Wait for the current process to release Wails SingleInstanceLock before exec'ing
+	// the new binary, passing PID and exePath via positional args to avoid shell quoting issues.
+	pidStr := strconv.Itoa(os.Getpid())
+	cmd := exec.Command(
+		"/bin/sh",
+		"-c",
+		`i=0; while kill -0 "$1" 2>/dev/null && [ "$i" -lt 150 ]; do sleep 0.2; i=$((i+1)); done; exec "$2"`,
+		"_",
+		pidStr,
+		exePath,
+	)
 	if err := cmd.Start(); err != nil {
 		return UpdateApplyResult{
 			FilePath: exePath,
