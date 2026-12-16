@@ -2294,4 +2294,3 @@ func TestAdaptiveHumNotch50HzAnd60HzSuppression(t *testing.T) {
 		t.Fatalf("expected clean mic to stay bypassed (activeGrid=0), got %d", humClean.activeGrid)
 	}
 }
-
