@@ -88,6 +88,7 @@
     ptt_hotkey: 'V',
     aec_enabled: true,
     denoise_enabled: true,
+    denoise_mode: 'ai',
     agc_enabled: true,
     bitrate_kbps: 48,
     route_preference: 'auto',
@@ -443,7 +444,7 @@
       App: {
         Status: async () => curStatus,
         Members: async () => (curStatus.running ? members : []),
-        Version: async () => 'v0.4.0-preview',
+        Version: async () => 'v0.4.1-preview',
         Preflight: async () => ({
           platform: 'windows',
           ready: true,
@@ -452,9 +453,14 @@
           warnings: [],
         }),
         CheckUpdate: async () => ({
-          current_version: 'v0.4.0-preview',
-          latest_version: 'v0.4.0',
+          current_version: 'v0.4.1-preview',
+          latest_version: 'v0.4.1',
           has_update: false,
+          release_url: 'https://github.com/ljyloi/lanparty/releases/latest',
+          asset_name: 'LANParty-Setup-windows-amd64.exe',
+          source: 'github',
+          mirror_ready: true,
+          can_auto_apply: true,
         }),
         OpenReleaseURL: async () => {},
         GenerateRoomCode: async () => String(Math.floor(1000 + Math.random() * 9000)),
