@@ -60,6 +60,7 @@ type App struct {
 	pendingDeepLink   *DeepLinkAction
 	startMinimized    bool
 	frontendReady     bool
+	updating          bool
 }
 
 type SessionStatus struct {

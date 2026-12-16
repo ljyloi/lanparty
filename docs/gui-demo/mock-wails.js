@@ -703,6 +703,13 @@
         }),
         GetPendingDeepLink: async () => null,
         LocalAPIDiscoveryPath: async () => '~/.config/LANParty/ipc.json',
+        DownloadAndApplyUpdate: async () => ({
+          version: 'v0.5.0',
+          asset_name: 'LANParty-Setup-windows-amd64.exe',
+          source: 'vps_mirror',
+          will_quit: false,
+          message: '预览模式：已模拟 SHA-256 校验通过并准备安装 v0.5.0',
+        }),
       },
     },
   };

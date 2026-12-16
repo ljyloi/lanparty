@@ -20,13 +20,14 @@ import (
 
 // Server composes the HTTP/WebSocket control plane, in-memory Lobby, and UDP RelayServer.
 type Server struct {
-	cfg       Config
-	startedAt time.Time
-	lobby     *Lobby
-	voice     *voiceManager
-	relay     *RelayServer
-	echo2     *RelayServer // optional secondary UDP Echo port for dual-port symmetric NAT detection
-	hub       *signalingHub
+	cfg          Config
+	startedAt    time.Time
+	lobby        *Lobby
+	voice        *voiceManager
+	relay        *RelayServer
+	echo2        *RelayServer // optional secondary UDP Echo port for dual-port symmetric NAT detection
+	hub          *signalingHub
+	releaseProxy *releaseProxy
 
 	activeWS           atomic.Int64
 	voiceSurvivalGrace time.Duration
@@ -60,6 +61,7 @@ func New(cfg Config) *Server {
 		voice:              newVoiceManager(cfg.VoiceMaxMembers),
 		relay:              relay,
 		hub:                newSignalingHub(),
+		releaseProxy:       newReleaseProxy(),
 		voiceSurvivalGrace: defaultVoiceSurvivalGrace,
 		graceTimers:        make(map[uint64]*time.Timer),
 	}
@@ -73,6 +75,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/rooms", s.handleListRooms)
 	mux.HandleFunc("/api/voice-channels", s.handleListVoiceChannels)
 	mux.HandleFunc("/api/stats", s.handleStats)
+	mux.HandleFunc("/api/release/latest", s.handleReleaseLatest)
+	mux.HandleFunc("/api/release/download/", s.handleReleaseDownload)
 	mux.HandleFunc("/ws", s.handleSignalingWS)
 	return mux
 }
