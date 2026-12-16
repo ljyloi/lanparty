@@ -36,6 +36,9 @@ type CaptureDSP struct {
 	hpfPrevIn  float64
 	hpfPrevOut float64
 
+	// Adaptive 50/60 Hz AC mains hum harmonic notch filter.
+	hum *adaptiveHumNotch
+
 	// 48 kHz STFT MMSE-LSA spectral denoiser.
 	spectral *spectralDenoiser
 
@@ -58,6 +61,7 @@ type CaptureDSP struct {
 func NewCaptureDSP(settings Settings) *CaptureDSP {
 	return &CaptureDSP{
 		settings:     settings.Normalized(),
+		hum:          newAdaptiveHumNotch(),
 		spectral:     newSpectralDenoiser(),
 		noiseFloor:   0.002,
 		suppressGain: 1.0,
@@ -122,13 +126,23 @@ func (d *CaptureDSP) Process(pcm48k []int16, pttActive bool) CaptureResult {
 	work := make([]float64, n)
 
 	// 1. 80 Hz high-pass / DC-blocking filter (removes mic rumble and breath pops).
-	var sumSq float64
 	for i, s := range pcm48k {
 		x := float64(s) / 32768.0
 		y := hpfAlpha * (d.hpfPrevOut + x - d.hpfPrevIn)
 		d.hpfPrevIn = x
 		d.hpfPrevOut = y
 		work[i] = y
+	}
+
+	// 1b. Adaptive 50/60 Hz AC mains hum & harmonic notch filter (runs in all active
+	//     denoise modes, including alongside external RNNoise WASM to clean residual
+	//     100/150/200 Hz ground-loop hum that neural models can mistake for low voice pitch).
+	if cfg.DenoiseEnabled && cfg.DenoiseMode != DenoiseModeOff && d.hum != nil {
+		d.hum.Process(work)
+	}
+
+	var sumSq float64
+	for _, y := range work {
 		sumSq += y * y
 	}
 	rawRMS := math.Sqrt(sumSq / float64(n))

@@ -123,6 +123,12 @@
     '    this.rnnoiseEnabled = !!po.rnnoiseEnabled;',
     '    this.acc = new Float32Array(this.frameSamples * 4);',
     '    this.accLen = 0;',
+    '    this.rsPos = 0;',
+    '    this.rsH0 = 0;',
+    '    this.rsH1 = 0;',
+    '    this.rsH2 = 0;',
+    '    this.rsReady = false;',
+    '    this.rsOut = new Float32Array(256);',
     '    this.rnn = null;',
     '    this.rnnMem = null;',
     '    this.rnnState = 0;',
@@ -203,17 +209,56 @@
     '  }',
     '  resample(input, fromRate, toRate) {',
     '    if (!fromRate || fromRate === toRate) return input;',
-    '    const ratio = fromRate / toRate;',
-    '    const outLen = Math.max(1, Math.round(input.length / ratio));',
-    '    const out = new Float32Array(outLen);',
-    '    for (let i = 0; i < outLen; i++) {',
-    '      const idx = i * ratio;',
-    '      const lo = Math.floor(idx);',
-    '      const hi = Math.min(input.length - 1, lo + 1);',
-    '      const frac = idx - lo;',
-    '      out[i] = input[lo] * (1 - frac) + input[hi] * frac;',
+    '    const n = input.length;',
+    '    if (n === 0) return input;',
+    '    if (!this.rsReady) {',
+    '      this.rsH0 = input[0];',
+    '      this.rsH1 = input[0];',
+    '      this.rsH2 = input[0];',
+    '      this.rsPos = 0;',
+    '      this.rsReady = true;',
     '    }',
-    '    return out;',
+    '    const ratio = fromRate / toRate;',
+    '    const need = Math.ceil((n + 4) / ratio) + 4;',
+    '    if (this.rsOut.length < need) {',
+    '      this.rsOut = new Float32Array(need * 2);',
+    '    }',
+    '    const out = this.rsOut;',
+    '    const h0 = this.rsH0;',
+    '    const h1 = this.rsH1;',
+    '    const h2 = this.rsH2;',
+    '    let pos = this.rsPos;',
+    '    let written = 0;',
+    '    if (n >= 3) {',
+    '      const limit = n - 2;',
+    '      while (pos < limit) {',
+    '        const i = Math.floor(pos);',
+    '        const t = pos - i;',
+    '        const im1 = i - 1;',
+    '        const y0 = im1 >= 0 ? input[im1] : (im1 === -1 ? h2 : (im1 === -2 ? h1 : h0));',
+    '        const y1 = i >= 0 ? input[i] : (i === -1 ? h2 : h1);',
+    '        const ip1 = i + 1;',
+    '        const y2 = ip1 >= 0 ? input[ip1] : h2;',
+    '        const y3 = input[i + 2];',
+    '        const c0 = y1;',
+    '        const c1 = 0.5 * (y2 - y0);',
+    '        const c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;',
+    '        const c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);',
+    '        out[written++] = ((c3 * t + c2) * t + c1) * t + c0;',
+    '        pos += ratio;',
+    '      }',
+    '      this.rsH0 = input[n - 3];',
+    '      this.rsH1 = input[n - 2];',
+    '      this.rsH2 = input[n - 1];',
+    '    } else {',
+    '      for (let k = 0; k < n; k++) {',
+    '        this.rsH0 = this.rsH1;',
+    '        this.rsH1 = this.rsH2;',
+    '        this.rsH2 = input[k];',
+    '      }',
+    '    }',
+    '    this.rsPos = pos - n;',
+    '    return out.subarray(0, written);',
     '  }',
     '  process(inputs) {',
     '    const ch = inputs && inputs[0] && inputs[0][0];',
@@ -279,52 +324,134 @@
     '    this.primed = false;',
     '    this.minPrime = Math.round(sampleRate * 0.03);',
     '    this.maxBuffered = Math.round(sampleRate * 0.16);',
+    '    this.fadeLen = Math.max(32, Math.round(sampleRate * 0.003));',
+    '    this.fadeInLeft = 0;',
+    '    this.fadeStart = 0;',
+    '    this.lastOut = 0;',
+    '    this.rsPos = 0;',
+    '    this.rsH0 = 0;',
+    '    this.rsH1 = 0;',
+    '    this.rsH2 = 0;',
+    '    this.rsReady = false;',
     '    this.port.onmessage = (ev) => {',
     '      if (!(ev.data instanceof ArrayBuffer)) return;',
     '      const int16 = new Int16Array(ev.data);',
-    '      if (!int16.length) return;',
-    '      const ratio = this.sourceRate / sampleRate;',
-    '      const outLen = Math.max(1, Math.round(int16.length / ratio));',
-    '      for (let i = 0; i < outLen; i++) {',
-    '        const idx = i * ratio;',
-    '        const lo = Math.floor(idx);',
-    '        const hi = Math.min(int16.length - 1, lo + 1);',
-    '        const frac = idx - lo;',
-    '        const s = (int16[lo] * (1 - frac) + int16[hi] * frac) / 32768.0;',
-    '        this.ring[this.writeIdx] = s;',
-    '        this.writeIdx = (this.writeIdx + 1) % this.capacity;',
-    '        if (this.available < this.capacity) {',
-    '          this.available++;',
-    '        } else {',
-    '          this.readIdx = (this.readIdx + 1) % this.capacity;',
+    '      const n = int16.length;',
+    '      if (!n) return;',
+    '      if (this.sourceRate === sampleRate) {',
+    '        for (let i = 0; i < n; i++) {',
+    '          this.pushSample(int16[i] / 32768.0);',
     '        }',
+    '      } else {',
+    '        if (!this.rsReady) {',
+    '          const first = int16[0] / 32768.0;',
+    '          this.rsH0 = first;',
+    '          this.rsH1 = first;',
+    '          this.rsH2 = first;',
+    '          this.rsPos = 0;',
+    '          this.rsReady = true;',
+    '        }',
+    '        const ratio = this.sourceRate / sampleRate;',
+    '        const h0 = this.rsH0;',
+    '        const h1 = this.rsH1;',
+    '        const h2 = this.rsH2;',
+    '        let pos = this.rsPos;',
+    '        if (n >= 3) {',
+    '          const limit = n - 2;',
+    '          while (pos < limit) {',
+    '            const i = Math.floor(pos);',
+    '            const t = pos - i;',
+    '            const im1 = i - 1;',
+    '            const y0 = im1 >= 0 ? (int16[im1] / 32768.0) : (im1 === -1 ? h2 : (im1 === -2 ? h1 : h0));',
+    '            const y1 = i >= 0 ? (int16[i] / 32768.0) : (i === -1 ? h2 : h1);',
+    '            const ip1 = i + 1;',
+    '            const y2 = ip1 >= 0 ? (int16[ip1] / 32768.0) : h2;',
+    '            const y3 = int16[i + 2] / 32768.0;',
+    '            const c0 = y1;',
+    '            const c1 = 0.5 * (y2 - y0);',
+    '            const c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;',
+    '            const c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);',
+    '            let s = ((c3 * t + c2) * t + c1) * t + c0;',
+    '            if (s > 1) s = 1; else if (s < -1) s = -1;',
+    '            this.pushSample(s);',
+    '            pos += ratio;',
+    '          }',
+    '          this.rsH0 = int16[n - 3] / 32768.0;',
+    '          this.rsH1 = int16[n - 2] / 32768.0;',
+    '          this.rsH2 = int16[n - 1] / 32768.0;',
+    '        } else {',
+    '          for (let k = 0; k < n; k++) {',
+    '            this.rsH0 = this.rsH1;',
+    '            this.rsH1 = this.rsH2;',
+    '            this.rsH2 = int16[k] / 32768.0;',
+    '          }',
+    '        }',
+    '        this.rsPos = pos - n;',
     '      }',
     '      if (this.available > this.maxBuffered) {',
     '        const drop = this.available - this.minPrime;',
-    '        this.readIdx = (this.readIdx + drop) % this.capacity;',
+    '        const newRead = (this.readIdx + drop) % this.capacity;',
+    '        const xfade = Math.min(this.fadeLen, this.minPrime, drop);',
+    '        for (let k = 0; k < xfade; k++) {',
+    '          const t = (k + 1) / (xfade + 1);',
+    '          const oldPos = (this.readIdx + k) % this.capacity;',
+    '          const newPos = (newRead + k) % this.capacity;',
+    '          this.ring[newPos] = this.ring[oldPos] * (1 - t) + this.ring[newPos] * t;',
+    '        }',
+    '        this.readIdx = newRead;',
     '        this.available -= drop;',
     '      }',
     '      if (!this.primed && this.available >= this.minPrime) {',
     '        this.primed = true;',
+    '        this.fadeInLeft = this.fadeLen;',
+    '        this.fadeStart = this.lastOut;',
     '      }',
     '    };',
+    '  }',
+    '  pushSample(s) {',
+    '    this.ring[this.writeIdx] = s;',
+    '    this.writeIdx = (this.writeIdx + 1) % this.capacity;',
+    '    if (this.available < this.capacity) {',
+    '      this.available++;',
+    '    } else {',
+    '      this.readIdx = (this.readIdx + 1) % this.capacity;',
+    '    }',
     '  }',
     '  process(_inputs, outputs) {',
     '    const out = outputs && outputs[0] && outputs[0][0];',
     '    if (!out) return true;',
     '    if (!this.primed || this.available === 0) {',
-    '      out.fill(0);',
     '      this.primed = false;',
+    '      if (this.lastOut === 0) {',
+    '        out.fill(0);',
+    '      } else {',
+    '        for (let i = 0; i < out.length; i++) {',
+    '          this.lastOut *= 0.96;',
+    '          if (Math.abs(this.lastOut) < 1e-5) this.lastOut = 0;',
+    '          out[i] = this.lastOut;',
+    '        }',
+    '      }',
     '      return true;',
     '    }',
     '    for (let i = 0; i < out.length; i++) {',
     '      if (this.available > 0) {',
-    '        out[i] = this.ring[this.readIdx];',
+    '        let s = this.ring[this.readIdx];',
     '        this.readIdx = (this.readIdx + 1) % this.capacity;',
     '        this.available--;',
+    '        if (this.fadeInLeft > 0) {',
+    '          const progress = 1 - (this.fadeInLeft / this.fadeLen);',
+    '          const g = 0.5 - 0.5 * Math.cos(Math.PI * progress);',
+    '          s = this.fadeStart * (1 - g) + s * g;',
+    '          this.fadeInLeft--;',
+    '        }',
+    '        if (s > 1) s = 1; else if (s < -1) s = -1;',
+    '        out[i] = s;',
+    '        this.lastOut = s;',
     '      } else {',
-    '        out[i] = 0;',
     '        this.primed = false;',
+    '        this.lastOut *= 0.96;',
+    '        if (Math.abs(this.lastOut) < 1e-5) this.lastOut = 0;',
+    '        out[i] = this.lastOut;',
     '      }',
     '    }',
     '    return true;',
@@ -754,10 +881,11 @@
               this.captureNode = proc;
               this.pcmAcc = new Float32Array(0);
               const inRate = this.ctx.sampleRate || this.sampleRate;
+              const resampler = createContinuousResampler(inRate, this.sampleRate);
               proc.onaudioprocess = (e) => {
                 if (gen !== this.startGen || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
                 const input = e.inputBuffer.getChannelData(0);
-                const resampled = resampleLinear(input, inRate, this.sampleRate);
+                const resampled = resampler(input);
                 const combined = new Float32Array(this.pcmAcc.length + resampled.length);
                 combined.set(this.pcmAcc, 0);
                 combined.set(resampled, this.pcmAcc.length);
@@ -800,19 +928,63 @@
     }
   };
 
-  function resampleLinear(input, fromRate, toRate) {
-    if (!fromRate || fromRate === toRate) return input;
-    const ratio = fromRate / toRate;
-    const outLen = Math.max(1, Math.round(input.length / ratio));
-    const out = new Float32Array(outLen);
-    for (let i = 0; i < outLen; i++) {
-      const idx = i * ratio;
-      const lo = Math.floor(idx);
-      const hi = Math.min(input.length - 1, lo + 1);
-      const frac = idx - lo;
-      out[i] = input[lo] * (1 - frac) + input[hi] * frac;
+  function createContinuousResampler(fromRate, toRate) {
+    if (!fromRate || fromRate === toRate) {
+      return (input) => input;
     }
-    return out;
+    const ratio = fromRate / toRate;
+    let pos = 0;
+    let h0 = 0;
+    let h1 = 0;
+    let h2 = 0;
+    let ready = false;
+    let outBuf = new Float32Array(2048);
+    return (input) => {
+      const n = input.length;
+      if (!n) return input;
+      if (!ready) {
+        h0 = input[0];
+        h1 = input[0];
+        h2 = input[0];
+        pos = 0;
+        ready = true;
+      }
+      const need = Math.ceil((n + 4) / ratio) + 4;
+      if (outBuf.length < need) {
+        outBuf = new Float32Array(need * 2);
+      }
+      let written = 0;
+      if (n >= 3) {
+        const limit = n - 2;
+        while (pos < limit) {
+          const i = Math.floor(pos);
+          const t = pos - i;
+          const im1 = i - 1;
+          const y0 = im1 >= 0 ? input[im1] : (im1 === -1 ? h2 : (im1 === -2 ? h1 : h0));
+          const y1 = i >= 0 ? input[i] : (i === -1 ? h2 : h1);
+          const ip1 = i + 1;
+          const y2 = ip1 >= 0 ? input[ip1] : h2;
+          const y3 = input[i + 2];
+          const c0 = y1;
+          const c1 = 0.5 * (y2 - y0);
+          const c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+          const c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+          outBuf[written++] = ((c3 * t + c2) * t + c1) * t + c0;
+          pos += ratio;
+        }
+        h0 = input[n - 3];
+        h1 = input[n - 2];
+        h2 = input[n - 1];
+      } else {
+        for (let k = 0; k < n; k++) {
+          h0 = h1;
+          h1 = h2;
+          h2 = input[k];
+        }
+      }
+      pos -= n;
+      return outBuf.subarray(0, written);
+    };
   }
 
   function badgeClass(mode) {
