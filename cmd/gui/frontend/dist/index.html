@@ -235,10 +235,10 @@
             <!-- Compact Invite Code & Direct Room Code Join Bar -->
             <div class="quick-join-bar">
               <div class="invite-bar" style="margin-bottom: 0;">
-                <span class="preset-label">口令 / 房号加入</span>
-                <input id="inviteInput" class="mono-input" placeholder="粘贴邀请口令 (LP1-...) 或输入房间号直接加入">
+                <span class="preset-label">口令 / 房号 / 链接</span>
+                <input id="inviteInput" class="mono-input" placeholder="粘贴房间口令 (LP1-) / 节点分享 (LPN1-) / 链接或输入房号">
                 <input id="joinPassword" type="password" autocomplete="off" placeholder="房间密码（可选）" style="width: 150px; flex: 0 0 auto;">
-                <button id="applyAndJoinInvite" class="btn btn-primary btn-sm" type="button">加入房间</button>
+                <button id="applyAndJoinInvite" class="btn btn-primary btn-sm" type="button">加入 / 导入</button>
               </div>
               <div id="invitePreview" class="invite-preview" style="margin: 8px 0 0;" hidden></div>
             </div>
@@ -259,7 +259,7 @@
               <span class="metric-sub">游戏直连目标地址</span>
             </div>
             <div class="metric-cell">
-              <span class="metric-label">当前房间 <span class="metric-actions"><button id="copyRoomCode" class="copy-mini" disabled>房号</button><button id="copyInviteCode" class="copy-mini accent" disabled>口令</button></span></span>
+              <span class="metric-label">当前房间 <span class="metric-actions"><button id="copyRoomCode" class="copy-mini" disabled>房号</button><button id="copyInviteCode" class="copy-mini accent" disabled>口令</button><button id="copyInviteLink" class="copy-mini" disabled title="复制可点击的网页直达链接（适合微信/QQ群）">链接</button></span></span>
               <span id="statusRoom" class="metric-value">-</span>
               <span id="statusPeerID" class="metric-sub">Peer -</span>
             </div>
@@ -598,6 +598,15 @@
         </span>
         <input id="closeToTray" type="checkbox">
       </label>
+
+      <div class="profile-bar" style="margin-bottom: 0; justify-content: space-between; flex-wrap: wrap; gap: 8px;">
+        <span class="preset-label">好友一键配置</span>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+          <button id="copyNodeShareLink" class="btn btn-sm" type="button" title="生成微信/QQ 可点击的一键导入链接">复制节点分享链接</button>
+          <button id="copyNodeShareCode" class="btn btn-sm" type="button" title="复制 LPN1-... 节点配置口令">复制节点口令</button>
+          <button id="copyLocalApiPath" class="btn btn-sm" type="button" title="复制游戏插件本地发现文件 ipc.json 路径">复制插件 IPC 路径</button>
+        </div>
+      </div>
 
       <div class="modal-actions">
         <button id="disconnectNodeSettings" class="btn" type="button" hidden>断开当前信令</button>

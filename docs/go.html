@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="referrer" content="no-referrer">
+  <title>正在打开 LANParty...</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f131a;
+      --card: #161d27;
+      --border: rgba(255, 255, 255, 0.10);
+      --text: #eef3fb;
+      --muted: #93a3ba;
+      --accent: #38bdf8;
+      --accent-strong: #0ea5e9;
+      --ok: #34d399;
+      --warn: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background:
+        radial-gradient(640px 420px at 15% 15%, rgba(56, 189, 248, 0.14), transparent 65%),
+        radial-gradient(640px 420px at 85% 85%, rgba(52, 211, 153, 0.10), transparent 65%),
+        var(--bg);
+      color: var(--text);
+    }
+    .card {
+      width: 100%;
+      max-width: 480px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 28px 26px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 12px var(--accent);
+    }
+    .brand-name {
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      font-size: 14px;
+      color: var(--muted);
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 22px;
+      line-height: 1.3;
+    }
+    .desc {
+      margin: 0 0 18px;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.6;
+    }
+    .preview {
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 18px;
+      font-size: 13px;
+    }
+    .preview-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 4px 0;
+    }
+    .preview-label { color: var(--muted); }
+    .preview-val {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color: var(--text);
+      text-align: right;
+      word-break: break-all;
+    }
+    .actions {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      width: 100%;
+      padding: 12px 16px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text);
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      transition: background 0.15s ease, transform 0.1s ease;
+    }
+    .btn:hover { background: rgba(255, 255, 255, 0.10); }
+    .btn:active { transform: scale(0.99); }
+    .btn-primary {
+      background: linear-gradient(135deg, var(--accent), var(--accent-strong));
+      border-color: transparent;
+      color: #07131e;
+    }
+    .btn-primary:hover { filter: brightness(1.06); background: linear-gradient(135deg, var(--accent), var(--accent-strong)); }
+    .note {
+      margin-top: 16px;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.6;
+    }
+    .status {
+      margin-top: 10px;
+      font-size: 13px;
+      color: var(--ok);
+      min-height: 20px;
+    }
+    .status.warn { color: var(--warn); }
+    .footer-links {
+      margin-top: 18px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+    }
+    .footer-links a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+    .footer-links a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span class="brand-name">LANPARTY · 一键直达</span>
+    </div>
+    <h1 id="pageTitle">正在唤起 LANParty 客户端...</h1>
+    <p id="pageDesc" class="desc">如果浏览器弹出「打开 LANParty」提示框，请点击允许。</p>
+
+    <div id="previewBox" class="preview" hidden></div>
+
+    <div class="actions">
+      <a id="openClientBtn" class="btn btn-primary" href="lanparty://launch">打开 LANParty 客户端</a>
+      <button id="copyCodeBtn" class="btn" type="button" hidden>复制口令（粘贴到 LANParty）</button>
+    </div>
+
+    <div id="manualCopyBox" hidden style="margin-top: 10px;">
+      <input id="manualCopyInput" type="text" readonly style="width:100%;padding:9px 11px;border-radius:8px;border:1px solid var(--border);background:rgba(255,255,255,0.04);color:var(--text);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;">
+    </div>
+
+    <div id="statusMsg" class="status"></div>
+
+    <p class="note">
+      隐私保护：口令参数仅保存在本页 URL <code>#</code> 锚点中并在你的浏览器本地解析，不会发送至任何网页服务器。
+      如果在微信/QQ 内置浏览器中无法唤起客户端，请点击右上角「在浏览器中打开」，或直接点击「复制口令」后粘贴到 LANParty 客户端。
+    </p>
+
+    <div class="footer-links">
+      <a href="https://github.com/ljyloi/lanparty/releases/latest" target="_blank" rel="noopener">还没安装？下载最新版 ↗</a>
+      <a href="./index.html">项目主页</a>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      function decodeB64URL(b64) {
+        let s = b64.replace(/-/g, '+').replace(/_/g, '/');
+        while (s.length % 4 !== 0) s += '=';
+        const bin = atob(s);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new TextDecoder('utf-8').decode(bytes);
+      }
+
+      function hostOf(rawUrl) {
+        try { return new URL(rawUrl).host || rawUrl; } catch (_) { return rawUrl || '-'; }
+      }
+
+      function addRow(box, label, value) {
+        const row = document.createElement('div');
+        row.className = 'preview-row';
+        const l = document.createElement('span');
+        l.className = 'preview-label';
+        l.textContent = label;
+        const v = document.createElement('span');
+        v.className = 'preview-val';
+        v.textContent = value;
+        row.appendChild(l);
+        row.appendChild(v);
+        box.appendChild(row);
+      }
+
+      const titleEl = document.getElementById('pageTitle');
+      const descEl = document.getElementById('pageDesc');
+      const previewBox = document.getElementById('previewBox');
+      const openBtn = document.getElementById('openClientBtn');
+      const copyBtn = document.getElementById('copyCodeBtn');
+      const manualCopyBox = document.getElementById('manualCopyBox');
+      const manualCopyInput = document.getElementById('manualCopyInput');
+      const statusMsg = document.getElementById('statusMsg');
+
+      let currentToken = '';
+      let resetBtnTimer = null;
+
+      function showCopySuccess() {
+        statusMsg.className = 'status';
+        statusMsg.textContent = '已复制口令！请打开 LANParty 客户端粘贴到「口令 / 房号 / 链接」框。';
+        copyBtn.textContent = '已复制口令 ✓';
+        if (resetBtnTimer) clearTimeout(resetBtnTimer);
+        resetBtnTimer = setTimeout(function () {
+          copyBtn.textContent = '复制口令（粘贴到 LANParty）';
+        }, 2500);
+      }
+
+      function showManualFallback(text) {
+        manualCopyBox.hidden = false;
+        manualCopyInput.value = text;
+        manualCopyInput.focus();
+        manualCopyInput.select();
+        statusMsg.className = 'status warn';
+        statusMsg.textContent = '当前浏览器限制了自动复制，已为你选中下方口令，请按 Ctrl+C / 长按复制。';
+      }
+
+      function fallbackCopy(text) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        let ok = false;
+        try {
+          ok = !!document.execCommand('copy');
+        } catch (_) {
+          ok = false;
+        }
+        document.body.removeChild(ta);
+        if (ok) {
+          showCopySuccess();
+        } else {
+          showManualFallback(text);
+        }
+      }
+
+      copyBtn.addEventListener('click', function () {
+        if (!currentToken) return;
+        const text = currentToken;
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          let settled = false;
+          const timer = setTimeout(function () {
+            if (!settled) {
+              settled = true;
+              fallbackCopy(text);
+            }
+          }, 300);
+          navigator.clipboard.writeText(text).then(function () {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              showCopySuccess();
+            }
+          }).catch(function () {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              fallbackCopy(text);
+            }
+          });
+        } else {
+          fallbackCopy(text);
+        }
+      });
+
+      function renderFromHash() {
+        previewBox.textContent = '';
+        previewBox.hidden = true;
+        manualCopyBox.hidden = true;
+        statusMsg.textContent = '';
+        statusMsg.className = 'status';
+        copyBtn.textContent = '复制口令（粘贴到 LANParty）';
+
+        const rawHash = (location.hash || '').replace(/^#/, '').trim();
+        const params = new URLSearchParams(rawHash);
+        let kind = '';
+        let token = '';
+
+        if (params.get('join')) {
+          kind = 'join';
+          token = params.get('join').trim();
+        } else if (params.get('setup')) {
+          kind = 'setup';
+          token = params.get('setup').trim();
+        } else if (rawHash.indexOf('LP1-') === 0) {
+          kind = 'join';
+          token = rawHash;
+        } else if (rawHash.indexOf('LPN1-') === 0) {
+          kind = 'setup';
+          token = rawHash;
+        }
+
+        currentToken = token;
+
+        if (!token) {
+          titleEl.textContent = '无效的分享链接';
+          descEl.textContent = '链接中缺少房间邀请口令（LP1-）或节点配置口令（LPN1-）。请向房主重新获取。';
+          openBtn.textContent = '启动 LANParty 客户端';
+          openBtn.href = 'lanparty://launch';
+          copyBtn.hidden = true;
+          return;
+        }
+
+        const deepLink = 'lanparty://' + kind + '/' + encodeURIComponent(token);
+        openBtn.textContent = '打开 LANParty 客户端';
+        openBtn.href = deepLink;
+        copyBtn.hidden = false;
+
+        if (kind === 'join' && token.indexOf('LP1-') === 0) {
+          titleEl.textContent = '加入 LANParty 联机房间';
+          descEl.textContent = '点击下方按钮直接唤起本机 LANParty 客户端并加入房间；若未安装可复制口令备用。';
+          try {
+            const payload = JSON.parse(decodeB64URL(token.slice(4)));
+            previewBox.hidden = false;
+            if (payload.r) addRow(previewBox, '房间号', '#' + payload.r);
+            if (payload.g) addRow(previewBox, '游戏', payload.g);
+            if (payload.t) addRow(previewBox, '房间标题', payload.t);
+            if (payload.s) addRow(previewBox, '信令节点', hostOf(payload.s));
+          } catch (_) {}
+        } else if (kind === 'setup' && token.indexOf('LPN1-') === 0) {
+          titleEl.textContent = '一键导入 LANParty 节点配置';
+          descEl.textContent = '点击下方按钮直接唤起本机 LANParty 客户端并导入好友分享的信令节点。';
+          try {
+            const payload = JSON.parse(decodeB64URL(token.slice(5)));
+            previewBox.hidden = false;
+            if (payload.n) addRow(previewBox, '节点名称', payload.n);
+            if (payload.s) addRow(previewBox, '信令地址', hostOf(payload.s));
+            if (payload.l) addRow(previewBox, '自定义中继', payload.l);
+            addRow(previewBox, '群密钥', payload.k ? '已包含（仅在客户端本地导入）' : '未设置');
+          } catch (_) {}
+        }
+      }
+
+      window.addEventListener('hashchange', renderFromHash);
+      renderFromHash();
+    })();
+  </script>
+</body>
+</html>

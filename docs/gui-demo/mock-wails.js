@@ -677,6 +677,32 @@
         },
         SetTransferRateLimit: async () => {},
         OpenTransferFolder: async () => {},
+        GetLocalConfig: async () => ({
+          server_url: 'wss://party.example.com:8443/ws',
+          player_name: 'HostPlayer',
+        }),
+        SaveLocalConfig: async () => {},
+        BuildNodeShareCode: async (name, serverURL) => {
+          const code = 'LPN1-eyJuIjoiRGVtbyIsInMiOiJ3c3M6Ly9wYXJ0eS5leGFtcGxlLmNvbTo4NDQzL3dzIn0';
+          return {
+            kind: 'setup',
+            code: code,
+            deep_link: 'lanparty://setup/' + code,
+            web_link: 'https://ljyloi.github.io/lanparty/go.html#setup=' + encodeURIComponent(code),
+          };
+        },
+        ParseNodeShareCode: async () => ({
+          n: 'Demo VPS',
+          s: 'wss://party.example.com:8443/ws',
+        }),
+        BuildInviteShareLinks: async (inviteCode) => ({
+          kind: 'join',
+          code: inviteCode || DEMO_INVITE,
+          deep_link: 'lanparty://join/' + encodeURIComponent(inviteCode || DEMO_INVITE),
+          web_link: 'https://ljyloi.github.io/lanparty/go.html#join=' + encodeURIComponent(inviteCode || DEMO_INVITE),
+        }),
+        GetPendingDeepLink: async () => null,
+        LocalAPIDiscoveryPath: async () => '~/.config/LANParty/ipc.json',
       },
     },
   };

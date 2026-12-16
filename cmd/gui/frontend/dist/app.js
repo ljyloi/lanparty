@@ -1557,6 +1557,7 @@ function updateStatus(status) {
   $('copyLocalIP').disabled = !running || !status.assigned_ip;
   $('copyRoomCode').disabled = !running || !status.room_code;
   $('copyInviteCode').disabled = !running || !status.invite_code;
+  if ($('copyInviteLink')) $('copyInviteLink').disabled = !running || !status.invite_code;
   $('copyHostIP').disabled = !running;
   $('pingHostBtn').disabled = !running || status.role === 'host';
   $('startHost').disabled = running;
@@ -1569,38 +1570,91 @@ function updateStatus(status) {
   }
 }
 
+function looksLikeShareToken(raw) {
+  if (!raw) return false;
+  const s = raw.trim();
+  const lower = s.toLowerCase();
+  return s.indexOf('LP1-') === 0 ||
+    s.indexOf('LPN1-') === 0 ||
+    lower.indexOf('lanparty://') === 0 ||
+    lower.indexOf('http://') === 0 ||
+    lower.indexOf('https://') === 0;
+}
+
+async function applyImportedNodeConfig(cfg, connectNow) {
+  if (!cfg || !cfg.s) return false;
+  $('serverUrl').value = cfg.s;
+  $('groupSecret').value = typeof cfg.k === 'string' ? cfg.k : '';
+  $('relayAddr').value = typeof cfg.l === 'string' ? cfg.l : '';
+  if ($('quickServerUrl')) $('quickServerUrl').value = cfg.s;
+  if ($('quickGroupSecret')) $('quickGroupSecret').value = typeof cfg.k === 'string' ? cfg.k : '';
+  if (cfg.n) {
+    const profiles = loadServerProfiles();
+    const exists = profiles.some(function (p) { return p.serverUrl === cfg.s && (p.relayAddr || '') === (cfg.l || ''); });
+    if (!exists) {
+      profiles.unshift({
+        name: cfg.n,
+        serverUrl: cfg.s,
+        groupSecret: typeof cfg.k === 'string' ? cfg.k : '',
+        relayAddr: typeof cfg.l === 'string' ? cfg.l : ''
+      });
+      writeServerProfiles(profiles.slice(0, 12));
+    }
+  }
+  saveForm();
+  renderServerProfiles();
+  addLog('sys', '已导入节点配置：' + (cfg.n ? (cfg.n + ' · ') : '') + cfg.s);
+  toast('已导入节点配置' + (cfg.n ? ('：' + cfg.n) : ''), true);
+  if (connectNow) {
+    await connectSignalingAndRefresh(true);
+  }
+  return true;
+}
+
 let invitePreviewTimer = null;
 async function previewInviteInput() {
   const preview = $('invitePreview');
   if (!preview) return;
   const raw = value('inviteInput');
-  if (!raw || raw.indexOf('LP1-') !== 0) {
+  if (!looksLikeShareToken(raw)) {
     preview.hidden = true;
     preview.textContent = '';
     return;
   }
   try {
     const inv = await backend().ParseInvite(raw);
-    const parts = ['已识别邀请口令：房间 #' + inv.r];
+    const parts = ['已识别房间邀请：#' + inv.r];
     if (inv.g) parts.push(inv.g);
     if (inv.s) parts.push(inv.s);
     if (inv.l) parts.push('中继 ' + inv.l);
     preview.textContent = parts.join(' · ');
     preview.hidden = false;
-  } catch (_) {
-    preview.hidden = true;
-    preview.textContent = '';
+    return;
+  } catch (_) {}
+  if (typeof backend().ParseNodeShareCode === 'function') {
+    try {
+      const cfg = await backend().ParseNodeShareCode(raw);
+      const parts = ['已识别节点配置'];
+      if (cfg.n) parts.push(cfg.n);
+      if (cfg.s) parts.push(cfg.s);
+      if (cfg.l) parts.push('中继 ' + cfg.l);
+      preview.textContent = parts.join(' · ') + '（点击「加入 / 导入」立即生效）';
+      preview.hidden = false;
+      return;
+    } catch (_) {}
   }
+  preview.hidden = true;
+  preview.textContent = '';
 }
 
 async function joinFromQuickInput() {
   const raw = value('inviteInput');
   if (!raw) {
-    toast('请先输入房间号或粘贴邀请口令 (LP1-...)');
+    toast('请先输入房间号或粘贴邀请/节点分享口令');
     $('inviteInput').focus();
     return;
   }
-  if (raw.indexOf('LP1-') === 0) {
+  if (looksLikeShareToken(raw)) {
     try {
       const inv = await backend().ParseInvite(raw);
       if (inv.s) {
@@ -1616,9 +1670,22 @@ async function joinFromQuickInput() {
       const label = inv.g ? ('#' + inv.r + ' · ' + inv.g) : ('#' + inv.r);
       addLog('sys', '已解析邀请口令：房间 ' + label + ' (' + inv.s + ')');
       await joinRoomDirect(inv.r, inv.p || rawValue('joinPassword'));
-    } catch (err) {
-      toast('邀请口令无效：' + errorText(err));
+      return;
+    } catch (_) {}
+
+    if (typeof backend().ParseNodeShareCode === 'function') {
+      try {
+        const cfg = await backend().ParseNodeShareCode(raw);
+        $('inviteInput').value = '';
+        previewInviteInput();
+        await applyImportedNodeConfig(cfg, true);
+        return;
+      } catch (err) {
+        toast('口令或链接无效：' + errorText(err));
+        return;
+      }
     }
+    toast('口令或链接无效，请检查是否复制完整');
     return;
   }
   const code = raw.replace(/^#/, '').trim();
@@ -1974,12 +2041,25 @@ function initTopologyCollapse() {
   }
 }
 
+function syncLocalConfigToBackend() {
+  if (typeof backend().SaveLocalConfig !== 'function') return;
+  try {
+    backend().SaveLocalConfig({
+      server_url: value('serverUrl'),
+      relay_addr: value('relayAddr'),
+      group_secret: rawValue('groupSecret'),
+      player_name: value('playerName') || 'Player'
+    }).catch(function () {});
+  } catch (_) {}
+}
+
 function saveForm() {
   ['serverUrl', 'groupSecret', 'playerName', 'relayAddr', 'hostGame', 'hostTitle', 'hostGamePort'].forEach(function (id) {
     const el = $(id);
     if (!el) return;
     try { localStorage.setItem('lanparty.' + id, el.value); } catch (_) {}
   });
+  syncLocalConfigToBackend();
 }
 
 function loadForm() {
@@ -2001,6 +2081,102 @@ function loadForm() {
       }
     });
   });
+}
+
+async function hydrateLocalConfigFromBackend() {
+  if (typeof backend().GetLocalConfig !== 'function') return;
+  try {
+    const cfg = await backend().GetLocalConfig();
+    if (cfg && cfg.server_url && !value('serverUrl')) {
+      $('serverUrl').value = cfg.server_url;
+      if (cfg.group_secret) $('groupSecret').value = cfg.group_secret;
+      if (cfg.relay_addr) $('relayAddr').value = cfg.relay_addr;
+      if (cfg.player_name && !value('playerName')) $('playerName').value = cfg.player_name;
+      if ($('quickServerUrl')) $('quickServerUrl').value = cfg.server_url;
+      if ($('quickGroupSecret')) $('quickGroupSecret').value = cfg.group_secret || '';
+      saveForm();
+      renderServerProfiles();
+    } else if (value('serverUrl')) {
+      // Existing user upgrading from localStorage-only config: mirror to Go config.json.
+      syncLocalConfigToBackend();
+    }
+  } catch (_) {}
+}
+
+async function handleDeepLinkAction(act) {
+  if (!act || !act.action || act.action === 'launch') return;
+  switchView('session');
+
+  if (act.action === 'setup' && act.node_config) {
+    const curUrl = value('serverUrl');
+    const targetUrl = act.node_config.s || '';
+    if (currentStatus && currentStatus.running) {
+      if (!window.confirm('收到外部节点配置（' + targetUrl + '），当前正在联机房间 #' + currentStatus.room_code + ' 中。\n确定要导入新节点配置吗？（不会自动断开当前房间）')) {
+        return;
+      }
+      await applyImportedNodeConfig(act.node_config, false);
+      return;
+    }
+    if (curUrl && curUrl !== targetUrl) {
+      if (!window.confirm('确定导入并切换到好友分享的节点配置？\n\n目标节点：' + (act.node_config.n ? (act.node_config.n + ' · ') : '') + targetUrl)) {
+        return;
+      }
+    }
+    await applyImportedNodeConfig(act.node_config, true);
+    return;
+  }
+
+  if (act.action === 'join') {
+    const targetRoom = act.room_code || (act.invite && act.invite.r) || '';
+    if (currentStatus && currentStatus.running) {
+      if (currentStatus.room_code === targetRoom) {
+        toast('你已经在房间 #' + targetRoom + ' 中', true);
+        return;
+      }
+      if (!window.confirm('当前正在房间 #' + currentStatus.room_code + ' 中，是否退出当前房间并加入房间 #' + targetRoom + '？')) {
+        return;
+      }
+      try { await backend().StopAgent(); } catch (_) {}
+      await new Promise(function (r) { setTimeout(r, 350); });
+    }
+    if (act.invite && act.invite.s) {
+      $('serverUrl').value = act.invite.s;
+      $('groupSecret').value = typeof act.invite.k === 'string' ? act.invite.k : '';
+      $('relayAddr').value = typeof act.invite.l === 'string' ? act.invite.l : '';
+      if ($('quickServerUrl')) $('quickServerUrl').value = act.invite.s;
+      if ($('quickGroupSecret')) $('quickGroupSecret').value = typeof act.invite.k === 'string' ? act.invite.k : '';
+      saveForm();
+      renderServerProfiles();
+    }
+    if (!targetRoom) {
+      toast('外部进房链接缺少房间号');
+      return;
+    }
+    addLog('sys', '通过外部链接加入房间 #' + targetRoom);
+    await joinRoomDirect(targetRoom, act.room_pass || (act.invite && act.invite.p) || '');
+    return;
+  }
+
+  if (act.action === 'host') {
+    if (act.game && $('hostGame')) $('hostGame').value = act.game;
+    if (act.title && $('hostTitle')) $('hostTitle').value = act.title;
+    if (act.game_port && $('hostGamePort')) $('hostGamePort').value = String(act.game_port);
+    if (act.room_code && $('hostRoomCode')) $('hostRoomCode').value = act.room_code;
+    if (typeof act.room_pass === 'string' && $('hostPassword')) $('hostPassword').value = act.room_pass;
+    saveForm();
+
+    if (currentStatus && currentStatus.running) {
+      toast('当前已在房间 #' + currentStatus.room_code + ' 中，如需新建请先退出', false);
+      return;
+    }
+    if (act.auto_start && value('serverUrl')) {
+      addLog('sys', '通过外部链接自动创建房间' + (act.game ? ('（' + act.game + '）') : ''));
+      await startHostRoom();
+    } else {
+      await setCreateDrawerOpen(true);
+      toast('已从外部链接预填建房参数，确认后点击「创建房间」', true);
+    }
+  }
 }
 
 function init() {
@@ -2037,12 +2213,19 @@ function init() {
     disconnectSignaling(false);
     switchView('session');
   });
-  $('quickConnectBtn').addEventListener('click', function () {
+  $('quickConnectBtn').addEventListener('click', async function () {
     const url = value('quickServerUrl');
     if (!url) {
-      toast('请先填写信令服务器地址（例如 wss://party.example.com:8443/ws）');
+      toast('请先填写信令服务器地址，或直接粘贴好友分享的 LPN1- 节点口令');
       $('quickServerUrl').focus();
       return;
+    }
+    if (looksLikeShareToken(url) && typeof backend().ParseNodeShareCode === 'function') {
+      try {
+        const cfg = await backend().ParseNodeShareCode(url);
+        await applyImportedNodeConfig(cfg, true);
+        return;
+      } catch (_) {}
     }
     $('serverUrl').value = url;
     $('groupSecret').value = rawValue('quickGroupSecret');
@@ -2243,6 +2426,63 @@ function init() {
   $('copyInviteCode').addEventListener('click', function () {
     copyText(currentStatus.invite_code || '', '房间邀请口令');
   });
+  if ($('copyInviteLink')) {
+    $('copyInviteLink').addEventListener('click', async function () {
+      const code = currentStatus.invite_code || '';
+      if (!code) return;
+      if (typeof backend().BuildInviteShareLinks === 'function') {
+        try {
+          const links = await backend().BuildInviteShareLinks(code);
+          await copyText(links.web_link || links.deep_link || code, '进房直达链接', '已复制进房直达链接（发到微信/QQ 群可直接点开）');
+          return;
+        } catch (err) {
+          toast('生成分享链接失败：' + errorText(err));
+          return;
+        }
+      }
+      copyText(code, '房间邀请口令');
+    });
+  }
+  async function shareCurrentNodeConfig(useWebLink) {
+    const serverUrl = value('serverUrl');
+    if (!serverUrl) {
+      toast('请先填写信令服务器地址');
+      if ($('serverUrl')) $('serverUrl').focus();
+      return;
+    }
+    if (typeof backend().BuildNodeShareCode !== 'function') {
+      toast('当前运行环境不支持生成节点分享码');
+      return;
+    }
+    const name = value('profileNameInput') || defaultProfileName(serverUrl);
+    try {
+      const links = await backend().BuildNodeShareCode(name, serverUrl, rawValue('groupSecret'), value('relayAddr'));
+      if (useWebLink) {
+        await copyText(links.web_link, '节点分享链接', '已复制节点分享链接（发给好友点击即可一键导入节点与群密钥）');
+      } else {
+        await copyText(links.code, '节点配置口令', '已复制节点配置口令 (LPN1-...)，好友粘贴即可一键配置');
+      }
+    } catch (err) {
+      toast('生成节点分享失败：' + errorText(err));
+    }
+  }
+  if ($('copyNodeShareLink')) {
+    $('copyNodeShareLink').addEventListener('click', function () { shareCurrentNodeConfig(true); });
+  }
+  if ($('copyNodeShareCode')) {
+    $('copyNodeShareCode').addEventListener('click', function () { shareCurrentNodeConfig(false); });
+  }
+  if ($('copyLocalApiPath')) {
+    $('copyLocalApiPath').addEventListener('click', async function () {
+      if (typeof backend().LocalAPIDiscoveryPath !== 'function') return;
+      try {
+        const p = await backend().LocalAPIDiscoveryPath();
+        await copyText(p || '', '插件发现文件路径', '已复制本地插件控制接口 ipc.json 路径');
+      } catch (err) {
+        toast('获取插件接口路径失败：' + errorText(err));
+      }
+    });
+  }
   $('copyHostIP').addEventListener('click', function () {
     copyText(currentStatus.host_ip || '10.10.0.1', '房主虚拟 IP');
   });
@@ -2280,6 +2520,7 @@ function init() {
   });
   window.runtime.EventsOn('agent:members', renderMembers);
   window.runtime.EventsOn('app:confirm-close', showCloseGuard);
+  window.runtime.EventsOn('app:deeplink', handleDeepLinkAction);
   window.runtime.EventsOn('app:file-drop', function (evt) {
     if (window.LPTransferUI && typeof window.LPTransferUI.handleFileDrop === 'function') {
       window.LPTransferUI.handleFileDrop(evt);
@@ -2319,19 +2560,27 @@ function init() {
     window.LPTransferUI.init();
   }
 
-  backend().Status().then(function (st) {
-    updateStatus(st);
-    if (!st || !st.running) {
+  hydrateLocalConfigFromBackend().then(function () {
+    return backend().Status().then(function (st) {
+      updateStatus(st);
+      if (!st || !st.running) {
+        connectSignalingAndRefresh(false);
+      }
+      if (window.LPVoiceUI && typeof window.LPVoiceUI.onRoomStatusChange === 'function') {
+        window.LPVoiceUI.onRoomStatusChange(st);
+      }
+      if (window.LPTransferUI && typeof window.LPTransferUI.onRoomStatusChange === 'function') {
+        window.LPTransferUI.onRoomStatusChange(st);
+      }
+    }).catch(function () {
       connectSignalingAndRefresh(false);
+    });
+  }).then(function () {
+    if (typeof backend().GetPendingDeepLink === 'function') {
+      backend().GetPendingDeepLink().then(function (act) {
+        if (act) handleDeepLinkAction(act);
+      }).catch(function () {});
     }
-    if (window.LPVoiceUI && typeof window.LPVoiceUI.onRoomStatusChange === 'function') {
-      window.LPVoiceUI.onRoomStatusChange(st);
-    }
-    if (window.LPTransferUI && typeof window.LPTransferUI.onRoomStatusChange === 'function') {
-      window.LPTransferUI.onRoomStatusChange(st);
-    }
-  }).catch(function () {
-    connectSignalingAndRefresh(false);
   });
   backend().Members().then(renderMembers).catch(function () {});
   if (typeof backend().Version === 'function') {
