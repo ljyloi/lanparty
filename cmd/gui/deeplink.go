@@ -185,14 +185,26 @@ func (a *App) setInitialLaunchArgs(args []string) bool {
 	return startMin
 }
 
-// GetPendingDeepLink returns and clears any deep link received during cold startup
-// before the frontend WebView finished registering its event listener.
+// GetPendingDeepLink marks the frontend WebView ready to receive live app:deeplink events
+// and returns (and clears) any deep link queued during cold startup.
 func (a *App) GetPendingDeepLink() *DeepLinkAction {
 	a.mu.Lock()
+	a.frontendReady = true
 	act := a.pendingDeepLink
 	a.pendingDeepLink = nil
 	a.mu.Unlock()
 	return act
+}
+
+func (a *App) queueDeepLinkIfNotReady(act DeepLinkAction) bool {
+	a.mu.Lock()
+	ready := a.ctx != nil && a.frontendReady
+	if !ready {
+		cp := act
+		a.pendingDeepLink = &cp
+	}
+	a.mu.Unlock()
+	return ready
 }
 
 func (a *App) dispatchDeepLink(act DeepLinkAction) {
@@ -203,16 +215,7 @@ func (a *App) dispatchDeepLink(act DeepLinkAction) {
 	if act.Action == "launch" {
 		return
 	}
-
-	a.mu.Lock()
-	ctx := a.ctx
-	if ctx == nil {
-		cp := act
-		a.pendingDeepLink = &cp
-	}
-	a.mu.Unlock()
-
-	if ctx != nil {
+	if a.queueDeepLinkIfNotReady(act) {
 		a.emit("app:deeplink", act)
 	}
 }

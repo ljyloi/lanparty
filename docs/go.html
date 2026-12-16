@@ -168,6 +168,10 @@
       <button id="copyCodeBtn" class="btn" type="button" hidden>复制口令（粘贴到 LANParty）</button>
     </div>
 
+    <div id="manualCopyBox" hidden style="margin-top: 10px;">
+      <input id="manualCopyInput" type="text" readonly style="width:100%;padding:9px 11px;border-radius:8px;border:1px solid var(--border);background:rgba(255,255,255,0.04);color:var(--text);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;">
+    </div>
+
     <div id="statusMsg" class="status"></div>
 
     <p class="note">
@@ -210,102 +214,175 @@
         box.appendChild(row);
       }
 
-      const rawHash = (location.hash || '').replace(/^#/, '').trim();
-      const params = new URLSearchParams(rawHash);
-      let kind = '';
-      let token = '';
-
-      if (params.get('join')) {
-        kind = 'join';
-        token = params.get('join').trim();
-      } else if (params.get('setup')) {
-        kind = 'setup';
-        token = params.get('setup').trim();
-      } else if (rawHash.indexOf('LP1-') === 0) {
-        kind = 'join';
-        token = rawHash;
-      } else if (rawHash.indexOf('LPN1-') === 0) {
-        kind = 'setup';
-        token = rawHash;
-      }
-
       const titleEl = document.getElementById('pageTitle');
       const descEl = document.getElementById('pageDesc');
       const previewBox = document.getElementById('previewBox');
       const openBtn = document.getElementById('openClientBtn');
       const copyBtn = document.getElementById('copyCodeBtn');
+      const manualCopyBox = document.getElementById('manualCopyBox');
+      const manualCopyInput = document.getElementById('manualCopyInput');
       const statusMsg = document.getElementById('statusMsg');
 
-      if (!token) {
-        titleEl.textContent = '无效的分享链接';
-        descEl.textContent = '链接中缺少房间邀请口令（LP1-）或节点配置口令（LPN1-）。请向房主重新获取。';
-        openBtn.textContent = '启动 LANParty 客户端';
-        openBtn.href = 'lanparty://launch';
-        return;
-      }
+      let currentToken = '';
+      let launchTimer = null;
 
-      const deepLink = 'lanparty://' + kind + '/' + encodeURIComponent(token);
-      openBtn.href = deepLink;
-      copyBtn.hidden = false;
-
-      if (kind === 'join' && token.indexOf('LP1-') === 0) {
-        titleEl.textContent = '加入 LANParty 联机房间';
-        descEl.textContent = '即将自动拉起 LANParty 客户端并加入房间。';
+      function triggerDeepLinkViaIframe(url) {
         try {
-          const payload = JSON.parse(decodeB64URL(token.slice(4)));
-          previewBox.hidden = false;
-          if (payload.r) addRow(previewBox, '房间号', '#' + payload.r);
-          if (payload.g) addRow(previewBox, '游戏', payload.g);
-          if (payload.t) addRow(previewBox, '房间标题', payload.t);
-          if (payload.s) addRow(previewBox, '信令节点', hostOf(payload.s));
-        } catch (_) {}
-      } else if (kind === 'setup' && token.indexOf('LPN1-') === 0) {
-        titleEl.textContent = '一键导入 LANParty 节点配置';
-        descEl.textContent = '即将自动拉起 LANParty 客户端并导入好友分享的信令节点。';
-        try {
-          const payload = JSON.parse(decodeB64URL(token.slice(5)));
-          previewBox.hidden = false;
-          if (payload.n) addRow(previewBox, '节点名称', payload.n);
-          if (payload.s) addRow(previewBox, '信令地址', hostOf(payload.s));
-          if (payload.l) addRow(previewBox, '自定义中继', payload.l);
-          addRow(previewBox, '群密钥', payload.k ? '已包含（仅在客户端本地导入）' : '未设置');
+          const frame = document.createElement('iframe');
+          frame.style.display = 'none';
+          frame.src = url;
+          document.body.appendChild(frame);
+          setTimeout(function () {
+            if (frame.parentNode) frame.parentNode.removeChild(frame);
+          }, 1500);
         } catch (_) {}
       }
 
-      copyBtn.addEventListener('click', function () {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(token).then(function () {
-            statusMsg.className = 'status';
-            statusMsg.textContent = '已复制口令！请打开 LANParty 客户端直接粘贴到「口令 / 房号加入」框。';
-          }).catch(function () {
-            fallbackCopy(token);
-          });
-        } else {
-          fallbackCopy(token);
-        }
-      });
+      function showCopySuccess() {
+        statusMsg.className = 'status';
+        statusMsg.textContent = '已复制口令！请打开 LANParty 客户端粘贴到「口令 / 房号 / 链接」框。';
+      }
+
+      function showManualFallback(text) {
+        manualCopyBox.hidden = false;
+        manualCopyInput.value = text;
+        manualCopyInput.focus();
+        manualCopyInput.select();
+        statusMsg.className = 'status warn';
+        statusMsg.textContent = '当前浏览器限制了自动复制，已为你选中下方口令，请按 Ctrl+C / 长按复制。';
+      }
 
       function fallbackCopy(text) {
         const ta = document.createElement('textarea');
         ta.value = text;
+        ta.setAttribute('readonly', '');
         ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
         ta.style.opacity = '0';
         document.body.appendChild(ta);
         ta.select();
+        let ok = false;
         try {
-          document.execCommand('copy');
-          statusMsg.className = 'status';
-          statusMsg.textContent = '已复制口令！请打开 LANParty 客户端直接粘贴。';
+          ok = !!document.execCommand('copy');
         } catch (_) {
-          statusMsg.className = 'status warn';
-          statusMsg.textContent = '浏览器限制了自动复制，请手动长按复制地址栏或向好友索取口令文本。';
+          ok = false;
         }
         document.body.removeChild(ta);
+        if (ok) {
+          showCopySuccess();
+        } else {
+          showManualFallback(text);
+        }
       }
 
-      setTimeout(function () {
-        window.location.href = deepLink;
-      }, 150);
+      copyBtn.addEventListener('click', function () {
+        if (!currentToken) return;
+        const text = currentToken;
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          let settled = false;
+          const timer = setTimeout(function () {
+            if (!settled) {
+              settled = true;
+              fallbackCopy(text);
+            }
+          }, 450);
+          navigator.clipboard.writeText(text).then(function () {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              showCopySuccess();
+            }
+          }).catch(function () {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              fallbackCopy(text);
+            }
+          });
+        } else {
+          fallbackCopy(text);
+        }
+      });
+
+      function renderFromHash(autoLaunch) {
+        if (launchTimer) {
+          clearTimeout(launchTimer);
+          launchTimer = null;
+        }
+        previewBox.textContent = '';
+        previewBox.hidden = true;
+        manualCopyBox.hidden = true;
+        statusMsg.textContent = '';
+        statusMsg.className = 'status';
+
+        const rawHash = (location.hash || '').replace(/^#/, '').trim();
+        const params = new URLSearchParams(rawHash);
+        let kind = '';
+        let token = '';
+
+        if (params.get('join')) {
+          kind = 'join';
+          token = params.get('join').trim();
+        } else if (params.get('setup')) {
+          kind = 'setup';
+          token = params.get('setup').trim();
+        } else if (rawHash.indexOf('LP1-') === 0) {
+          kind = 'join';
+          token = rawHash;
+        } else if (rawHash.indexOf('LPN1-') === 0) {
+          kind = 'setup';
+          token = rawHash;
+        }
+
+        currentToken = token;
+
+        if (!token) {
+          titleEl.textContent = '无效的分享链接';
+          descEl.textContent = '链接中缺少房间邀请口令（LP1-）或节点配置口令（LPN1-）。请向房主重新获取。';
+          openBtn.textContent = '启动 LANParty 客户端';
+          openBtn.href = 'lanparty://launch';
+          copyBtn.hidden = true;
+          return;
+        }
+
+        const deepLink = 'lanparty://' + kind + '/' + encodeURIComponent(token);
+        openBtn.textContent = '打开 LANParty 客户端';
+        openBtn.href = deepLink;
+        copyBtn.hidden = false;
+
+        if (kind === 'join' && token.indexOf('LP1-') === 0) {
+          titleEl.textContent = '加入 LANParty 联机房间';
+          descEl.textContent = '即将自动拉起 LANParty 客户端并加入房间。';
+          try {
+            const payload = JSON.parse(decodeB64URL(token.slice(4)));
+            previewBox.hidden = false;
+            if (payload.r) addRow(previewBox, '房间号', '#' + payload.r);
+            if (payload.g) addRow(previewBox, '游戏', payload.g);
+            if (payload.t) addRow(previewBox, '房间标题', payload.t);
+            if (payload.s) addRow(previewBox, '信令节点', hostOf(payload.s));
+          } catch (_) {}
+        } else if (kind === 'setup' && token.indexOf('LPN1-') === 0) {
+          titleEl.textContent = '一键导入 LANParty 节点配置';
+          descEl.textContent = '即将自动拉起 LANParty 客户端并导入好友分享的信令节点。';
+          try {
+            const payload = JSON.parse(decodeB64URL(token.slice(5)));
+            previewBox.hidden = false;
+            if (payload.n) addRow(previewBox, '节点名称', payload.n);
+            if (payload.s) addRow(previewBox, '信令地址', hostOf(payload.s));
+            if (payload.l) addRow(previewBox, '自定义中继', payload.l);
+            addRow(previewBox, '群密钥', payload.k ? '已包含（仅在客户端本地导入）' : '未设置');
+          } catch (_) {}
+        }
+
+        if (autoLaunch) {
+          launchTimer = setTimeout(function () {
+            triggerDeepLinkViaIframe(deepLink);
+          }, 180);
+        }
+      }
+
+      window.addEventListener('hashchange', function () { renderFromHash(false); });
+      renderFromHash(true);
     })();
   </script>
 </body>

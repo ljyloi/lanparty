@@ -59,6 +59,7 @@ type App struct {
 	localAPI          *localAPIServer
 	pendingDeepLink   *DeepLinkAction
 	startMinimized    bool
+	frontendReady     bool
 }
 
 type SessionStatus struct {
@@ -383,7 +384,12 @@ func (a *App) ForceQuit() {
 	a.mu.Lock()
 	a.forceQuit = true
 	ctx := a.ctx
+	localAPI := a.localAPI
+	a.localAPI = nil
 	a.mu.Unlock()
+	if localAPI != nil {
+		localAPI.close()
+	}
 	_ = a.LeaveVoiceChannel()
 	a.StopAgent()
 	if a.tray != nil {

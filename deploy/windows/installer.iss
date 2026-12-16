@@ -61,6 +61,7 @@ Root: HKCR; Subkey: "lanparty"; ValueType: string; ValueName: ""; ValueData: "UR
 Root: HKCR; Subkey: "lanparty"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKCR; Subkey: "lanparty\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\lanparty-gui.exe"",0"
 Root: HKCR; Subkey: "lanparty\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\lanparty-gui.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\lanparty"; Flags: uninsdeletekey dontcreatekey
 
 [Run]
 Filename: "{app}\lanparty-gui.exe"; Description: "Launch LANParty (立即启动 LANParty)"; Flags: nowait postinstall skipifsilent shellexec

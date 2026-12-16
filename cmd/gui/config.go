@@ -23,7 +23,6 @@ type LocalConfig struct {
 	RelayAddr   string `json:"relay_addr,omitempty"`
 	GroupSecret string `json:"group_secret,omitempty"`
 	PlayerName  string `json:"player_name,omitempty"`
-	UpdateProxy string `json:"update_proxy,omitempty"`
 }
 
 // ShareLinks bundles raw copy code, native lanparty:// URI, and WeChat/QQ-friendly web redirect URL.
@@ -39,7 +38,6 @@ func (c LocalConfig) normalized() LocalConfig {
 	c.RelayAddr = strings.TrimSpace(c.RelayAddr)
 	c.GroupSecret = strings.TrimSpace(c.GroupSecret)
 	c.PlayerName = strings.TrimSpace(c.PlayerName)
-	c.UpdateProxy = strings.TrimSpace(c.UpdateProxy)
 	return c
 }
 

@@ -123,6 +123,22 @@ func TestParseDeepLinkAndInitialLaunchArgs(t *testing.T) {
 		t.Fatalf("expected GetPendingDeepLink to clear once consumed, got %+v", pending2)
 	}
 
+	// Regression check: deep link arriving after startup sets ctx but BEFORE frontend calls GetPendingDeepLink
+	// must be queued in pendingDeepLink instead of emitted into an unsubscribed WebView.
+	coldApp := NewApp()
+	coldApp.mu.Lock()
+	coldApp.ctx = context.Background()
+	coldApp.mu.Unlock()
+	if emitNow := coldApp.queueDeepLinkIfNotReady(DeepLinkAction{Action: "join", RoomCode: "5555"}); emitNow {
+		t.Fatal("expected emitNow=false before frontend calls GetPendingDeepLink")
+	}
+	if got := coldApp.GetPendingDeepLink(); got == nil || got.Action != "join" || got.RoomCode != "5555" {
+		t.Fatalf("expected pre-ready deep link to be queued, got %+v", got)
+	}
+	if emitNow := coldApp.queueDeepLinkIfNotReady(DeepLinkAction{Action: "join", RoomCode: "6666"}); !emitNow {
+		t.Fatal("expected emitNow=true after frontend marked ready via GetPendingDeepLink")
+	}
+
 	for _, bad := range []string{
 		"",
 		"http://evil.example/join",

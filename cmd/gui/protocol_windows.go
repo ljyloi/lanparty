@@ -22,6 +22,17 @@ func registerOSProtocolHandler() error {
 		return nil
 	}
 
+	wantCmd := fmt.Sprintf(`"%s" "%%1"`, exe)
+	// If machine-wide HKLM registration (from Inno Setup) already points to this exact binary,
+	// avoid creating a redundant HKCU override that could outlive uninstall.
+	if hklmCmd, err := registry.OpenKey(registry.LOCAL_MACHINE, `Software\Classes\lanparty\shell\open\command`, registry.QUERY_VALUE); err == nil {
+		existing, _, valErr := hklmCmd.GetStringValue("")
+		_ = hklmCmd.Close()
+		if valErr == nil && strings.EqualFold(strings.TrimSpace(existing), wantCmd) {
+			return nil
+		}
+	}
+
 	rootKey, _, err := registry.CreateKey(registry.CURRENT_USER, `Software\Classes\lanparty`, registry.SET_VALUE)
 	if err != nil {
 		return err
@@ -45,5 +56,5 @@ func registerOSProtocolHandler() error {
 		return err
 	}
 	defer cmdKey.Close()
-	return cmdKey.SetStringValue("", fmt.Sprintf(`"%s" "%%1"`, exe))
+	return cmdKey.SetStringValue("", wantCmd)
 }
