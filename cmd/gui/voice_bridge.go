@@ -39,6 +39,7 @@ type VoiceSettingsGUI struct {
 	PTTHotkey       string  `json:"ptt_hotkey"`
 	AECEnabled      bool    `json:"aec_enabled"`
 	DenoiseEnabled  bool    `json:"denoise_enabled"`
+	DenoiseMode     string  `json:"denoise_mode"`
 	AGCEnabled      bool    `json:"agc_enabled"`
 	BitrateKbps     int     `json:"bitrate_kbps"`
 	RoutePreference string  `json:"route_preference"`
@@ -66,16 +67,17 @@ type voiceSession struct {
 	inGameRoom    bool
 	surviving     bool
 
-	engine        *voice.VoiceEngine
-	previewEngine *voice.VoiceEngine
-	previewCancel context.CancelFunc
-	standalone    *signaling.Client
-	cancelLoop    context.CancelFunc
-	settings      voice.Settings
-	muted         bool
-	deafened      bool
-	lastBadge     voice.RouteBadge
-	lastRoster    []protocol.VoiceMember
+	engine          *voice.VoiceEngine
+	previewEngine   *voice.VoiceEngine
+	previewCancel   context.CancelFunc
+	standalone      *signaling.Client
+	cancelLoop      context.CancelFunc
+	settings        voice.Settings
+	externalDenoise bool
+	muted           bool
+	deafened        bool
+	lastBadge       voice.RouteBadge
+	lastRoster      []protocol.VoiceMember
 
 	joinWaitChannel string
 	joinWaitCh      chan protocol.VoiceJoinedResponse
@@ -421,6 +423,7 @@ func (a *App) ensurePreviewEngine(settings voice.Settings) {
 	}
 	muted := a.voice.muted
 	deafened := a.voice.deafened
+	extDenoise := a.voice.externalDenoise
 	a.voice.mu.Unlock()
 
 	var eng *voice.VoiceEngine
@@ -439,6 +442,7 @@ func (a *App) ensurePreviewEngine(settings voice.Settings) {
 	}
 	eng.SetMuted(muted)
 	eng.SetDeafened(deafened)
+	eng.SetExternalDenoiseActive(extDenoise)
 
 	a.mu.Lock()
 	parent := a.ctx
@@ -629,6 +633,10 @@ func (a *App) joinInRoomVoice(
 	eng.SetChannelInfo(channelID, title)
 	eng.SetMuted(muted)
 	eng.SetDeafened(deafened)
+	a.voice.mu.Lock()
+	extDenoise := a.voice.externalDenoise
+	a.voice.mu.Unlock()
+	eng.SetExternalDenoiseActive(extDenoise)
 
 	a.mu.Lock()
 	parent := a.ctx
@@ -846,6 +854,10 @@ func (a *App) joinStandaloneVoiceWithToken(
 	}
 	eng.SetMuted(muted)
 	eng.SetDeafened(deafened)
+	a.voice.mu.Lock()
+	extDenoise := a.voice.externalDenoise
+	a.voice.mu.Unlock()
+	eng.SetExternalDenoiseActive(extDenoise)
 
 	a.mu.Lock()
 	parent := a.ctx
@@ -1425,10 +1437,27 @@ func (a *App) VoiceSettings() VoiceSettingsGUI {
 		PTTHotkey:       s.PTTHotkey,
 		AECEnabled:      s.AECEnabled,
 		DenoiseEnabled:  s.DenoiseEnabled,
+		DenoiseMode:     s.DenoiseMode,
 		AGCEnabled:      s.AGCEnabled,
 		BitrateKbps:     s.BitrateKbps,
 		RoutePreference: s.RoutePreference,
 		LoopbackTest:    s.LoopbackTest,
+	}
+}
+
+// SetVoiceExternalDenoise informs Go CaptureDSP whether the frontend WebView AudioWorklet
+// RNNoise WASM neural denoiser is currently active, preventing double-suppression artifacts.
+func (a *App) SetVoiceExternalDenoise(active bool) {
+	a.voice.mu.Lock()
+	a.voice.externalDenoise = active
+	eng := a.voice.engine
+	preview := a.voice.previewEngine
+	a.voice.mu.Unlock()
+	if eng != nil {
+		eng.SetExternalDenoiseActive(active)
+	}
+	if preview != nil {
+		preview.SetExternalDenoiseActive(active)
 	}
 }
 
@@ -1525,6 +1554,7 @@ func (a *App) SetVoiceSettings(req VoiceSettingsGUI) voice.TelemetrySnapshot {
 		PTTHotkey:       req.PTTHotkey,
 		AECEnabled:      req.AECEnabled,
 		DenoiseEnabled:  req.DenoiseEnabled,
+		DenoiseMode:     req.DenoiseMode,
 		AGCEnabled:      req.AGCEnabled,
 		BitrateKbps:     req.BitrateKbps,
 		RoutePreference: req.RoutePreference,

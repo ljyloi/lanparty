@@ -1190,6 +1190,14 @@ func (e *VoiceEngine) SetPTTPressed(active bool) {
 	}
 }
 
+// SetExternalDenoiseActive updates whether an upstream neural denoiser (e.g. desktop
+// AudioWorklet RNNoise WASM) is actively denoising the microphone capture stream.
+func (e *VoiceEngine) SetExternalDenoiseActive(active bool) {
+	if e.dsp != nil {
+		e.dsp.SetExternalDenoiseActive(active)
+	}
+}
+
 // SetSettings updates DSP, hotkey, loopback, and route preference settings live.
 func (e *VoiceEngine) SetSettings(settings Settings) {
 	norm := settings.Normalized()

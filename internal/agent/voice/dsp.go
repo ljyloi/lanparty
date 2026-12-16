@@ -22,24 +22,29 @@ type CaptureResult struct {
 	Level    float32
 }
 
-// CaptureDSP implements a pure-Go KOOK-grade voice front-end:
-// 80 Hz high-pass / DC blocker -> echo reference suppression -> adaptive noise suppressor ->
-// soft AGC -> RMS meter & VAD with 300 ms hangover.
+// CaptureDSP implements a pure-Go 48 kHz voice front-end:
+// 80 Hz high-pass / DC blocker -> 48 kHz 24-Bark STFT MMSE-LSA spectral denoiser
+// (or light residual polish when desktop RNNoise WASM is active) -> echo reference ducking ->
+// post-denoise gentle AGC -> speech-band VAD with 300 ms hangover.
 type CaptureDSP struct {
 	mu sync.Mutex
 
-	settings Settings
+	settings              Settings
+	externalDenoiseActive bool
 
 	// 80 Hz high-pass / DC-blocking state.
 	hpfPrevIn  float64
 	hpfPrevOut float64
 
-	// Adaptive noise-floor estimator and smooth suppressor gain.
+	// 48 kHz STFT MMSE-LSA spectral denoiser.
+	spectral *spectralDenoiser
+
+	// Fallback broadband noise-floor estimator (used only for non-480-multiple test frames).
 	noiseFloor   float64
 	noiseInit    bool
 	suppressGain float64
 
-	// Soft Automatic Gain Control state.
+	// Post-denoise soft Automatic Gain Control state.
 	agcGain float64
 
 	// Lightweight playback reference energy tracker for echo suppression.
@@ -53,6 +58,7 @@ type CaptureDSP struct {
 func NewCaptureDSP(settings Settings) *CaptureDSP {
 	return &CaptureDSP{
 		settings:     settings.Normalized(),
+		spectral:     newSpectralDenoiser(),
 		noiseFloor:   0.002,
 		suppressGain: 1.0,
 		agcGain:      1.0,
@@ -67,6 +73,15 @@ func (d *CaptureDSP) Configure(settings Settings) {
 	if norm.LoopbackTest {
 		d.refEnergy = 0
 	}
+	d.mu.Unlock()
+}
+
+// SetExternalDenoiseActive informs CaptureDSP whether an upstream neural denoiser
+// (such as desktop AudioWorklet RNNoise WASM) is actively cleaning the microphone stream,
+// avoiding double-suppression voice artifacts while preserving automatic Go STFT fallback.
+func (d *CaptureDSP) SetExternalDenoiseActive(active bool) {
+	d.mu.Lock()
+	d.externalDenoiseActive = active
 	d.mu.Unlock()
 }
 
@@ -118,7 +133,50 @@ func (d *CaptureDSP) Process(pcm48k []int16, pttActive bool) CaptureResult {
 	}
 	rawRMS := math.Sqrt(sumSq / float64(n))
 
-	// 2. Adaptive noise-floor estimator & smooth envelope noise suppressor.
+	// 2. Frequency-domain 48 kHz STFT MMSE-LSA spectral denoiser (for standard 480-sample hops),
+	//    or broadband fallback if an unusual non-480-multiple frame length is supplied.
+	prof := profileForMode(cfg.DenoiseMode, d.externalDenoiseActive)
+	if !cfg.DenoiseEnabled {
+		prof.enabled = false
+	}
+
+	cleaned := work
+	usedSTFT := false
+	var (
+		anyHopActive  bool
+		lastHopActive bool
+		maxSpeechSNR  float64
+		frameClick    bool
+	)
+
+	if prof.enabled && n >= stftHop && n%stftHop == 0 {
+		usedSTFT = true
+		cleaned = make([]float64, n)
+		numHops := n / stftHop
+		frameClick = true
+		for h := 0; h < numHops; h++ {
+			off := h * stftHop
+			m := d.spectral.processHop(cleaned[off:off+stftHop], work[off:off+stftHop], prof)
+			if m.speechBandSNR > maxSpeechSNR {
+				maxSpeechSNR = m.speechBandSNR
+			}
+			if !m.isClick {
+				frameClick = false
+			}
+			// A hop is speech-active if its cleaned RMS crosses VADThreshold (after AGC
+			// preview or raw) and is not purely an isolated high-frequency click.
+			hopLevel := m.postRMS * d.agcGain
+			active := !m.isClick && hopLevel >= float64(cfg.VADThreshold) && (m.speechBandSNR >= 1.35 || m.speechBandRMS >= float64(cfg.VADThreshold)*0.55)
+			if active {
+				anyHopActive = true
+			}
+			if h == numHops-1 {
+				lastHopActive = active
+			}
+		}
+	}
+
+	// Track lightweight broadband floor for echo ducking and non-STFT fallback frames.
 	if !d.noiseInit {
 		if rawRMS > 0 {
 			d.noiseFloor = clampFloat64(rawRMS, 0.0005, 0.04)
@@ -126,21 +184,16 @@ func (d *CaptureDSP) Process(pcm48k []int16, pttActive bool) CaptureResult {
 		d.noiseInit = true
 	} else {
 		if rawRMS < d.noiseFloor {
-			// Track quieter floor rapidly.
 			d.noiseFloor = 0.80*d.noiseFloor + 0.20*rawRMS
 		} else if rawRMS < d.noiseFloor*2.2 {
-			// Slowly track steady fan/ambient background noise.
 			d.noiseFloor = 0.96*d.noiseFloor + 0.04*rawRMS
 		}
 		d.noiseFloor = clampFloat64(d.noiseFloor, 0.0005, 0.12)
 	}
 
 	targetSuppress := 1.0
-	if cfg.DenoiseEnabled {
+	if !usedSTFT && cfg.DenoiseEnabled {
 		snr := rawRMS / math.Max(d.noiseFloor, 1e-6)
-		// Soft-knee attenuation curve:
-		//   SNR <= 1.5 -> ~-24 dB suppression (0.06 gain)
-		//   SNR >= 3.2 -> transparent speech (1.0 gain)
 		const lowSNR = 1.5
 		const highSNR = 3.2
 		const minGain = 0.06
@@ -151,7 +204,6 @@ func (d *CaptureDSP) Process(pcm48k []int16, pttActive bool) CaptureResult {
 			targetSuppress = 1.0
 		default:
 			t := (snr - lowSNR) / (highSNR - lowSNR)
-			// Smoothstep interpolation avoids abrupt gating artifacts.
 			smooth := t * t * (3.0 - 2.0*t)
 			targetSuppress = minGain + (1.0-minGain)*smooth
 		}
@@ -167,7 +219,7 @@ func (d *CaptureDSP) Process(pcm48k []int16, pttActive bool) CaptureResult {
 		}
 	}
 
-	// Smooth per-frame suppressor gain ramp (fast attack to open on speech, smooth release).
+	// Smooth per-frame suppressor gain ramp.
 	startSuppress := d.suppressGain
 	if targetSuppress > d.suppressGain {
 		d.suppressGain = 0.35*d.suppressGain + 0.65*targetSuppress
@@ -176,34 +228,47 @@ func (d *CaptureDSP) Process(pcm48k []int16, pttActive bool) CaptureResult {
 	}
 	endSuppress := d.suppressGain
 
-	// 3. Soft Automatic Gain Control (only boosts when speech is above noise floor).
+	// Compute post-denoise RMS before AGC so AGC only amplifies genuinely clean speech
+	// (eliminating the noise-pumping defect of pre-denoise AGC).
+	var cleanedSumSq float64
+	for _, s := range cleaned {
+		cleanedSumSq += s * s
+	}
+	cleanedRMS := math.Sqrt(cleanedSumSq / float64(n))
+
+	// 3. Gentle post-denoise Automatic Gain Control (max 2.4x, only boosts verified speech).
 	startAGC := d.agcGain
 	if cfg.AGCEnabled {
-		const targetSpeechRMS = 0.16
-		speechPresent := rawRMS > math.Max(d.noiseFloor*2.2, float64(cfg.VADThreshold)*0.8)
-		if speechPresent && rawRMS > 1e-5 {
-			desired := clampFloat64(targetSpeechRMS/rawRMS, 0.35, 3.5)
+		const targetSpeechRMS = 0.14
+		var speechPresent bool
+		if usedSTFT {
+			speechPresent = !frameClick && cleanedRMS > float64(cfg.VADThreshold)*0.8 && maxSpeechSNR > 2.0
+		} else {
+			speechPresent = cleanedRMS > math.Max(d.noiseFloor*2.2, float64(cfg.VADThreshold)*0.8)
+		}
+		if speechPresent && cleanedRMS > 1e-5 {
+			desired := clampFloat64(targetSpeechRMS/cleanedRMS, 0.40, 2.4)
 			if desired < d.agcGain {
 				// Fast attack to tame sudden shouting.
 				d.agcGain = 0.70*d.agcGain + 0.30*desired
 			} else {
-				// Gentle release to bring up quiet voices naturally.
-				d.agcGain = 0.90*d.agcGain + 0.10*desired
+				// Gentle release to lift quiet voices without pumping ambient noise.
+				d.agcGain = 0.92*d.agcGain + 0.08*desired
 			}
 		} else {
-			// Gently drift toward unity during silence so background noise isn't amplified.
-			d.agcGain = 0.98*d.agcGain + 0.02*1.0
+			// Drift back to unity during silence/noise so residual floor is never boosted.
+			d.agcGain = 0.95*d.agcGain + 0.05*1.0
 		}
 	} else {
 		d.agcGain = 1.0
 	}
 	endAGC := d.agcGain
 
-	// 4. Apply smoothly interpolated suppressor + AGC gains and soft-limit into int16.
+	// 4. Apply smoothly interpolated residual suppressor + AGC gains and soft-limit into int16.
 	out := make([]int16, n)
 	var postSumSq float64
 	invN := 1.0 / float64(n)
-	for i, x := range work {
+	for i, x := range cleaned {
 		frac := float64(i) * invN
 		g := (startSuppress + (endSuppress-startSuppress)*frac) * (startAGC + (endAGC-startAGC)*frac)
 		y := softLimitSample(x * g)
@@ -213,13 +278,26 @@ func (d *CaptureDSP) Process(pcm48k []int16, pttActive bool) CaptureResult {
 	postRMS := math.Sqrt(postSumSq * invN)
 	level := float32(clampFloat64(postRMS, 0, 1))
 
-	// 5. Speaking gate: PTT or VAD with 300 ms (15-frame) hangover.
+	// 5. Speaking gate: PTT or speech-band VAD with exact 300 ms (15-frame) hangover.
 	var speaking bool
 	if cfg.InputMode == "ptt" {
 		speaking = pttActive
 		d.hangoverLeft = 0
 	} else {
-		if level >= cfg.VADThreshold {
+		var triggered bool
+		if usedSTFT {
+			if d.hangoverLeft == 0 {
+				// Onset: open immediately if either 10 ms hop contains speech.
+				triggered = anyHopActive
+			} else {
+				// Continuation: require the newest 10 ms hop to still carry speech so the
+				// 10 ms overlap-add tail on abrupt silence does not extend hangover by 1 frame.
+				triggered = lastHopActive
+			}
+		} else {
+			triggered = level >= cfg.VADThreshold
+		}
+		if triggered {
 			d.hangoverLeft = VADHangoverFrames
 			speaking = true
 		} else if d.hangoverLeft > 0 {

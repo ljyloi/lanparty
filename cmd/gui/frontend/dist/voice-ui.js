@@ -31,17 +31,40 @@
     peers: []
   };
 
+  function normalizeDenoiseMode(mode, enabledFallback) {
+    const m = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
+    if (m === 'off' || m === 'standard' || m === 'strong' || m === 'ai') return m;
+    return enabledFallback === false ? 'off' : 'ai';
+  }
+
   let voiceSettings = {
     input_mode: 'vad',
     vad_threshold: 0.025,
     ptt_hotkey: 'V',
     aec_enabled: true,
     denoise_enabled: true,
+    denoise_mode: 'ai',
     agc_enabled: true,
     bitrate_kbps: 48,
     route_preference: 'auto',
     loopback_test: false
   };
+
+  let rnnoiseWasmCachePromise = null;
+  function loadRNNoiseWasmBytes() {
+    if (!rnnoiseWasmCachePromise) {
+      rnnoiseWasmCachePromise = fetch('vendor/rnnoise/rnnoise.wasm')
+        .then(function (resp) {
+          if (!resp.ok) throw new Error('HTTP ' + resp.status);
+          return resp.arrayBuffer();
+        })
+        .catch(function (err) {
+          rnnoiseWasmCachePromise = null;
+          throw err;
+        });
+    }
+    return rnnoiseWasmCachePromise;
+  }
 
   let peerStateByID = {};
   let lobbyChannels = [];
@@ -65,12 +88,14 @@
       if (!raw) return;
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== 'object') return;
+      const dMode = normalizeDenoiseMode(parsed.denoise_mode, parsed.denoise_enabled !== false);
       voiceSettings = {
         input_mode: parsed.input_mode === 'ptt' ? 'ptt' : 'vad',
         vad_threshold: typeof parsed.vad_threshold === 'number' && parsed.vad_threshold > 0 ? parsed.vad_threshold : 0.025,
         ptt_hotkey: typeof parsed.ptt_hotkey === 'string' && parsed.ptt_hotkey ? parsed.ptt_hotkey : 'V',
         aec_enabled: parsed.aec_enabled !== false,
-        denoise_enabled: parsed.denoise_enabled !== false,
+        denoise_enabled: dMode !== 'off',
+        denoise_mode: dMode,
         agc_enabled: parsed.agc_enabled !== false,
         bitrate_kbps: typeof parsed.bitrate_kbps === 'number' && parsed.bitrate_kbps >= 16 ? parsed.bitrate_kbps : 48,
         route_preference: parsed.route_preference === 'force_vps' ? 'force_vps' : 'auto',
@@ -87,7 +112,7 @@
     } catch (_) {}
   }
 
-  // --- Inline AudioWorklet Processor Source (Capture + Smooth Ring-Buffer Playback) ---
+  // --- Inline AudioWorklet Processor Source (Capture + RNNoise WASM + Smooth Ring-Buffer Playback) ---
   const WORKLET_PROCESSOR_SOURCE = [
     'class LPCaptureProcessor extends AudioWorkletProcessor {',
     '  constructor(options) {',
@@ -95,8 +120,86 @@
     '    const po = (options && options.processorOptions) || {};',
     '    this.targetRate = po.targetRate || 48000;',
     '    this.frameSamples = po.frameSamples || 960;',
+    '    this.rnnoiseEnabled = !!po.rnnoiseEnabled;',
     '    this.acc = new Float32Array(this.frameSamples * 4);',
     '    this.accLen = 0;',
+    '    this.rnn = null;',
+    '    this.rnnMem = null;',
+    '    this.rnnState = 0;',
+    '    this.rnnInPtr = 0;',
+    '    this.rnnOutPtr = 0;',
+    '    this.disposed = false;',
+    '    this.port.onmessage = (ev) => {',
+    '      const msg = ev && ev.data;',
+    '      if (!msg || typeof msg !== "object") return;',
+    '      if (msg.type === "rnnoise-enable") {',
+    '        this.rnnoiseEnabled = !!msg.enabled;',
+    '        this.port.postMessage({ type: "rnnoise-status", ready: !!this.rnn, active: !!(this.rnn && this.rnnoiseEnabled) });',
+    '      } else if (msg.type === "rnnoise-wasm" && msg.bytes instanceof ArrayBuffer) {',
+    '        this.initRNNoise(msg.bytes);',
+    '      } else if (msg.type === "dispose") {',
+    '        this.disposeRNNoise();',
+    '      }',
+    '    };',
+    '  }',
+    '  initRNNoise(bytes) {',
+    '    if (this.disposed || this.rnn || typeof WebAssembly === "undefined") return;',
+    '    let mem = null;',
+    '    const imports = {',
+    '      a: {',
+    '        a: (req) => {',
+    '          if (!mem) return 0;',
+    '          try {',
+    '            const pages = ((req - mem.buffer.byteLength + 65535) >>> 16);',
+    '            if (pages > 0) mem.grow(pages);',
+    '            return 1;',
+    '          } catch (_) { return 0; }',
+    '        },',
+    '        b: (dest, src, num) => {',
+    '          if (!mem) return;',
+    '          new Uint8Array(mem.buffer).copyWithin(dest, src, src + num);',
+    '        }',
+    '      }',
+    '    };',
+    '    WebAssembly.instantiate(bytes, imports).then((res) => {',
+    '      const ex = res && res.instance && res.instance.exports;',
+    '      if (this.disposed || !ex || !ex.c || !ex.f || !ex.g || !ex.j) {',
+    '        this.port.postMessage({ type: "rnnoise-status", ready: false, active: false });',
+    '        return;',
+    '      }',
+    '      mem = ex.c;',
+    '      if (typeof ex.d === "function") ex.d();',
+    '      const st = ex.f(0);',
+    '      const inPtr = ex.g(480 * 4);',
+    '      const outPtr = ex.g(480 * 4);',
+    '      if (!st || !inPtr || !outPtr) {',
+    '        this.port.postMessage({ type: "rnnoise-status", ready: false, active: false });',
+    '        return;',
+    '      }',
+    '      this.rnn = ex;',
+    '      this.rnnMem = mem;',
+    '      this.rnnState = st;',
+    '      this.rnnInPtr = inPtr;',
+    '      this.rnnOutPtr = outPtr;',
+    '      this.port.postMessage({ type: "rnnoise-status", ready: true, active: !!this.rnnoiseEnabled });',
+    '    }).catch(() => {',
+    '      this.port.postMessage({ type: "rnnoise-status", ready: false, active: false });',
+    '    });',
+    '  }',
+    '  disposeRNNoise() {',
+    '    this.disposed = true;',
+    '    if (this.rnn) {',
+    '      try {',
+    '        if (this.rnnInPtr && this.rnn.i) this.rnn.i(this.rnnInPtr);',
+    '        if (this.rnnOutPtr && this.rnn.i) this.rnn.i(this.rnnOutPtr);',
+    '        if (this.rnnState && this.rnn.h) this.rnn.h(this.rnnState);',
+    '      } catch (_) {}',
+    '    }',
+    '    this.rnn = null;',
+    '    this.rnnMem = null;',
+    '    this.rnnState = 0;',
+    '    this.rnnInPtr = 0;',
+    '    this.rnnOutPtr = 0;',
     '  }',
     '  resample(input, fromRate, toRate) {',
     '    if (!fromRate || fromRate === toRate) return input;',
@@ -124,11 +227,33 @@
     '    this.acc.set(data, this.accLen);',
     '    this.accLen += data.length;',
     '    let offset = 0;',
+    '    const useRNN = !!(this.rnnoiseEnabled && this.rnn && this.rnnState && this.targetRate === 48000 && (this.frameSamples % 480 === 0));',
     '    while (offset + this.frameSamples <= this.accLen) {',
     '      const pcm = new Int16Array(this.frameSamples);',
-    '      for (let i = 0; i < this.frameSamples; i++) {',
-    '        const s = Math.max(-1, Math.min(1, this.acc[offset + i]));',
-    '        pcm[i] = s < 0 ? (s * 32768) : (s * 32767);',
+    '      if (useRNN) {',
+    '        const hops = this.frameSamples / 480;',
+    '        for (let h = 0; h < hops; h++) {',
+    '          const base = offset + h * 480;',
+    '          const inView = new Float32Array(this.rnnMem.buffer, this.rnnInPtr, 480);',
+    '          for (let i = 0; i < 480; i++) {',
+    '            let s = this.acc[base + i];',
+    '            if (s > 1) s = 1; else if (s < -1) s = -1;',
+    '            inView[i] = s * 32768.0;',
+    '          }',
+    '          this.rnn.j(this.rnnState, this.rnnOutPtr, this.rnnInPtr);',
+    '          const outView = new Float32Array(this.rnnMem.buffer, this.rnnOutPtr, 480);',
+    '          const dstBase = h * 480;',
+    '          for (let i = 0; i < 480; i++) {',
+    '            let v = Math.round(outView[i]);',
+    '            if (v > 32767) v = 32767; else if (v < -32768) v = -32768;',
+    '            pcm[dstBase + i] = v;',
+    '          }',
+    '        }',
+    '      } else {',
+    '        for (let i = 0; i < this.frameSamples; i++) {',
+    '          const s = Math.max(-1, Math.min(1, this.acc[offset + i]));',
+    '          pcm[i] = s < 0 ? (s * 32768) : (s * 32767);',
+    '        }',
     '      }',
     '      this.port.postMessage(pcm.buffer, [pcm.buffer]);',
     '      offset += this.frameSamples;',
@@ -245,7 +370,10 @@
     activeOutputDeviceId: '',
     activeAEC: true,
     activeDenoise: true,
+    activeDenoiseMode: 'ai',
     activeAGC: true,
+    rnnoiseReady: false,
+    rnnoiseActive: false,
     startGen: 0,
     reconnectTimer: null,
     reconnectAttempts: 0,
@@ -256,6 +384,34 @@
 
     hasActiveResources() {
       return !!(this.ctx || this.stream || this.ws || this.reconnectTimer || this.sinkAudio);
+    },
+
+    setExternalDenoise(active) {
+      const next = !!active;
+      this.rnnoiseActive = next;
+      if (backend() && typeof backend().SetVoiceExternalDenoise === 'function') {
+        try { backend().SetVoiceExternalDenoise(next); } catch (_) {}
+      }
+      updateDenoiseRuntimeHint();
+    },
+
+    setDenoiseMode(mode) {
+      const norm = normalizeDenoiseMode(mode, true);
+      this.activeDenoiseMode = norm;
+      this.activeDenoise = norm !== 'off';
+      const wantAI = norm === 'ai';
+      if (this.captureNode && this.usingWorklet && this.captureNode.port) {
+        try {
+          this.captureNode.port.postMessage({ type: 'rnnoise-enable', enabled: wantAI });
+        } catch (_) {}
+        if (!wantAI) {
+          this.setExternalDenoise(false);
+        } else if (this.rnnoiseReady) {
+          this.setExternalDenoise(true);
+        }
+      } else {
+        this.setExternalDenoise(false);
+      }
     },
 
     async setOutputDevice(deviceId) {
@@ -290,7 +446,10 @@
       }
       if (this.captureNode) {
         try {
-          if (this.captureNode.port) this.captureNode.port.onmessage = null;
+          if (this.captureNode.port) {
+            try { this.captureNode.port.postMessage({ type: 'dispose' }); } catch (_) {}
+            this.captureNode.port.onmessage = null;
+          }
           if ('onaudioprocess' in this.captureNode) this.captureNode.onaudioprocess = null;
           this.captureNode.disconnect();
         } catch (_) {}
@@ -341,6 +500,8 @@
         this.ctx = null;
       }
       this.usingWorklet = false;
+      this.rnnoiseReady = false;
+      this.setExternalDenoise(false);
       this.pcmAcc = new Float32Array(0);
     },
 
@@ -497,16 +658,22 @@
           this.nextPlayTime += buf.duration;
         };
 
+        const dMode = normalizeDenoiseMode(voiceSettings.denoise_mode, voiceSettings.denoise_enabled !== false);
         this.activeInputDeviceId = selectedInputDeviceId;
         this.activeAEC = !!voiceSettings.aec_enabled;
-        this.activeDenoise = !!voiceSettings.denoise_enabled;
+        this.activeDenoiseMode = dMode;
+        this.activeDenoise = dMode !== 'off';
         this.activeAGC = !!voiceSettings.agc_enabled;
 
         if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+          // Disable browser built-in noiseSuppression and autoGainControl so:
+          //   1) RNNoise WASM / Go 48kHz STFT MMSE-LSA receives clean raw audio (no double-suppression distortion)
+          //   2) Go post-denoise AGC runs strictly AFTER denoising (no pre-denoise noise pumping).
+          // Keep Chromium WebRTC AEC3 when AEC is enabled.
           const audioConstraints = {
             echoCancellation: this.activeAEC,
-            noiseSuppression: this.activeDenoise,
-            autoGainControl: this.activeAGC,
+            noiseSuppression: false,
+            autoGainControl: false,
             channelCount: 1,
             sampleRate: this.sampleRate
           };
@@ -541,24 +708,46 @@
             this.silentGain = silent;
 
             if (this.usingWorklet) {
+              const wantAI = this.activeDenoiseMode === 'ai';
               const capNode = new AudioWorkletNode(this.ctx, 'lp-capture-processor', {
                 numberOfInputs: 1,
                 numberOfOutputs: 1,
                 outputChannelCount: [1],
                 processorOptions: {
                   targetRate: this.sampleRate,
-                  frameSamples: this.frameSamples
+                  frameSamples: this.frameSamples,
+                  rnnoiseEnabled: wantAI
                 }
               });
               capNode.port.onmessage = (ev) => {
-                if (gen === this.startGen && this.ws && this.ws.readyState === WebSocket.OPEN && ev.data instanceof ArrayBuffer) {
-                  this.ws.send(ev.data);
+                if (gen !== this.startGen) return;
+                const d = ev && ev.data;
+                if (d instanceof ArrayBuffer) {
+                  if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                    this.ws.send(d);
+                  }
+                } else if (d && typeof d === 'object' && d.type === 'rnnoise-status') {
+                  this.rnnoiseReady = !!d.ready;
+                  this.setExternalDenoise(!!d.active);
                 }
               };
               this.captureNode = capNode;
               this.source.connect(capNode);
               capNode.connect(silent);
               silent.connect(this.ctx.destination);
+
+              // Load local embedded rnnoise.wasm asynchronously and hand it to AudioWorklet.
+              // Until ready (or if unavailable), Go CaptureDSP automatically runs strong STFT MMSE-LSA.
+              loadRNNoiseWasmBytes().then((bytes) => {
+                if (gen !== this.startGen || this.captureNode !== capNode || !bytes) return;
+                const copy = bytes.slice(0);
+                capNode.port.postMessage({ type: 'rnnoise-wasm', bytes: copy }, [copy]);
+              }).catch(() => {
+                if (gen === this.startGen) {
+                  this.rnnoiseReady = false;
+                  this.setExternalDenoise(false);
+                }
+              });
             } else {
               // Fallback for WebViews without AudioWorklet support.
               const proc = this.ctx.createScriptProcessor(1024, 1, 1);
@@ -1465,12 +1654,37 @@
     }
   }
 
+  function updateDenoiseRuntimeHint() {
+    const el = $('voiceDenoiseRuntimeHint');
+    if (!el) return;
+    const mode = normalizeDenoiseMode(
+      ($('voiceDenoiseMode') && $('voiceDenoiseMode').value) || voiceSettings.denoise_mode,
+      voiceSettings.denoise_enabled !== false
+    );
+    if (mode === 'off') {
+      el.textContent = '已关闭（仅 80Hz 高通滤波）';
+    } else if (mode === 'standard') {
+      el.textContent = '纯 Go 48kHz MMSE-LSA 频域 · 自然人声';
+    } else if (mode === 'strong') {
+      el.textContent = '纯 Go 48kHz MMSE-LSA 强力频域 + 键盘抑制';
+    } else if (audioBridge.rnnoiseActive) {
+      el.textContent = 'RNNoise AI 引擎运行中（10ms 极低延迟）';
+    } else if (audioBridge.isRunning()) {
+      el.textContent = 'RNNoise 加载中 / 已自动切换 Go 强力频域兜底';
+    } else {
+      el.textContent = 'RNNoise AI（10ms 极低延迟，离线内置）';
+    }
+  }
+
   async function openVoiceSettingsModal() {
     if (backend() && typeof backend().VoiceSettings === 'function') {
       try {
         voiceSettings = await backend().VoiceSettings();
       } catch (_) {}
     }
+    const dMode = normalizeDenoiseMode(voiceSettings.denoise_mode, voiceSettings.denoise_enabled !== false);
+    voiceSettings.denoise_mode = dMode;
+    voiceSettings.denoise_enabled = dMode !== 'off';
     if ($('voiceInputMode')) $('voiceInputMode').value = voiceSettings.input_mode || 'vad';
     if ($('voicePTTHotkey')) $('voicePTTHotkey').value = voiceSettings.ptt_hotkey || 'V';
     if ($('voiceVADThreshold')) {
@@ -1478,11 +1692,12 @@
       updateVADThresholdUI();
     }
     if ($('voiceAECCheck')) $('voiceAECCheck').checked = !!voiceSettings.aec_enabled;
-    if ($('voiceDenoiseCheck')) $('voiceDenoiseCheck').checked = !!voiceSettings.denoise_enabled;
+    if ($('voiceDenoiseMode')) $('voiceDenoiseMode').value = dMode;
     if ($('voiceAGCCheck')) $('voiceAGCCheck').checked = !!voiceSettings.agc_enabled;
     if ($('voiceLoopbackCheck')) $('voiceLoopbackCheck').checked = !!voiceSettings.loopback_test;
     if ($('voiceRoutePref')) $('voiceRoutePref').value = voiceSettings.route_preference || 'auto';
     if ($('voiceBitrate')) $('voiceBitrate').value = String(voiceSettings.bitrate_kbps || 48);
+    updateDenoiseRuntimeHint();
 
     const st = app() ? app().getStatus() : {};
     const hostPolicyWrap = $('voiceRoomPolicyWrap');
@@ -1504,12 +1719,14 @@
   }
 
   function readModalVoiceSettings() {
+    const dMode = normalizeDenoiseMode($('voiceDenoiseMode') && $('voiceDenoiseMode').value, true);
     return {
       input_mode: ($('voiceInputMode') && $('voiceInputMode').value) || 'vad',
       vad_threshold: Number(($('voiceVADThreshold') && $('voiceVADThreshold').value) || 0.025),
       ptt_hotkey: ($('voicePTTHotkey') && $('voicePTTHotkey').value) || 'V',
       aec_enabled: !!($('voiceAECCheck') && $('voiceAECCheck').checked),
-      denoise_enabled: !!($('voiceDenoiseCheck') && $('voiceDenoiseCheck').checked),
+      denoise_enabled: dMode !== 'off',
+      denoise_mode: dMode,
       agc_enabled: !!($('voiceAGCCheck') && $('voiceAGCCheck').checked),
       bitrate_kbps: Number(($('voiceBitrate') && $('voiceBitrate').value) || 48),
       route_preference: ($('voiceRoutePref') && $('voiceRoutePref').value) || 'auto',
@@ -1521,21 +1738,36 @@
     const needAudio = !!voiceState.connected || !!next.loopback_test;
     if (!needAudio) {
       audioBridge.stop();
+      updateDenoiseRuntimeHint();
       return;
     }
 
     const micConstraintsChanged =
       selectedInputDeviceId !== prevInDev ||
-      !!next.aec_enabled !== audioBridge.activeAEC ||
-      !!next.denoise_enabled !== audioBridge.activeDenoise ||
-      !!next.agc_enabled !== audioBridge.activeAGC;
+      !!next.aec_enabled !== audioBridge.activeAEC;
 
     if (!audioBridge.isRunning() || micConstraintsChanged) {
       await audioBridge.start();
-    } else if (selectedOutputDeviceId !== prevOutDev) {
-      // Seamless output device hot-switch without dropping WS or mic capture.
-      await audioBridge.setOutputDevice(selectedOutputDeviceId);
+    } else {
+      // Seamless hot-switch of denoise mode (RNNoise vs Go STFT vs Off) and output device without dropping capture.
+      audioBridge.setDenoiseMode(next.denoise_mode);
+      if (selectedOutputDeviceId !== prevOutDev) {
+        await audioBridge.setOutputDevice(selectedOutputDeviceId);
+      }
     }
+    updateDenoiseRuntimeHint();
+  }
+
+  async function handleLiveDenoiseModeChange() {
+    const next = readModalVoiceSettings();
+    voiceSettings = next;
+    persistVoiceSettings();
+    audioBridge.setDenoiseMode(next.denoise_mode);
+    if (backend() && typeof backend().SetVoiceSettings === 'function') {
+      const snap = await backend().SetVoiceSettings(next);
+      applyVoiceSnapshot(snap, false);
+    }
+    updateDenoiseRuntimeHint();
   }
 
   async function handleLiveLoopbackToggle() {
@@ -1762,6 +1994,11 @@
     }
     if ($('saveVoiceSettingsBtn')) $('saveVoiceSettingsBtn').addEventListener('click', saveVoiceSettings);
     if ($('voiceVADThreshold')) $('voiceVADThreshold').addEventListener('input', updateVADThresholdUI);
+    if ($('voiceDenoiseMode')) {
+      $('voiceDenoiseMode').addEventListener('change', function () {
+        handleLiveDenoiseModeChange().catch(function () {});
+      });
+    }
     if ($('voiceLoopbackCheck')) {
       $('voiceLoopbackCheck').addEventListener('change', function () {
         handleLiveLoopbackToggle().catch(function () {});
