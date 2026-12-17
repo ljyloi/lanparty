@@ -731,4 +731,3 @@ type StreamSyncEvent struct {
 	Stream   *StreamInfo          `json:"stream,omitempty"`
 	Topology *StreamTopologyEvent `json:"topology,omitempty"`
 }
-

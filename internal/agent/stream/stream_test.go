@@ -196,11 +196,11 @@ func TestNACKRecoveryUnderSimulatedPacketLoss(t *testing.T) {
 	var rx *FrameReceiver
 
 	rx = NewFrameReceiver(ReceiverConfig{
-		LocalPeerID: 2,
-		StreamID:    streamID,
+		LocalPeerID:  2,
+		StreamID:     streamID,
 		ParentPeerID: 1,
-		HopDepth:    1,
-		NACKDelay:   10 * time.Millisecond,
+		HopDepth:     1,
+		NACKDelay:    10 * time.Millisecond,
 		SendControl: func(subType PacketSubType, payload []byte) {
 			if subType != PacketNACK {
 				return

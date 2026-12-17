@@ -51,39 +51,39 @@ type EngineConfig struct {
 
 // TelemetrySnapshot is the UI-safe state & metrics view of the live stream engine.
 type TelemetrySnapshot struct {
-	RoomActive         bool                         `json:"room_active"`
-	Mode               string                       `json:"mode"` // "idle" | "broadcasting" | "watching" | "relaying"
-	Stream             *protocol.StreamInfo         `json:"stream,omitempty"`
-	Topology           *protocol.StreamTopologyEvent `json:"topology,omitempty"`
-	LocalPeerID        uint64                       `json:"local_peer_id"`
-	LocalPort          uint16                       `json:"local_port"`
-	Depth              int                          `json:"depth"`
-	ParentPeerID       uint64                       `json:"parent_peer_id,omitempty"`
-	ParentName         string                       `json:"parent_name,omitempty"`
-	ParentPathLabel    string                       `json:"parent_path_label,omitempty"`
+	RoomActive         bool                           `json:"room_active"`
+	Mode               string                         `json:"mode"` // "idle" | "broadcasting" | "watching" | "relaying"
+	Stream             *protocol.StreamInfo           `json:"stream,omitempty"`
+	Topology           *protocol.StreamTopologyEvent  `json:"topology,omitempty"`
+	LocalPeerID        uint64                         `json:"local_peer_id"`
+	LocalPort          uint16                         `json:"local_port"`
+	Depth              int                            `json:"depth"`
+	ParentPeerID       uint64                         `json:"parent_peer_id,omitempty"`
+	ParentName         string                         `json:"parent_name,omitempty"`
+	ParentPathLabel    string                         `json:"parent_path_label,omitempty"`
 	Children           []protocol.StreamChildEndpoint `json:"children,omitempty"`
-	Codec              protocol.StreamCodec         `json:"codec,omitempty"`
-	DecodeHint         string                       `json:"decode_hint,omitempty"`
-	Width              int                          `json:"width"`
-	Height             int                          `json:"height"`
-	FPS                int                          `json:"fps"`
-	TargetBitrateKbps  int                          `json:"target_bitrate_kbps"`
-	SendKbps           uint32                       `json:"send_kbps"`
-	RecvKbps           uint32                       `json:"recv_kbps"`
-	RelayMbps          float64                      `json:"relay_mbps"`
-	LossPercent        float64                      `json:"loss_percent"`
-	RTTMs              int                          `json:"rtt_ms"`
-	PacketsSent        uint64                       `json:"packets_sent"`
-	PacketsRecv        uint64                       `json:"packets_recv"`
-	FramesDelivered    uint64                       `json:"frames_delivered"`
-	NACKsSent          uint64                       `json:"nacks_sent"`
-	LocalNACKHits      uint64                       `json:"local_nack_hits"`
-	BulkDropped        uint64                       `json:"bulk_dropped"`
-	AllowRelay         bool                         `json:"allow_relay"`
-	UploadBudgetMbps   int                          `json:"upload_budget_mbps"`
-	RelayBlocked       bool                         `json:"relay_blocked"`
-	RelayBlockedReason string                       `json:"relay_blocked_reason,omitempty"`
-	PausedByBackground bool                         `json:"paused_by_background"`
+	Codec              protocol.StreamCodec           `json:"codec,omitempty"`
+	DecodeHint         string                         `json:"decode_hint,omitempty"`
+	Width              int                            `json:"width"`
+	Height             int                            `json:"height"`
+	FPS                int                            `json:"fps"`
+	TargetBitrateKbps  int                            `json:"target_bitrate_kbps"`
+	SendKbps           uint32                         `json:"send_kbps"`
+	RecvKbps           uint32                         `json:"recv_kbps"`
+	RelayMbps          float64                        `json:"relay_mbps"`
+	LossPercent        float64                        `json:"loss_percent"`
+	RTTMs              int                            `json:"rtt_ms"`
+	PacketsSent        uint64                         `json:"packets_sent"`
+	PacketsRecv        uint64                         `json:"packets_recv"`
+	FramesDelivered    uint64                         `json:"frames_delivered"`
+	NACKsSent          uint64                         `json:"nacks_sent"`
+	LocalNACKHits      uint64                         `json:"local_nack_hits"`
+	BulkDropped        uint64                         `json:"bulk_dropped"`
+	AllowRelay         bool                           `json:"allow_relay"`
+	UploadBudgetMbps   int                            `json:"upload_budget_mbps"`
+	RelayBlocked       bool                           `json:"relay_blocked"`
+	RelayBlockedReason string                         `json:"relay_blocked_reason,omitempty"`
+	PausedByBackground bool                           `json:"paused_by_background"`
 }
 
 // Engine coordinates P2P live stream UDP transport, 2ms interleaved pacing, Depth-1 cut-through
@@ -98,33 +98,33 @@ type Engine struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu                sync.Mutex
-	closed            bool
-	sendSig           SignalingSender
-	allowRelay        bool
-	uploadBudgetMbps  int
-	windowVisible     bool
-	pausedByBg        bool
-	watchingDesired   bool
-	hwDecoders        []protocol.StreamCodec
-	swDecoders        []protocol.StreamCodec
+	mu               sync.Mutex
+	closed           bool
+	sendSig          SignalingSender
+	allowRelay       bool
+	uploadBudgetMbps int
+	windowVisible    bool
+	pausedByBg       bool
+	watchingDesired  bool
+	hwDecoders       []protocol.StreamCodec
+	swDecoders       []protocol.StreamCodec
 
-	roomStream        *protocol.StreamInfo
-	topology          *protocol.StreamTopologyEvent
-	activeStreamID    string
-	activeStreamHash  uint32
-	mode              string // "idle" | "broadcasting" | "watching" | "relaying"
-	depth             int
-	parentPeerID      uint64
-	parentName        string
-	parentAddr        *net.UDPAddr
-	parentPathLabel   string
-	decodeHint        string
-	children          []protocol.StreamChildEndpoint
-	childByID         map[uint64]*net.UDPAddr
-	blockedPeers      map[uint64]bool
-	relayBlocked      bool
-	relayBlockReason  string
+	roomStream       *protocol.StreamInfo
+	topology         *protocol.StreamTopologyEvent
+	activeStreamID   string
+	activeStreamHash uint32
+	mode             string // "idle" | "broadcasting" | "watching" | "relaying"
+	depth            int
+	parentPeerID     uint64
+	parentName       string
+	parentAddr       *net.UDPAddr
+	parentPathLabel  string
+	decodeHint       string
+	children         []protocol.StreamChildEndpoint
+	childByID        map[uint64]*net.UDPAddr
+	blockedPeers     map[uint64]bool
+	relayBlocked     bool
+	relayBlockReason string
 
 	// Broadcaster pipeline.
 	source            FrameSource
@@ -135,9 +135,9 @@ type Engine struct {
 	broadcasterTarget ABRTarget
 
 	// Viewer + Depth-1 Relay pipeline.
-	receiver          *FrameReceiver
-	relay             *CutThroughRelay
-	relayPacer        *InterleavedPacer
+	receiver   *FrameReceiver
+	relay      *CutThroughRelay
+	relayPacer *InterleavedPacer
 
 	// Rate computation.
 	lastRateAt        time.Time
