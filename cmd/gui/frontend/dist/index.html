@@ -271,6 +271,69 @@
             </div>
           </div>
 
+          <!-- In-Room Game Live Stream Panel (Single Broadcaster + 2-Level P2P Relay Tree, Zero VPS Video Traffic) -->
+          <section class="panel stream-panel" id="roomStreamPanel">
+            <div class="panel-header stream-panel-head">
+              <div class="panel-title">
+                <span id="streamLivePill" class="stream-live-pill" hidden>● LIVE</span>
+                <h3 id="streamPanelTitle">房间游戏直播</h3>
+                <span id="streamPanelKicker" class="panel-kicker">P2P 接力树 · 零 VPS 视频流量</span>
+              </div>
+              <div class="panel-actions stream-panel-actions">
+                <span id="streamRelayBadge" class="stream-relay-badge" hidden></span>
+                <button id="openStreamStartBtn" class="btn btn-primary btn-sm" type="button">共享画面</button>
+                <button id="watchStreamBtn" class="btn btn-primary btn-sm" type="button" hidden>观看直播</button>
+                <button id="leaveStreamBtn" class="btn btn-sm" type="button" hidden>离开观看</button>
+                <button id="stopStreamBtn" class="btn btn-danger btn-sm" type="button" hidden>停止共享</button>
+                <button id="streamFullscreenBtn" class="btn btn-sm" type="button" hidden>全屏</button>
+              </div>
+            </div>
+
+            <div id="streamIdleBar" class="stream-idle-bar">
+              <span id="streamIdleText" class="muted">当前房间暂无画面共享。点击「共享画面」即可通过 P2P 2 层接力树向房内队友直播（严格保护游戏与语音低延迟，绝不消耗 VPS 流量）。</span>
+              <div class="stream-inline-prefs">
+                <label class="inline-check" title="开启后可在观看时作为房内 1 跳接力节点转发画面，降低主播上传压力；随时可关">
+                  <input id="streamAllowRelayToggle" type="checkbox" checked>
+                  <span>允许为房内队友接力转发</span>
+                </label>
+                <label class="stream-budget-wrap" title="限制直播占用的本机最大上行带宽，防止打爆家用宽带影响联机延迟">
+                  <span>上传预算</span>
+                  <select id="streamUploadBudgetSelect" class="stream-select">
+                    <option value="6">6 Mbps</option>
+                    <option value="12" selected>12 Mbps</option>
+                    <option value="20">20 Mbps</option>
+                    <option value="50">50 Mbps</option>
+                    <option value="0">不限</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div id="streamPlayerWrap" class="stream-player-wrap" hidden>
+              <div id="streamStage" class="stream-stage">
+                <canvas id="streamCanvas" width="1280" height="720" aria-label="房间游戏直播画面"></canvas>
+                <div class="stream-overlay-top">
+                  <span id="streamOverlayTitle" class="stream-chip strong">直播准备中...</span>
+                  <span id="streamOverlayRoute" class="stream-chip">P2P 直连</span>
+                  <span id="streamOverlayDecode" class="stream-chip">Stage-1 仿真流</span>
+                </div>
+                <div id="streamBlockedBanner" class="stream-alert-banner" hidden></div>
+                <div id="streamPausedBanner" class="stream-paused-banner" hidden>窗口隐藏期间已自动暂停拉流，恢复窗口后自动续播</div>
+              </div>
+
+              <div class="stream-telemetry-bar">
+                <div class="stream-metrics-row">
+                  <span class="stream-metric"><strong>画面</strong> <span id="streamStatRes" class="mono">-</span></span>
+                  <span class="stream-metric"><strong>码率</strong> <span id="streamStatBitrate" class="mono">-</span></span>
+                  <span class="stream-metric"><strong>延迟 / 丢包</strong> <span id="streamStatNet" class="mono">-</span></span>
+                  <span class="stream-metric"><strong>编码</strong> <span id="streamStatCodec" class="mono">-</span></span>
+                  <span class="stream-metric"><strong>观众</strong> <span id="streamStatViewers" class="mono">0</span></span>
+                </div>
+                <div id="streamTreeStrip" class="stream-tree-strip"></div>
+              </div>
+            </div>
+          </section>
+
           <!-- Live Topology & Members (Side-by-side at >=1100px, topology collapsible) -->
           <div id="roomLiveGrid" class="live-grid">
             <section id="topoPanel" class="panel topo-panel">
@@ -872,6 +935,57 @@
     </div>
   </div>
 
+  <!-- Start Live Stream Modal -->
+  <div id="streamStartModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="streamStartTitle">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <div>
+          <h3 id="streamStartTitle">开启房间游戏直播</h3>
+          <span class="panel-kicker">SINGLE BROADCASTER · 2 层 P2P 接力树 · 3 级 QoS</span>
+        </div>
+        <button id="closeStreamStartModal" class="btn btn-sm" type="button">关闭</button>
+      </div>
+      <p class="modal-desc">房间内同一时间仅允许 1 位成员开播。所有视频流均走局域网 / P2P 直连并在 P2 最低优先级发送，绝不消耗 VPS 流量，也不会拖慢联机游戏与语音延迟。</p>
+      <div class="stream-stage-note">
+        <strong>Stage 1 联调源</strong>：当前使用低开销实时测试画面流验证 2ms 平滑发包、2 层 P2P 接力树、NACK 补包与 ABR 自适应；Stage 2 将接入原生 DXGI / ScreenCaptureKit / PipeWire 硬件编码。
+      </div>
+      <div class="field">
+        <label for="streamTitleInput">直播标题</label>
+        <input id="streamTitleInput" placeholder="例如：房主视角 · 文明 6 联机">
+      </div>
+      <div class="preset-row" id="streamPresetRow">
+        <span class="preset-label">画质预设</span>
+        <button class="chip-btn active" type="button" data-stream-preset="720p30" data-w="1280" data-h="720" data-fps="30" data-br="2500">720p 30fps <span class="port">2.5M</span></button>
+        <button class="chip-btn" type="button" data-stream-preset="1080p30" data-w="1920" data-h="1080" data-fps="30" data-br="4000">1080p 30fps <span class="port">4.0M</span></button>
+        <button class="chip-btn" type="button" data-stream-preset="1080p60" data-w="1920" data-h="1080" data-fps="60" data-br="6000">1080p 60fps <span class="port">6.0M</span></button>
+      </div>
+      <div class="form-grid two">
+        <div class="field">
+          <label for="streamModalBudget">本机上传带宽预算</label>
+          <select id="streamModalBudget">
+            <option value="6">6 Mbps（保守护航）</option>
+            <option value="12" selected>12 Mbps（家用宽带默认）</option>
+            <option value="20">20 Mbps（高上行宽带）</option>
+            <option value="50">50 Mbps（千兆/局域网）</option>
+            <option value="0">不限（局域网满速）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>传输与解码策略</label>
+          <div id="streamCodecCapabilityHint" class="stream-cap-pill">正在探测本机硬件解码能力...</div>
+        </div>
+      </div>
+      <label id="streamForceTakeoverWrap" class="inline-check" style="margin-top: 4px;" hidden>
+        <input id="streamForceTakeoverCheck" type="checkbox">
+        <span>当前已有队友开播，以房主权限接管本次直播</span>
+      </label>
+      <div class="modal-actions">
+        <button id="cancelStreamStartBtn" class="btn" type="button">取消</button>
+        <button id="confirmStreamStartBtn" class="btn btn-primary" type="button">开始共享画面</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Native File Drag-and-Drop Overlay -->
   <div id="fileDropOverlay" class="file-drop-overlay" hidden aria-hidden="true">
     <div class="file-drop-card">
@@ -886,5 +1000,6 @@
   <script src="app.js"></script>
   <script src="voice-ui.js"></script>
   <script src="transfer-ui.js"></script>
+  <script src="stream-ui.js"></script>
 </body>
 </html>

@@ -2028,11 +2028,15 @@ function showCloseGuard(evt) {
   const inRoom = !!(evt && (typeof evt.in_room === 'boolean' ? evt.in_room : evt.room_code));
   const inVoice = !!(evt && evt.in_voice);
   const activeTransfers = (evt && Number(evt.active_transfers)) || 0;
+  const streaming = !!(evt && evt.streaming);
   const parts = [];
   if (inRoom) {
     const room = evt.room_code ? ('#' + evt.room_code) : '当前房间';
     const roleLabel = evt.role === 'host' ? '房主 HUB（退出会导致全房断连）' : '成员';
     parts.push('游戏房间 ' + room + '（' + roleLabel + '）');
+  }
+  if (streaming) {
+    parts.push('正在向房间直播共享游戏画面');
   }
   if (inVoice) {
     parts.push('语音频道「' + (evt.voice_channel || '开黑语音') + '」');

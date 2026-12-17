@@ -716,7 +716,171 @@
           will_quit: false,
           message: '预览模式：已模拟 SHA-256 校验通过并准备安装 v0.5.0',
         }),
+        StreamBridgeInfo: async () => ({ url: 'demo://synthetic' }),
+        StreamState: async () => getDemoStreamState(),
+        StartLiveStream: async (req) => {
+          demoStreamState = makeDemoBroadcastState(req || {});
+          emit('stream:state', demoStreamState);
+        },
+        StopLiveStream: async () => {
+          demoStreamState = {
+            room_active: false,
+            mode: 'idle',
+            local_peer_id: 101,
+            allow_relay: demoStreamAllowRelay,
+            upload_budget_mbps: demoStreamBudgetMbps,
+          };
+          emit('stream:state', demoStreamState);
+        },
+        WatchLiveStream: async () => {
+          if (!demoStreamState.room_active) {
+            demoStreamState = makeDemoWatchState();
+          } else {
+            demoStreamState.mode = demoStreamAllowRelay ? 'relaying' : 'watching';
+          }
+          emit('stream:state', demoStreamState);
+        },
+        LeaveLiveStream: async () => {
+          if (demoStreamState.room_active && demoStreamState.mode !== 'broadcasting') {
+            demoStreamState = Object.assign({}, demoStreamState, { mode: 'idle' });
+            emit('stream:state', demoStreamState);
+          }
+        },
+        SetStreamPrefs: async (allowRelay, uploadBudgetMbps) => {
+          demoStreamAllowRelay = !!allowRelay;
+          demoStreamBudgetMbps = Number(uploadBudgetMbps);
+          demoStreamState = Object.assign({}, demoStreamState, {
+            allow_relay: demoStreamAllowRelay,
+            upload_budget_mbps: demoStreamBudgetMbps,
+          });
+          emit('stream:state', demoStreamState);
+        },
+        SetStreamDecoders: async () => {},
+        SetStreamWindowVisible: async (visible) => {
+          if (demoStreamState.mode === 'watching' || demoStreamState.mode === 'relaying') {
+            demoStreamState = Object.assign({}, demoStreamState, { paused_by_background: !visible });
+            emit('stream:state', demoStreamState);
+          }
+        },
       },
     },
   };
+
+  let demoStreamAllowRelay = true;
+  let demoStreamBudgetMbps = 12;
+  let demoStreamState = {
+    room_active: false,
+    mode: 'idle',
+    local_peer_id: 101,
+    allow_relay: true,
+    upload_budget_mbps: 12,
+  };
+
+  function getDemoStreamState() {
+    return demoStreamState;
+  }
+
+  function makeDemoBroadcastState(req) {
+    const width = Number(req.width) || 1280;
+    const height = Number(req.height) || 720;
+    const fps = Number(req.fps) || 30;
+    const bitrateKbps = Number(req.bitrate_kbps) || 2500;
+    const budget = typeof req.upload_budget_mbps === 'number' ? req.upload_budget_mbps : demoStreamBudgetMbps;
+    demoStreamBudgetMbps = budget;
+    const title = (req.title && req.title.trim()) || 'HostPlayer 的游戏画面';
+    return {
+      room_active: true,
+      mode: 'broadcasting',
+      local_peer_id: 101,
+      local_port: 48200,
+      depth: 0,
+      codec: 'synthetic',
+      decode_hint: 'synthetic',
+      width: width,
+      height: height,
+      fps: fps,
+      target_bitrate_kbps: bitrateKbps,
+      send_kbps: Math.round(bitrateKbps * 1.95),
+      recv_kbps: 0,
+      relay_mbps: 0,
+      loss_percent: 0.0,
+      rtt_ms: 14,
+      allow_relay: demoStreamAllowRelay,
+      upload_budget_mbps: demoStreamBudgetMbps,
+      children: [
+        { peer_id: 102, player_name: 'Kira', virtual_ip: '10.10.0.2', stream_port: 48200 },
+        { peer_id: 103, player_name: 'Moko', virtual_ip: '10.10.0.3', stream_port: 48200 },
+      ],
+      stream: {
+        stream_id: 'demo-stream-1',
+        streamer_peer_id: 101,
+        streamer_name: 'HostPlayer',
+        streamer_virtual_ip: '10.10.0.1',
+        stream_port: 48200,
+        title: title,
+        codec: 'synthetic',
+        width: width,
+        height: height,
+        fps: fps,
+        bitrate_kbps: bitrateKbps,
+        upload_budget_mbps: demoStreamBudgetMbps,
+        viewer_count: 3,
+      },
+      topology: {
+        room_code: '8848',
+        stream_id: 'demo-stream-1',
+        version: 2,
+        active: true,
+        negotiated_codec: 'synthetic',
+        nodes: [
+          {
+            peer_id: 101,
+            player_name: 'HostPlayer',
+            virtual_ip: '10.10.0.1',
+            depth: 0,
+            children: [
+              { peer_id: 102, player_name: 'Kira', virtual_ip: '10.10.0.2', stream_port: 48200 },
+              { peer_id: 103, player_name: 'Moko', virtual_ip: '10.10.0.3', stream_port: 48200 },
+            ],
+          },
+          {
+            peer_id: 102,
+            player_name: 'Kira',
+            virtual_ip: '10.10.0.2',
+            depth: 1,
+            parent_peer_id: 101,
+            children: [
+              { peer_id: 104, player_name: 'Neo', virtual_ip: '10.10.0.4', stream_port: 48200 },
+            ],
+          },
+          {
+            peer_id: 103,
+            player_name: 'Moko',
+            virtual_ip: '10.10.0.3',
+            depth: 1,
+            parent_peer_id: 101,
+          },
+          {
+            peer_id: 104,
+            player_name: 'Neo',
+            virtual_ip: '10.10.0.4',
+            depth: 2,
+            parent_peer_id: 102,
+          },
+        ],
+      },
+    };
+  }
+
+  function makeDemoWatchState() {
+    const s = makeDemoBroadcastState({ title: 'Kira 的游戏画面' });
+    s.mode = demoStreamAllowRelay ? 'relaying' : 'watching';
+    s.depth = 1;
+    s.parent_peer_id = 102;
+    s.parent_name = 'Kira';
+    s.parent_path_label = 'LAN 直连';
+    s.recv_kbps = 2480;
+    s.relay_mbps = demoStreamAllowRelay ? 2.5 : 0;
+    return s;
+  }
 })();

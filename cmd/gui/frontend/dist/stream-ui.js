@@ -1,0 +1,725 @@
+// In-room game live stream UI & universal canvas/WebCodecs player.
+// Talks to Go Wails bindings (cmd/gui/stream_bridge.go) and receives live frames over
+// the authenticated loopback WebSocket bridge (or demo synthetic renderer in docs preview).
+(function () {
+  const $ = (id) => document.getElementById(id);
+
+  let latestState = {
+    room_active: false,
+    mode: 'idle',
+    allow_relay: true,
+    upload_budget_mbps: 12,
+  };
+  let selectedPreset = { width: 1280, height: 720, fps: 30, bitrate_kbps: 2500 };
+  let streamWS = null;
+  let streamWSUrl = '';
+  let demoRaf = 0;
+  let demoFrameSeq = 0;
+  let probedCodecs = { hw: ['h264'], sw: ['h264'] };
+  let webDecoder = null;
+  let webDecoderCodec = '';
+  let canvasCtx = null;
+
+  function appApi() {
+    return (window.go && window.go.main && window.go.main.App) || null;
+  }
+
+  function showToastMsg(msg) {
+    if (typeof window.showToast === 'function') {
+      window.showToast(msg);
+      return;
+    }
+    const toast = $('toast');
+    if (!toast) return;
+    toast.textContent = msg;
+    toast.hidden = false;
+    clearTimeout(toast._streamTimer);
+    toast._streamTimer = setTimeout(() => {
+      toast.hidden = true;
+    }, 2600);
+  }
+
+  function esc(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  async function probeWebCodecsSupport() {
+    const hw = [];
+    const sw = [];
+    const tests = [
+      { id: 'av1', codec: 'av01.0.04M.08' },
+      { id: 'hevc', codec: 'hvc1.1.6.L93.B0' },
+      { id: 'h264', codec: 'avc1.640028' },
+    ];
+    if (typeof window.VideoDecoder === 'function' && typeof window.VideoDecoder.isConfigSupported === 'function') {
+      for (const item of tests) {
+        try {
+          const hwRes = await window.VideoDecoder.isConfigSupported({
+            codec: item.codec,
+            hardwareAcceleration: 'prefer-hardware',
+            optimizeForLatency: true,
+          });
+          if (hwRes && hwRes.supported) hw.push(item.id);
+        } catch (_) {}
+        try {
+          const swRes = await window.VideoDecoder.isConfigSupported({
+            codec: item.codec,
+            hardwareAcceleration: 'prefer-software',
+            optimizeForLatency: true,
+          });
+          if (swRes && swRes.supported) sw.push(item.id);
+        } catch (_) {}
+      }
+    }
+    if (sw.length === 0) sw.push('h264');
+    probedCodecs = { hw, sw };
+
+    const hint = $('streamCodecCapabilityHint');
+    if (hint) {
+      const hwText = hw.length > 0 ? hw.map((c) => c.toUpperCase()).join(' / ') : '无';
+      const swText = sw.map((c) => c.toUpperCase()).join(' / ');
+      hint.textContent = `硬件解码：${hwText} · 软解兜底：${swText}`;
+    }
+
+    const api = appApi();
+    if (api && typeof api.SetStreamDecoders === 'function') {
+      try {
+        await api.SetStreamDecoders(hw, sw);
+      } catch (_) {}
+    }
+  }
+
+  function ensureCanvasCtx() {
+    const canvas = $('streamCanvas');
+    if (!canvas) return null;
+    if (!canvasCtx) {
+      canvasCtx = canvas.getContext('2d');
+    }
+    return canvasCtx;
+  }
+
+  function drawSyntheticFrame(meta, state) {
+    const canvas = $('streamCanvas');
+    const ctx = ensureCanvasCtx();
+    if (!canvas || !ctx) return;
+
+    const w = canvas.width;
+    const h = canvas.height;
+    const phase = Number(meta.phase || 0);
+
+    // Sleek dark telemetry backdrop.
+    const grad = ctx.createLinearGradient(0, 0, w, h);
+    grad.addColorStop(0, '#070c18');
+    grad.addColorStop(0.5, '#0d1729');
+    grad.addColorStop(1, '#08101e');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+
+    // Subtle tactical grid.
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.08)';
+    ctx.lineWidth = 1;
+    const step = 48;
+    const offsetX = (phase * 36) % step;
+    for (let x = offsetX; x < w; x += step) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, h);
+      ctx.stroke();
+    }
+    for (let y = 0; y < h; y += step) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+      ctx.stroke();
+    }
+
+    // Animated low-latency wave sweep (visually proves live 30/60fps delivery).
+    ctx.beginPath();
+    ctx.strokeStyle = meta.is_keyframe ? '#34d399' : '#38bdf8';
+    ctx.lineWidth = 3;
+    for (let x = 80; x <= w - 80; x += 12) {
+      const t = (x / w) * Math.PI * 4 + phase * 3.8;
+      const y = h * 0.56 + Math.sin(t) * 48 + Math.cos(t * 0.5) * 20;
+      if (x === 80) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // Moving latency marker orb.
+    const orbX = 120 + ((phase * 220) % (w - 240));
+    const orbY = h * 0.56 + Math.sin((orbX / w) * Math.PI * 4 + phase * 3.8) * 48;
+    ctx.beginPath();
+    ctx.fillStyle = meta.is_keyframe ? '#10b981' : '#38bdf8';
+    ctx.arc(orbX, orbY, 10, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Center HUD card.
+    const boxW = 680;
+    const boxH = 190;
+    const bx = (w - boxW) / 2;
+    const by = 110;
+    ctx.fillStyle = 'rgba(9, 15, 28, 0.78)';
+    ctx.strokeStyle = meta.is_keyframe ? 'rgba(52, 211, 153, 0.55)' : 'rgba(56, 189, 248, 0.35)';
+    ctx.lineWidth = 2;
+    ctx.fillRect(bx, by, boxW, boxH);
+    ctx.strokeRect(bx, by, boxW, boxH);
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '700 28px system-ui, -apple-system, sans-serif';
+    ctx.fillText(meta.label || 'LANParty Live Stream', bx + 28, by + 54);
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '500 18px ui-monospace, SFMono-Regular, monospace';
+    const modeLabel =
+      state.mode === 'broadcasting'
+        ? 'ROOT BROADCASTER (Depth-0)'
+        : state.mode === 'relaying'
+        ? 'CUT-THROUGH RELAY (Depth-1)'
+        : `P2P VIEWER (Depth-${state.depth || 1})`;
+    ctx.fillText(modeLabel, bx + 28, by + 92);
+
+    ctx.fillStyle = '#38bdf8';
+    ctx.font = '600 20px ui-monospace, SFMono-Regular, monospace';
+    const brMbps = ((meta.bitrate_kbps || state.target_bitrate_kbps || 2500) / 1000).toFixed(1);
+    ctx.fillText(
+      `FRAME #${meta.frame_id || 0}  ·  ${meta.width || 1280}x${meta.height || 720} @ ${meta.fps || 30}fps  ·  ${brMbps} Mbps`,
+      bx + 28,
+      by + 132
+    );
+
+    ctx.fillStyle = meta.is_keyframe ? '#34d399' : '#cbd5e1';
+    ctx.font = '500 16px ui-monospace, SFMono-Regular, monospace';
+    ctx.fillText(
+      `${meta.is_keyframe ? '[IDR KEYFRAME]' : '[P-FRAME]'}  ·  P2 QoS (UDP 48200)  ·  2ms Interleaved Pacer  ·  VPS Zero Video Traffic`,
+      bx + 28,
+      by + 166
+    );
+  }
+
+  function decodeWebCodecsFrame(codecId, isKey, tsUs, payload) {
+    if (typeof window.VideoDecoder !== 'function') return;
+    const codecMap = { 1: 'avc1.640028', 2: 'hvc1.1.6.L93.B0', 3: 'av01.0.04M.08' };
+    const codecStr = codecMap[codecId];
+    if (!codecStr) return;
+
+    if (!webDecoder || webDecoderCodec !== codecStr) {
+      if (webDecoder) {
+        try { webDecoder.close(); } catch (_) {}
+      }
+      webDecoderCodec = codecStr;
+      webDecoder = new window.VideoDecoder({
+        output: (videoFrame) => {
+          const canvas = $('streamCanvas');
+          const ctx = ensureCanvasCtx();
+          if (canvas && ctx) {
+            if (canvas.width !== videoFrame.displayWidth || canvas.height !== videoFrame.displayHeight) {
+              canvas.width = videoFrame.displayWidth || 1280;
+              canvas.height = videoFrame.displayHeight || 720;
+            }
+            ctx.drawImage(videoFrame, 0, 0, canvas.width, canvas.height);
+          }
+          videoFrame.close();
+        },
+        error: () => {
+          // Allow fallback re-init on next keyframe.
+          webDecoder = null;
+        },
+      });
+      try {
+        webDecoder.configure({
+          codec: codecStr,
+          hardwareAcceleration: 'prefer-hardware',
+          optimizeForLatency: true,
+        });
+      } catch (_) {
+        try {
+          webDecoder.configure({
+            codec: codecStr,
+            hardwareAcceleration: 'prefer-software',
+            optimizeForLatency: true,
+          });
+        } catch (_) {
+          webDecoder = null;
+          return;
+        }
+      }
+    }
+
+    try {
+      webDecoder.decode(
+        new window.EncodedVideoChunk({
+          type: isKey ? 'key' : 'delta',
+          timestamp: tsUs,
+          data: payload,
+        })
+      );
+    } catch (_) {}
+  }
+
+  function handleBinaryBridgeFrame(buf) {
+    if (!(buf instanceof ArrayBuffer) || buf.byteLength < 14) return;
+    const view = new DataView(buf);
+    const codecId = view.getUint8(0);
+    const flags = view.getUint8(1);
+    const frameID = view.getUint32(2, false);
+    const tsUs = view.getUint32(6, false);
+    const payload = new Uint8Array(buf, 10);
+
+    if (codecId === 0) {
+      // Stage 1 synthetic frame: [4B BE metaLen][JSON meta][padding...]
+      if (payload.byteLength < 4) return;
+      const metaLen = new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0, false);
+      if (metaLen <= 0 || 4 + metaLen > payload.byteLength) return;
+      try {
+        const jsonStr = new TextDecoder().decode(payload.subarray(4, 4 + metaLen));
+        const meta = JSON.parse(jsonStr);
+        drawSyntheticFrame(meta, latestState);
+      } catch (_) {}
+      return;
+    }
+
+    decodeWebCodecsFrame(codecId, (flags & 1) !== 0, tsUs, payload);
+  }
+
+  function stopMediaBridge() {
+    if (demoRaf) {
+      cancelAnimationFrame(demoRaf);
+      demoRaf = 0;
+    }
+    if (streamWS) {
+      try { streamWS.close(); } catch (_) {}
+      streamWS = null;
+      streamWSUrl = '';
+    }
+    if (webDecoder) {
+      try { webDecoder.close(); } catch (_) {}
+      webDecoder = null;
+      webDecoderCodec = '';
+    }
+  }
+
+  function startDemoCanvasLoop() {
+    if (demoRaf) return;
+    const startTs = performance.now();
+    const tick = (now) => {
+      if (!latestState || (latestState.mode !== 'broadcasting' && latestState.mode !== 'watching' && latestState.mode !== 'relaying')) {
+        demoRaf = 0;
+        return;
+      }
+      demoFrameSeq++;
+      const s = latestState.stream || {};
+      drawSyntheticFrame(
+        {
+          frame_id: demoFrameSeq,
+          width: latestState.width || s.width || 1280,
+          height: latestState.height || s.height || 720,
+          fps: latestState.fps || s.fps || 30,
+          bitrate_kbps: latestState.target_bitrate_kbps || s.bitrate_kbps || 2500,
+          is_keyframe: demoFrameSeq % 60 === 1,
+          phase: (now - startTs) / 1000,
+          label: s.title || 'LANParty Stage-1 Live Test Stream',
+        },
+        latestState
+      );
+      demoRaf = requestAnimationFrame(tick);
+    };
+    demoRaf = requestAnimationFrame(tick);
+  }
+
+  async function ensureMediaBridge() {
+    const api = appApi();
+    if (!api || typeof api.StreamBridgeInfo !== 'function') return;
+    try {
+      const info = await api.StreamBridgeInfo();
+      const url = info && info.url;
+      if (!url) return;
+      if (url === 'demo://synthetic') {
+        startDemoCanvasLoop();
+        return;
+      }
+      if (streamWS && streamWSUrl === url && (streamWS.readyState === WebSocket.OPEN || streamWS.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+      stopMediaBridge();
+      streamWSUrl = url;
+      const ws = new WebSocket(url);
+      ws.binaryType = 'arraybuffer';
+      ws.onmessage = (ev) => handleBinaryBridgeFrame(ev.data);
+      ws.onclose = () => {
+        if (streamWS === ws) {
+          streamWS = null;
+          streamWSUrl = '';
+        }
+      };
+      streamWS = ws;
+    } catch (_) {}
+  }
+
+  function codecLabel(codec) {
+    switch (String(codec || '').toLowerCase()) {
+      case 'av1':
+        return 'AV1';
+      case 'hevc':
+        return 'HEVC (H.265)';
+      case 'h264':
+        return 'H.264';
+      case 'synthetic':
+        return 'Stage-1 测试流';
+      default:
+        return codec || '-';
+    }
+  }
+
+  function renderTreeStrip(topo, localPeerID) {
+    const wrap = $('streamTreeStrip');
+    if (!wrap) return;
+    if (!topo || !Array.isArray(topo.nodes) || topo.nodes.length === 0) {
+      wrap.innerHTML = '';
+      return;
+    }
+    const items = topo.nodes.map((n) => {
+      const depth = Number(n.depth || 0);
+      const roleTag = depth === 0 ? '主播 Root' : depth === 1 ? '接力 D1' : '观众 D2';
+      const selfMark = String(n.peer_id) === String(localPeerID) ? ' (我)' : '';
+      const childCount = Array.isArray(n.children) ? n.children.length : 0;
+      const fanout = childCount > 0 ? ` → ${childCount}人` : '';
+      return `<span class="stream-node-pill depth-${depth}">${esc(roleTag)} · ${esc(n.player_name || n.virtual_ip)}${esc(selfMark)}${esc(fanout)}</span>`;
+    });
+    wrap.innerHTML = items.join('');
+  }
+
+  function renderStreamState(snap) {
+    if (!snap) return;
+    latestState = snap;
+
+    const panel = $('roomStreamPanel');
+    const livePill = $('streamLivePill');
+    const titleEl = $('streamPanelTitle');
+    const kickerEl = $('streamPanelKicker');
+    const relayBadge = $('streamRelayBadge');
+    const startBtn = $('openStreamStartBtn');
+    const watchBtn = $('watchStreamBtn');
+    const leaveBtn = $('leaveStreamBtn');
+    const stopBtn = $('stopStreamBtn');
+    const fsBtn = $('streamFullscreenBtn');
+    const idleBar = $('streamIdleBar');
+    const idleText = $('streamIdleText');
+    const playerWrap = $('streamPlayerWrap');
+    const allowToggle = $('streamAllowRelayToggle');
+    const budgetSelect = $('streamUploadBudgetSelect');
+
+    const mode = snap.mode || 'idle';
+    const roomActive = !!snap.room_active && !!snap.stream;
+    const isBroadcasting = mode === 'broadcasting';
+    const isWatching = mode === 'watching' || mode === 'relaying';
+    const showPlayer = isBroadcasting || isWatching;
+
+    if (panel) panel.classList.toggle('live-active', roomActive);
+    if (livePill) livePill.hidden = !roomActive;
+
+    if (allowToggle) allowToggle.checked = snap.allow_relay !== false;
+    if (budgetSelect && typeof snap.upload_budget_mbps === 'number') {
+      const val = String(snap.upload_budget_mbps);
+      if ([...budgetSelect.options].some((o) => o.value === val)) {
+        budgetSelect.value = val;
+      }
+    }
+
+    if (roomActive && snap.stream) {
+      if (titleEl) titleEl.textContent = snap.stream.title || `${snap.stream.streamer_name || '队友'} 的游戏画面`;
+      if (kickerEl) {
+        const viewers = snap.stream.viewer_count || 0;
+        kickerEl.textContent = `主播：${snap.stream.streamer_name || snap.stream.streamer_virtual_ip} · ${viewers} 人观看 · P2 QoS`;
+      }
+    } else {
+      if (titleEl) titleEl.textContent = '房间游戏直播';
+      if (kickerEl) kickerEl.textContent = 'P2P 接力树 · 零 VPS 视频流量';
+    }
+
+    // Transparent anti-PCDN relay indicator.
+    const childCount = Array.isArray(snap.children) ? snap.children.length : 0;
+    if (relayBadge) {
+      if (mode === 'relaying' && childCount > 0) {
+        const mbps = Number(snap.relay_mbps || 0).toFixed(1);
+        relayBadge.textContent = `正在为 ${childCount} 位队友接力 (${mbps} Mbps)`;
+        relayBadge.hidden = false;
+      } else {
+        relayBadge.hidden = true;
+      }
+    }
+
+    const isHost = $('statusRole') && $('statusRole').textContent.includes('房主');
+    if (startBtn) {
+      startBtn.hidden = isBroadcasting || (roomActive && !isHost);
+      startBtn.textContent = roomActive && isHost ? '房主接管开播' : '共享画面';
+    }
+    if (watchBtn) watchBtn.hidden = !roomActive || isBroadcasting || isWatching;
+    if (leaveBtn) leaveBtn.hidden = !isWatching;
+    if (stopBtn) stopBtn.hidden = !isBroadcasting && !(roomActive && isHost);
+    if (fsBtn) fsBtn.hidden = !showPlayer;
+
+    if (idleBar) {
+      idleBar.hidden = false;
+      if (idleText) {
+        if (!roomActive) {
+          idleText.textContent = '当前房间暂无画面共享。点击「共享画面」即可通过 P2P 2 层接力树向房内队友直播（严格保护游戏与语音低延迟，绝不消耗 VPS 流量）。';
+        } else if (isBroadcasting) {
+          idleText.textContent = `你正在向房间直播画面（本机直出扇出上限 2 路，剩余观众由房内接力树自动分担）。`;
+        } else if (isWatching) {
+          idleText.textContent = snap.depth === 2
+            ? `正在通过房内队友「${snap.parent_name || snap.parent_peer_id}」接力观看（2 跳低延迟），不消耗任何 VPS 流量。`
+            : `正在直连主播「${snap.parent_name || (snap.stream && snap.stream.streamer_name) || ''}」观看画面。`;
+        } else {
+          idleText.textContent = `${snap.stream.streamer_name || '队友'} 正在直播「${snap.stream.title || '游戏画面'}」，点击右侧「观看直播」立即加入。`;
+        }
+      }
+    }
+
+    if (playerWrap) playerWrap.hidden = !showPlayer;
+
+    if (showPlayer) {
+      const ovTitle = $('streamOverlayTitle');
+      const ovRoute = $('streamOverlayRoute');
+      const ovDecode = $('streamOverlayDecode');
+      const blockedBanner = $('streamBlockedBanner');
+      const pausedBanner = $('streamPausedBanner');
+
+      if (ovTitle) ovTitle.textContent = (snap.stream && snap.stream.title) || '房间直播画面';
+      if (ovRoute) {
+        if (isBroadcasting) {
+          ovRoute.textContent = `主播 Root · 扇出 ${childCount}/2`;
+        } else if (mode === 'relaying') {
+          ovRoute.textContent = `接力 Depth-1 (${snap.parent_path_label || 'P2P'}) · 转发 ${childCount} 路`;
+        } else {
+          ovRoute.textContent = `观众 Depth-${snap.depth || 1} (${snap.parent_path_label || 'P2P'})`;
+        }
+      }
+      if (ovDecode) {
+        const dh = snap.decode_hint || (snap.codec === 'synthetic' ? 'synthetic' : 'hw');
+        ovDecode.textContent = dh === 'synthetic' ? 'Stage-1 测试画面' : dh === 'hw' ? '硬件解码 (GPU)' : '软件解码兜底 (CPU)';
+      }
+      if (blockedBanner) {
+        blockedBanner.hidden = !snap.relay_blocked;
+        blockedBanner.textContent = snap.relay_blocked_reason || '检测到链路降级为 VPS 中继，已自动阻断视频流量';
+      }
+      if (pausedBanner) {
+        pausedBanner.hidden = !snap.paused_by_background;
+      }
+
+      const statRes = $('streamStatRes');
+      const statBr = $('streamStatBitrate');
+      const statNet = $('streamStatNet');
+      const statCodec = $('streamStatCodec');
+      const statViewers = $('streamStatViewers');
+
+      if (statRes) statRes.textContent = `${snap.width || 1280}×${snap.height || 720} · ${snap.fps || 30}fps`;
+      if (statBr) {
+        const targetM = ((snap.target_bitrate_kbps || 0) / 1000).toFixed(1);
+        const liveK = isBroadcasting ? snap.send_kbps || 0 : snap.recv_kbps || 0;
+        const liveM = (liveK / 1000).toFixed(1);
+        statBr.textContent = `${liveM} / ${targetM} Mbps`;
+      }
+      if (statNet) {
+        const loss = Number(snap.loss_percent || 0).toFixed(1);
+        statNet.textContent = `${snap.rtt_ms || 0} ms · ${loss}% 丢包`;
+      }
+      if (statCodec) statCodec.textContent = codecLabel(snap.codec);
+      if (statViewers) statViewers.textContent = `${(snap.stream && snap.stream.viewer_count) || 0} / 6`;
+
+      renderTreeStrip(snap.topology, snap.local_peer_id);
+      ensureMediaBridge();
+    } else {
+      stopMediaBridge();
+    }
+  }
+
+  function openStartModal() {
+    const modal = $('streamStartModal');
+    if (!modal) return;
+    const titleInput = $('streamTitleInput');
+    if (titleInput && !titleInput.value.trim()) {
+      const playerName = ($('playerName') && $('playerName').value.trim()) || '房主';
+      titleInput.value = `${playerName} 的游戏画面`;
+    }
+    const modalBudget = $('streamModalBudget');
+    const inlineBudget = $('streamUploadBudgetSelect');
+    if (modalBudget && inlineBudget) {
+      modalBudget.value = inlineBudget.value;
+    }
+    const takeoverWrap = $('streamForceTakeoverWrap');
+    const takeoverCheck = $('streamForceTakeoverCheck');
+    const isOtherStreaming = !!(latestState.room_active && latestState.mode !== 'broadcasting');
+    if (takeoverWrap) takeoverWrap.hidden = !isOtherStreaming;
+    if (takeoverCheck) takeoverCheck.checked = isOtherStreaming;
+    modal.hidden = false;
+  }
+
+  function closeStartModal() {
+    const modal = $('streamStartModal');
+    if (modal) modal.hidden = true;
+  }
+
+  function bindEvents() {
+    const startBtn = $('openStreamStartBtn');
+    if (startBtn) startBtn.addEventListener('click', openStartModal);
+
+    const closeBtn = $('closeStreamStartModal');
+    if (closeBtn) closeBtn.addEventListener('click', closeStartModal);
+
+    const cancelBtn = $('cancelStreamStartBtn');
+    if (cancelBtn) cancelBtn.addEventListener('click', closeStartModal);
+
+    const presetRow = $('streamPresetRow');
+    if (presetRow) {
+      presetRow.querySelectorAll('[data-stream-preset]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          presetRow.querySelectorAll('[data-stream-preset]').forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+          selectedPreset = {
+            width: Number(btn.dataset.w) || 1280,
+            height: Number(btn.dataset.h) || 720,
+            fps: Number(btn.dataset.fps) || 30,
+            bitrate_kbps: Number(btn.dataset.br) || 2500,
+          };
+        });
+      });
+    }
+
+    const confirmBtn = $('confirmStreamStartBtn');
+    if (confirmBtn) {
+      confirmBtn.addEventListener('click', async () => {
+        const api = appApi();
+        if (!api || typeof api.StartLiveStream !== 'function') return;
+        const title = ($('streamTitleInput') && $('streamTitleInput').value.trim()) || '';
+        const budget = Number(($('streamModalBudget') && $('streamModalBudget').value) || 12);
+        const forceTakeover = !!($('streamForceTakeoverCheck') && $('streamForceTakeoverCheck').checked);
+        try {
+          confirmBtn.disabled = true;
+          await api.StartLiveStream({
+            title,
+            codec: 'synthetic',
+            encoders: ['synthetic'],
+            width: selectedPreset.width,
+            height: selectedPreset.height,
+            fps: selectedPreset.fps,
+            bitrate_kbps: selectedPreset.bitrate_kbps,
+            upload_budget_mbps: budget,
+            audio_enabled: false,
+            force_takeover: forceTakeover,
+          });
+          closeStartModal();
+          showToastMsg('已开启房间游戏直播（P2P 2 层接力树）');
+        } catch (err) {
+          showToastMsg('开启直播失败：' + (err && err.message ? err.message : String(err)));
+        } finally {
+          confirmBtn.disabled = false;
+        }
+      });
+    }
+
+    const watchBtn = $('watchStreamBtn');
+    if (watchBtn) {
+      watchBtn.addEventListener('click', async () => {
+        const api = appApi();
+        if (!api || typeof api.WatchLiveStream !== 'function') return;
+        try {
+          watchBtn.disabled = true;
+          await api.WatchLiveStream();
+        } catch (err) {
+          showToastMsg('观看直播失败：' + (err && err.message ? err.message : String(err)));
+        } finally {
+          watchBtn.disabled = false;
+        }
+      });
+    }
+
+    const leaveBtn = $('leaveStreamBtn');
+    if (leaveBtn) {
+      leaveBtn.addEventListener('click', async () => {
+        const api = appApi();
+        if (!api || typeof api.LeaveLiveStream !== 'function') return;
+        try {
+          await api.LeaveLiveStream('user_left');
+          showToastMsg('已离开直播观看');
+        } catch (_) {}
+      });
+    }
+
+    const stopBtn = $('stopStreamBtn');
+    if (stopBtn) {
+      stopBtn.addEventListener('click', async () => {
+        const api = appApi();
+        if (!api || typeof api.StopLiveStream !== 'function') return;
+        try {
+          await api.StopLiveStream('user_stopped');
+          showToastMsg('已停止房间游戏直播');
+        } catch (err) {
+          showToastMsg('停止直播失败：' + (err && err.message ? err.message : String(err)));
+        }
+      });
+    }
+
+    const fsBtn = $('streamFullscreenBtn');
+    if (fsBtn) {
+      fsBtn.addEventListener('click', () => {
+        const stage = $('streamStage');
+        if (!stage) return;
+        if (document.fullscreenElement) {
+          document.exitFullscreen().catch(() => {});
+        } else if (stage.requestFullscreen) {
+          stage.requestFullscreen().catch(() => {});
+        }
+      });
+    }
+
+    async function pushPrefs() {
+      const api = appApi();
+      if (!api || typeof api.SetStreamPrefs !== 'function') return;
+      const allow = $('streamAllowRelayToggle') ? $('streamAllowRelayToggle').checked : true;
+      const budget = $('streamUploadBudgetSelect') ? Number($('streamUploadBudgetSelect').value) : 12;
+      try {
+        await api.SetStreamPrefs(allow, budget);
+        showToastMsg(allow ? `已允许房内接力（预算 ${budget === 0 ? '不限' : budget + ' Mbps'}）` : '已关闭房内接力转发（仅作为观众节点）');
+      } catch (_) {}
+    }
+
+    const allowToggle = $('streamAllowRelayToggle');
+    if (allowToggle) allowToggle.addEventListener('change', pushPrefs);
+    const budgetSelect = $('streamUploadBudgetSelect');
+    if (budgetSelect) budgetSelect.addEventListener('change', pushPrefs);
+
+    // Pause video pull automatically when browser/webview tab is hidden.
+    document.addEventListener('visibilitychange', () => {
+      const api = appApi();
+      if (api && typeof api.SetStreamWindowVisible === 'function') {
+        api.SetStreamWindowVisible(!document.hidden);
+      }
+    });
+
+    if (window.runtime && typeof window.runtime.EventsOn === 'function') {
+      window.runtime.EventsOn('stream:state', renderStreamState);
+    }
+  }
+
+  async function init() {
+    bindEvents();
+    probeWebCodecsSupport();
+    const api = appApi();
+    if (api && typeof api.StreamState === 'function') {
+      try {
+        const snap = await api.StreamState();
+        renderStreamState(snap);
+      } catch (_) {}
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();

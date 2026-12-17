@@ -68,6 +68,15 @@ const (
 	MsgVoiceKeyDistribute MessageType = "voice_key_distribute"
 	MsgVoiceSetPolicy     MessageType = "voice_set_policy"
 	MsgVoiceHostStatus    MessageType = "voice_host_status"
+
+	// In-room game live streaming signaling (single broadcaster + 2-level P2P relay tree).
+	MsgStreamStart        MessageType = "stream_start"
+	MsgStreamStop         MessageType = "stream_stop"
+	MsgStreamSubscribe    MessageType = "stream_subscribe"
+	MsgStreamUnsubscribe  MessageType = "stream_unsubscribe"
+	MsgStreamSync         MessageType = "stream_sync"
+	MsgStreamTopology     MessageType = "stream_topology"
+	MsgStreamParentReport MessageType = "stream_parent_report"
 )
 
 // Envelope is the top-level JSON frame exchanged over the signaling WebSocket.
@@ -558,3 +567,168 @@ type VoiceHostStatusReport struct {
 	Ready         bool   `json:"ready"`
 	Degraded      bool   `json:"degraded,omitempty"`
 }
+
+// --- In-Room Game Live Streaming Signaling (2-Level P2P Relay Tree, Zero VPS Video Traffic) ---
+
+const (
+	// DefaultStreamUDPPort is the fixed virtual-IP UDP port used for live stream packets (P2 QoS).
+	DefaultStreamUDPPort uint16 = 48200
+	// StreamMaxTreeDepth bounds relay depth so end-to-end latency stays low (Root=0 -> Depth1 -> Depth2).
+	StreamMaxTreeDepth = 2
+	// StreamMaxFanout bounds children per node (broadcaster or Depth-1 relay) to protect home upload bandwidth.
+	StreamMaxFanout = 2
+	// StreamMaxViewers is the maximum concurrent viewers supported by a 2-level fanout-2 tree (2 + 4 = 6).
+	StreamMaxViewers = 6
+)
+
+// StreamCodec identifies the video codec carried inside live stream UDP payloads.
+type StreamCodec string
+
+const (
+	StreamCodecSynthetic StreamCodec = "synthetic" // Stage 1 test/preview frames (no GPU driver required)
+	StreamCodecH264      StreamCodec = "h264"
+	StreamCodecHEVC      StreamCodec = "hevc"
+	StreamCodecAV1       StreamCodec = "av1"
+)
+
+// StreamCodecID maps a StreamCodec to its 2-bit wire identifier in UDP packet flags.
+func StreamCodecID(c StreamCodec) uint8 {
+	switch c {
+	case StreamCodecH264:
+		return 1
+	case StreamCodecHEVC:
+		return 2
+	case StreamCodecAV1:
+		return 3
+	default:
+		return 0
+	}
+}
+
+// StreamCodecFromID maps a wire codec identifier back to a StreamCodec.
+func StreamCodecFromID(id uint8) StreamCodec {
+	switch id {
+	case 1:
+		return StreamCodecH264
+	case 2:
+		return StreamCodecHEVC
+	case 3:
+		return StreamCodecAV1
+	default:
+		return StreamCodecSynthetic
+	}
+}
+
+// StreamInfo describes the active live stream in a room.
+type StreamInfo struct {
+	StreamID         string        `json:"stream_id"`
+	StreamerPeerID   uint64        `json:"streamer_peer_id"`
+	StreamerName     string        `json:"streamer_name"`
+	StreamerIP       string        `json:"streamer_virtual_ip"`
+	StreamPort       uint16        `json:"stream_port"`
+	Title            string        `json:"title,omitempty"`
+	Codec            StreamCodec   `json:"codec"`
+	Encoders         []StreamCodec `json:"encoders,omitempty"`
+	Width            int           `json:"width"`
+	Height           int           `json:"height"`
+	FPS              int           `json:"fps"`
+	BitrateKbps      int           `json:"bitrate_kbps"`
+	UploadBudgetMbps int           `json:"upload_budget_mbps"`
+	AudioEnabled     bool          `json:"audio_enabled"`
+	StartedAtMs      int64         `json:"started_at_ms"`
+	ViewerCount      int           `json:"viewer_count"`
+}
+
+// StreamStartRequest requests acquiring the room's single-broadcaster lock and starting a stream.
+type StreamStartRequest struct {
+	Title            string        `json:"title,omitempty"`
+	Codec            StreamCodec   `json:"codec,omitempty"`
+	Encoders         []StreamCodec `json:"encoders,omitempty"`
+	Width            int           `json:"width,omitempty"`
+	Height           int           `json:"height,omitempty"`
+	FPS              int           `json:"fps,omitempty"`
+	BitrateKbps      int           `json:"bitrate_kbps,omitempty"`
+	UploadBudgetMbps int           `json:"upload_budget_mbps,omitempty"`
+	StreamPort       uint16        `json:"stream_port,omitempty"`
+	AudioEnabled     bool          `json:"audio_enabled,omitempty"`
+	ForceTakeover    bool          `json:"force_takeover,omitempty"`
+}
+
+// StreamStopRequest stops the room's active stream (allowed for the broadcaster or room host).
+type StreamStopRequest struct {
+	StreamID string `json:"stream_id,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// StreamSubscribeRequest subscribes (or re-subscribes on failover) a viewer to the room's active stream.
+type StreamSubscribeRequest struct {
+	StreamID         string        `json:"stream_id,omitempty"`
+	HWDecoders       []StreamCodec `json:"hw_decoders,omitempty"`
+	SWDecoders       []StreamCodec `json:"sw_decoders,omitempty"`
+	AllowRelay       bool          `json:"allow_relay"`
+	UploadBudgetMbps int           `json:"upload_budget_mbps,omitempty"`
+	StreamPort       uint16        `json:"stream_port,omitempty"`
+	RTTMs            int           `json:"rtt_ms,omitempty"`
+	Resubscribe      bool          `json:"resubscribe,omitempty"`
+	ExcludeParentID  uint64        `json:"exclude_parent_id,omitempty"`
+}
+
+// StreamUnsubscribeRequest unsubscribes the caller from the room's active stream.
+type StreamUnsubscribeRequest struct {
+	StreamID string `json:"stream_id,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// StreamParentReport reports relay parent congestion or Depth-2 latency breach so the server can
+// demote a weak Depth-1 parent and migrate affected children cleanly.
+type StreamParentReport struct {
+	StreamID      string `json:"stream_id,omitempty"`
+	ParentPeerID  uint64 `json:"parent_peer_id"`
+	RTTMs         int    `json:"rtt_ms,omitempty"`
+	LossPermille  int    `json:"loss_permille,omitempty"`
+	Congested     bool   `json:"congested,omitempty"`
+	LatencyBreach bool   `json:"latency_breach,omitempty"`
+}
+
+// StreamChildEndpoint identifies a downstream child peer receiving forwarded stream UDP packets.
+type StreamChildEndpoint struct {
+	PeerID     uint64 `json:"peer_id"`
+	PlayerName string `json:"player_name,omitempty"`
+	VirtualIP  string `json:"virtual_ip"`
+	StreamPort uint16 `json:"stream_port"`
+}
+
+// StreamTreeEdge describes one participant's role, parent, and children in the 2-level relay tree.
+type StreamTreeEdge struct {
+	PeerID           uint64                `json:"peer_id"`
+	PlayerName       string                `json:"player_name,omitempty"`
+	VirtualIP        string                `json:"virtual_ip"`
+	StreamPort       uint16                `json:"stream_port"`
+	Depth            int                   `json:"depth"` // 0 = broadcaster, 1 = Depth-1 relay, 2 = Depth-2 leaf
+	ParentPeerID     uint64                `json:"parent_peer_id,omitempty"`
+	ParentIP         string                `json:"parent_virtual_ip,omitempty"`
+	ParentPort       uint16                `json:"parent_port,omitempty"`
+	Children         []StreamChildEndpoint `json:"children,omitempty"`
+	AllowRelay       bool                  `json:"allow_relay"`
+	UploadBudgetMbps int                   `json:"upload_budget_mbps"`
+	DecodeHint       string                `json:"decode_hint,omitempty"` // "hw" | "sw" | "synthetic"
+}
+
+// StreamTopologyEvent distributes the authoritative 2-level relay tree to room members.
+type StreamTopologyEvent struct {
+	RoomCode        string           `json:"room_code"`
+	StreamID        string           `json:"stream_id"`
+	Version         uint64           `json:"version"`
+	Active          bool             `json:"active"`
+	NegotiatedCodec StreamCodec      `json:"negotiated_codec,omitempty"`
+	Nodes           []StreamTreeEdge `json:"nodes,omitempty"`
+}
+
+// StreamSyncEvent synchronizes active stream metadata and current relay topology to room members.
+type StreamSyncEvent struct {
+	RoomCode string               `json:"room_code"`
+	Active   bool                 `json:"active"`
+	Stream   *StreamInfo          `json:"stream,omitempty"`
+	Topology *StreamTopologyEvent `json:"topology,omitempty"`
+}
+

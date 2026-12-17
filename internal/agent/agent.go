@@ -15,6 +15,7 @@ import (
 	"github.com/ljyloi/lanparty/internal/agent/netstack"
 	"github.com/ljyloi/lanparty/internal/agent/shortcut"
 	"github.com/ljyloi/lanparty/internal/agent/signaling"
+	"github.com/ljyloi/lanparty/internal/agent/stream"
 	"github.com/ljyloi/lanparty/internal/agent/transfer"
 	"github.com/ljyloi/lanparty/internal/agent/tunnel"
 	"github.com/ljyloi/lanparty/internal/agent/voice"
@@ -54,6 +55,9 @@ type Agent struct {
 	onSignalingReady        func(client *signaling.Client)
 	onShortcutReady         func(mgr *shortcut.Manager)
 	onTransferReady         func(mgr *transfer.Manager)
+	onStreamReady           func(eng *stream.Engine)
+	onStreamState           func(snap stream.TelemetrySnapshot)
+	onStreamFrame           func(frame stream.DecodedFrame)
 	onShortcutChange        func(info shortcut.ShortcutInfo, active bool)
 	onTransferProgress      func(view transfer.TransferView)
 	onTransferOffer         func(offer protocol.TransferOffer)
@@ -175,6 +179,24 @@ func WithShortcutObserver(fn func(mgr *shortcut.Manager)) Option {
 func WithTransferObserver(fn func(mgr *transfer.Manager)) Option {
 	return func(a *Agent) {
 		a.onTransferReady = fn
+	}
+}
+
+// WithStreamObserver exposes the room's live stream Engine once bound to the virtual IP.
+func WithStreamObserver(fn func(eng *stream.Engine)) Option {
+	return func(a *Agent) {
+		a.onStreamReady = fn
+	}
+}
+
+// WithStreamCallbacks registers UI/bridge callbacks for live stream telemetry and decoded video frames.
+func WithStreamCallbacks(
+	onState func(stream.TelemetrySnapshot),
+	onFrame func(stream.DecodedFrame),
+) Option {
+	return func(a *Agent) {
+		a.onStreamState = onState
+		a.onStreamFrame = onFrame
 	}
 }
 
@@ -771,6 +793,84 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 
 	var (
+		streamMu  sync.RWMutex
+		streamEng *stream.Engine
+	)
+	if a.customTUN == nil && joined.AssignedIP != "" {
+		var hostPeerID uint64
+		for _, m := range joined.Members {
+			if m.Role == protocol.RoleHost {
+				hostPeerID = m.PeerID
+				break
+			}
+		}
+		streamPathCheck := func(peerID uint64) (netstack.PathKind, time.Duration) {
+			if cand := bind.PeerPath(peerID); cand != nil {
+				return cand.Kind, cand.RTT
+			}
+			// If a Guest<->Guest edge is currently falling back through the Star Host, inspect the Host's path
+			// so live stream traffic is still blocked whenever the Host tunnel is degraded to VPS Relay.
+			if joined.Role == protocol.RoleGuest && hostPeerID != 0 {
+				if hCand := bind.PeerPath(hostPeerID); hCand != nil {
+					return hCand.Kind, hCand.RTT
+				}
+			}
+			return netstack.PathUnknown, 0
+		}
+		seCfg := stream.EngineConfig{
+			LocalPeerID:      joined.PeerID,
+			LocalVirtualIP:   joined.AssignedIP,
+			LocalRole:        joined.Role,
+			HostPeerID:       hostPeerID,
+			ListenPort:       protocol.DefaultStreamUDPPort,
+			AllowRelay:       true,
+			UploadBudgetMbps: 12,
+			SendSignaling:    sendActiveSig,
+			PathCheck:        streamPathCheck,
+			DirectEnsurer:    sm,
+			BulkDroppedFn:    engine.BulkDropped,
+			OnFrame:          a.onStreamFrame,
+			OnStateChange:    a.onStreamState,
+		}
+		var (
+			se    *stream.Engine
+			seErr error
+		)
+		for attempt := 0; attempt < 6; attempt++ {
+			if attempt >= 2 {
+				seCfg.ListenPort = 0
+			}
+			se, seErr = stream.NewEngine(seCfg)
+			if seErr == nil {
+				break
+			}
+			select {
+			case <-runCtx.Done():
+				break
+			case <-time.After(150 * time.Millisecond):
+			}
+		}
+		if seErr == nil && se != nil {
+			engine.SetStreamBulkPort(se.LocalPort())
+			streamMu.Lock()
+			streamEng = se
+			streamMu.Unlock()
+			defer func() {
+				streamMu.Lock()
+				streamEng = nil
+				streamMu.Unlock()
+				se.Close()
+			}()
+			log.Printf("[stream] live stream UDP engine listening on %s:%d (P2 QoS)", joined.AssignedIP, se.LocalPort())
+			if a.onStreamReady != nil {
+				a.onStreamReady(se)
+			}
+		} else if seErr != nil {
+			log.Printf("[stream] live stream UDP bind failed on %s: %v", joined.AssignedIP, seErr)
+		}
+	}
+
+	var (
 		hostSFUMu         sync.Mutex
 		hostSFU           *voice.HostSFU
 		hostSFUClosed     bool
@@ -1182,6 +1282,22 @@ func (a *Agent) Run(ctx context.Context) error {
 		OnVoiceKeyDistribute: func(evt protocol.VoiceKeyDistribute) {
 			if a.onVoiceKey != nil {
 				a.onVoiceKey(evt)
+			}
+		},
+		OnStreamSync: func(evt protocol.StreamSyncEvent) {
+			streamMu.RLock()
+			se := streamEng
+			streamMu.RUnlock()
+			if se != nil {
+				se.ApplyStreamSync(evt)
+			}
+		},
+		OnStreamTopology: func(evt protocol.StreamTopologyEvent) {
+			streamMu.RLock()
+			se := streamEng
+			streamMu.RUnlock()
+			if se != nil {
+				se.ApplyTopology(evt)
 			}
 		},
 		OnError: func(ep protocol.ErrorPayload) {

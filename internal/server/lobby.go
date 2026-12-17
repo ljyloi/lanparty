@@ -35,9 +35,12 @@ var (
 	ErrChannelNotFound    = errors.New("voice channel not found")
 	ErrChannelFull        = errors.New("voice channel is full")
 	ErrTooManyChannels    = errors.New("voice channel limit reached")
-	ErrPeerNotFound       = errors.New("target peer not found in room")
-	ErrNotInRoom          = errors.New("not in a room")
-	ErrNotInVoice         = errors.New("not in a voice channel")
+	ErrPeerNotFound        = errors.New("target peer not found in room")
+	ErrNotInRoom           = errors.New("not in a room")
+	ErrNotInVoice          = errors.New("not in a voice channel")
+	ErrStreamAlreadyActive = errors.New("another member is already streaming in this room")
+	ErrStreamNotFound      = errors.New("no active live stream in this room")
+	ErrStreamFull          = errors.New("live stream viewer capacity reached")
 )
 
 const (
@@ -91,6 +94,7 @@ type Room struct {
 	UsedIPs       map[byte]bool                  // last octet in 10.10.0.x (1 = host, 2..254 = guests)
 	Shelf         map[string]*protocol.ShelfItem // keyed by ShareID
 	ShelfHostOnly bool
+	Stream        *roomStreamState
 }
 
 // Lobby manages active rooms in memory. Rooms are automatically torn down
