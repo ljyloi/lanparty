@@ -81,6 +81,7 @@ Linux 单机多命名空间游戏流量烟雾测试：`sudo python3 internal/age
 | [NAT 穿透技术白皮书](docs/nat-traversal.md) | 双端口 NAT 分类算法、对称型穿透数学推导与学术论文参考 |
 | [架构与协议设计](docs/design.md) | 整体架构、信令与 UDP 帧格式、TUN 拦截、语音/文件互传与 P0 QoS 概览 |
 | [语音与文件互传详细设计](docs/voice-and-transfer-design.md) | 双模 SFU 开黑语音容灾、端到端加密、点对点/共享架互传与按需 `/32` 直连协议 |
+| [房间游戏直播详细设计](docs/live-stream-design.md) | 多端原生硬件编码、`AV1 > HEVC > H.264` 协商、2 层 Cut-Through 接力树、2ms 交错 Pacer、三级 QoS 与 VPS 零流量护栏 |
 
 ---
 
