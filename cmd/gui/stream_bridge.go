@@ -49,6 +49,9 @@ type StreamBridgeInfo struct {
 // StreamStartRequestGUI is the Wails frontend request payload to start a live stream.
 type StreamStartRequestGUI struct {
 	Title            string   `json:"title"`
+	SourceID         string   `json:"source_id"`
+	SourceKind       string   `json:"source_kind"`
+	SourcePID        uint32   `json:"source_pid"`
 	Codec            string   `json:"codec"`
 	Encoders         []string `json:"encoders"`
 	Width            int      `json:"width"`
@@ -126,7 +129,7 @@ func (b *streamMediaBridge) ensureStarted() (StreamBridgeInfo, error) {
 		if err != nil {
 			return
 		}
-		ch := make(chan []byte, 4)
+		ch := make(chan []byte, 16)
 		b.mu.Lock()
 		if len(b.clients) >= maxStreamBridgeClients {
 			b.mu.Unlock()
@@ -223,6 +226,48 @@ func (b *streamMediaBridge) pushFrame(frame stream.DecodedFrame) {
 	binary.BigEndian.PutUint32(msg[6:10], frame.TimestampUs)
 	copy(msg[10:], frame.Payload)
 
+	b.broadcastLocked(msg)
+	b.mu.Unlock()
+}
+
+// pushAudio encodes a decoded stereo PCM16 game-audio frame into an 8-byte binary header + PCM16LE
+// payload and pushes it over the local loopback WebSocket bridge for WebAudio playback.
+//
+//	[0]    0x80 (audio packet magic, distinct from video codec IDs 0..3)
+//	[1]    channels (1 or 2)
+//	[2..3] sampleRate (uint16 BE, e.g. 48000)
+//	[4..7] timestampUs (uint32 BE)
+//	[8..]  interleaved int16 little-endian PCM samples
+func (b *streamMediaBridge) pushAudio(audio stream.DecodedAudio) {
+	if len(audio.PCM) == 0 {
+		return
+	}
+	b.mu.Lock()
+	if len(b.clients) == 0 {
+		b.mu.Unlock()
+		return
+	}
+	ch := audio.Channels
+	if ch <= 0 || ch > 2 {
+		ch = stream.StreamAudioChannels
+	}
+	rate := audio.SampleRate
+	if rate <= 0 || rate > 65535 {
+		rate = stream.StreamAudioSampleRate
+	}
+	msg := make([]byte, 8+len(audio.PCM)*2)
+	msg[0] = 0x80
+	msg[1] = byte(ch)
+	binary.BigEndian.PutUint16(msg[2:4], uint16(rate))
+	binary.BigEndian.PutUint32(msg[4:8], audio.TimestampUs)
+	for i, s := range audio.PCM {
+		binary.LittleEndian.PutUint16(msg[8+i*2:10+i*2], uint16(s))
+	}
+	b.broadcastLocked(msg)
+	b.mu.Unlock()
+}
+
+func (b *streamMediaBridge) broadcastLocked(msg []byte) {
 	for _, ch := range b.clients {
 		select {
 		case ch <- msg:
@@ -238,7 +283,6 @@ func (b *streamMediaBridge) pushFrame(frame stream.DecodedFrame) {
 			}
 		}
 	}
-	b.mu.Unlock()
 }
 
 func (b *streamMediaBridge) close() {
@@ -263,6 +307,16 @@ func (b *streamMediaBridge) close() {
 }
 
 // --- Wails Exported Live Stream Methods on *App ---
+
+// ListStreamSources enumerates available displays, game windows, and the Stage-1 test source on this OS.
+func (a *App) ListStreamSources() []stream.CaptureTarget {
+	return stream.ListCaptureTargets()
+}
+
+// StreamCapabilities reports native capture, single-process game audio, and hardware encoder support.
+func (a *App) StreamCapabilities() stream.PlatformCapabilities {
+	return stream.DetectPlatformCapabilities()
+}
 
 // StreamBridgeInfo ensures the local loopback video frame WebSocket bridge is running and returns its URL.
 func (a *App) StreamBridgeInfo() (StreamBridgeInfo, error) {
@@ -311,6 +365,9 @@ func (a *App) StartLiveStream(req StreamStartRequestGUI) error {
 	}
 	return eng.StartBroadcast(protocol.StreamStartRequest{
 		Title:            req.Title,
+		SourceID:         strings.TrimSpace(req.SourceID),
+		SourceKind:       strings.TrimSpace(req.SourceKind),
+		SourcePID:        req.SourcePID,
 		Codec:            protocol.StreamCodec(strings.TrimSpace(req.Codec)),
 		Encoders:         encoders,
 		Width:            req.Width,

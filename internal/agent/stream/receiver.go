@@ -39,6 +39,7 @@ type ReceiverConfig struct {
 	ParentSilenceLimit time.Duration
 	SendControl        func(subType PacketSubType, payload []byte)
 	OnFrame            func(frame DecodedFrame)
+	OnAudio            func(audio DecodedAudio)
 	OnParentSilence    func(parentPeerID uint64)
 	OnLatencyBreach    func(parentPeerID uint64, rttMs int)
 }
@@ -75,6 +76,7 @@ type FrameReceiver struct {
 
 	sendControl     func(PacketSubType, []byte)
 	onFrame         func(DecodedFrame)
+	onAudio         func(DecodedAudio)
 	onParentSilence func(uint64)
 	onLatencyBreach func(uint64, int)
 
@@ -123,6 +125,7 @@ func NewFrameReceiver(cfg ReceiverConfig) *FrameReceiver {
 		parentSilenceLimit: cfg.ParentSilenceLimit,
 		sendControl:        cfg.SendControl,
 		onFrame:            cfg.OnFrame,
+		onAudio:            cfg.OnAudio,
 		onParentSilence:    cfg.OnParentSilence,
 		onLatencyBreach:    cfg.OnLatencyBreach,
 		missing:            make(map[uint32]*pendingNACK),
@@ -161,12 +164,34 @@ func (r *FrameReceiver) UpdateObservedRTT(rttMs int) {
 	r.mu.Unlock()
 }
 
-// OnPacket ingests a decoded video packet, tracks missing sequence gaps, and delivers completed frames.
+// OnPacket ingests a decoded video or audio packet, tracks missing sequence gaps, and delivers completed frames.
 func (r *FrameReceiver) OnPacket(hdr PacketHeader, payload []byte, now time.Time) {
-	if hdr.SubType != PacketVideo {
+	if r.streamHash != 0 && hdr.StreamHash != r.streamHash {
 		return
 	}
-	if r.streamHash != 0 && hdr.StreamHash != r.streamHash {
+	if hdr.SubType == PacketAudio {
+		r.packetsRecv.Add(1)
+		r.mu.Lock()
+		r.lastPacketAt = now
+		r.silenceFired = false
+		r.windowBytes += uint64(StreamHeaderSize + len(payload))
+		onAudio := r.onAudio
+		streamID := r.streamID
+		r.mu.Unlock()
+		if onAudio != nil && len(payload) >= streamAudioADPCMHeaderSize {
+			if pcm, err := DecodeStereoADPCM(payload); err == nil && len(pcm) > 0 {
+				onAudio(DecodedAudio{
+					StreamID:    streamID,
+					TimestampUs: hdr.TimestampUs,
+					SampleRate:  StreamAudioSampleRate,
+					Channels:    StreamAudioChannels,
+					PCM:         pcm,
+				})
+			}
+		}
+		return
+	}
+	if hdr.SubType != PacketVideo {
 		return
 	}
 	if hdr.FragCnt == 0 || hdr.FragCnt > MaxFragmentsPerFrame || hdr.FragIdx >= hdr.FragCnt {

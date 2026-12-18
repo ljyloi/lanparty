@@ -1,0 +1,696 @@
+//go:build windows
+
+package stream
+
+import (
+	"errors"
+	"fmt"
+	"runtime"
+	"sync"
+	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+var (
+	modMFPlat = windows.NewLazySystemDLL("mfplat.dll")
+
+	procMFStartup            = modMFPlat.NewProc("MFStartup")
+	procMFShutdown           = modMFPlat.NewProc("MFShutdown")
+	procMFTEnumEx            = modMFPlat.NewProc("MFTEnumEx")
+	procMFCreateMediaType    = modMFPlat.NewProc("MFCreateMediaType")
+	procMFCreateSample       = modMFPlat.NewProc("MFCreateSample")
+	procMFCreateMemoryBuffer = modMFPlat.NewProc("MFCreateMemoryBuffer")
+)
+
+const (
+	mfVersion                   = 0x00020070 // MF_VERSION (Win7+)
+	mfStartupNoSocket           = 0x00000001
+	mftEnumFlagSyncMFT          = 0x00000001
+	mftEnumFlagAsyncMFT         = 0x00000002
+	mftEnumFlagHardware         = 0x00000004
+	mftEnumFlagSortAndFilter    = 0x00000040
+	mftMessageNotifyBeginStream = 0x10000000
+	mftMessageNotifyStartStream = 0x10000003
+	mftMessageCommandDrain      = 0x00000001
+	mftMessageNotifyEndOfStream = 0x10000002
+	mftOutputProvidesSamples    = 0x00000100
+	mftOutputCanProvideSamples  = 0x00000200
+	mfETransformNeedMoreInput   = 0xC00D6D72
+	mfETransformStreamChange    = 0xC00D6D61
+	meTransformNeedInput        = 600
+	meTransformHaveOutput       = 601
+	vtBool                      = 11
+	vtUI4                       = 19
+	avEncRateControlCBR         = 0
+	eAVEncH264VProfileMain      = 77
+	eAVEncH264VProfileHigh      = 100
+	eAVEncH264VLevel41          = 41
+)
+
+type mftRegisterTypeInfo struct {
+	GuidMajorType windows.GUID
+	GuidSubtype   windows.GUID
+}
+
+type mftOutputStreamInfo struct {
+	DwFlags     uint32
+	CbSize      uint32
+	CbAlignment uint32
+}
+
+type mftOutputDataBuffer struct {
+	DwStreamID uint32
+	_          uint32
+	PSample    uintptr
+	DwStatus   uint32
+	_          uint32
+	PEvents    uintptr
+}
+
+type winVariant struct {
+	Vt       uint16
+	Reserved [3]uint16
+	Val      uint64
+	Pad      uint64
+}
+
+var (
+	mftCategoryVideoEncoder = windows.GUID{Data1: 0xf79eac7d, Data2: 0xe545, Data3: 0x4387, Data4: [8]byte{0xbd, 0xee, 0xd6, 0x47, 0xd7, 0xbd, 0xe4, 0x2a}}
+	mfMediaTypeVideo        = windows.GUID{Data1: 0x73646976, Data2: 0x0000, Data3: 0x0010, Data4: [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
+	mfVideoFormatNV12       = windows.GUID{Data1: 0x3231564e, Data2: 0x0000, Data3: 0x0010, Data4: [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
+	mfVideoFormatH264       = windows.GUID{Data1: 0x34363248, Data2: 0x0000, Data3: 0x0010, Data4: [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
+
+	mfMTMajorType     = windows.GUID{Data1: 0x48eba18e, Data2: 0xf8c9, Data3: 0x4687, Data4: [8]byte{0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f}}
+	mfMTSubtype       = windows.GUID{Data1: 0xf7e34c9a, Data2: 0x42e8, Data3: 0x4714, Data4: [8]byte{0xb7, 0x4b, 0xcb, 0x29, 0xd7, 0x2c, 0x35, 0xe5}}
+	mfMTAvgBitrate    = windows.GUID{Data1: 0x20332624, Data2: 0xfb0d, Data3: 0x4d9e, Data4: [8]byte{0xbd, 0x0d, 0xcb, 0xf6, 0x78, 0x6c, 0x10, 0x2e}}
+	mfMTInterlaceMode = windows.GUID{Data1: 0xe2724bb8, Data2: 0xe676, Data3: 0x4806, Data4: [8]byte{0xb4, 0xb2, 0xa8, 0xd6, 0xef, 0xb4, 0x4c, 0xcd}}
+	mfMTFrameSize     = windows.GUID{Data1: 0x1652c33d, Data2: 0xd6b2, Data3: 0x4012, Data4: [8]byte{0xb8, 0x34, 0x72, 0x03, 0x08, 0x49, 0xa3, 0x7d}}
+	mfMTFrameRate     = windows.GUID{Data1: 0xc459a2e8, Data2: 0x3d2c, Data3: 0x4e44, Data4: [8]byte{0xb1, 0x32, 0xfe, 0xe5, 0x15, 0x6c, 0x7b, 0xb0}}
+	mfMTMPEG2Profile  = windows.GUID{Data1: 0xad76a80b, Data2: 0x2d5c, Data3: 0x4e0b, Data4: [8]byte{0xb3, 0x75, 0x64, 0xe5, 0x20, 0x13, 0x70, 0x36}}
+	mfMTMPEG2Level    = windows.GUID{Data1: 0x96f66574, Data2: 0x11c5, Data3: 0x4015, Data4: [8]byte{0x86, 0x66, 0xbf, 0xf5, 0x16, 0x43, 0x6d, 0xa7}}
+	mfTransformAsync  = windows.GUID{Data1: 0xf81a699a, Data2: 0x649a, Data3: 0x497d, Data4: [8]byte{0x8c, 0x73, 0x29, 0xf8, 0xfe, 0xd6, 0xad, 0x7a}}
+	mfTransformUnlock = windows.GUID{Data1: 0xe5666d6b, Data2: 0x3422, Data3: 0x4eb6, Data4: [8]byte{0xa4, 0x21, 0xda, 0x7d, 0xb1, 0xf8, 0xe2, 0x07}}
+	mfMFTFriendlyName = windows.GUID{Data1: 0x314ffbae, Data2: 0x5b41, Data3: 0x4c95, Data4: [8]byte{0x9c, 0x19, 0x4e, 0x7d, 0x58, 0x6f, 0xac, 0xe3}}
+
+	iidIMFTransform           = windows.GUID{Data1: 0xbf94c121, Data2: 0x5b05, Data3: 0x4e6f, Data4: [8]byte{0x80, 0x00, 0xba, 0x59, 0x89, 0x61, 0x41, 0x4d}}
+	iidIMFMediaEventGenerator = windows.GUID{Data1: 0x2cd0bd52, Data2: 0xbcd5, Data3: 0x4b89, Data4: [8]byte{0xb6, 0x2c, 0xea, 0xdc, 0x0c, 0x03, 0x1e, 0x7d}}
+	iidICodecAPI              = windows.GUID{Data1: 0x901db4c7, Data2: 0x31ce, Data3: 0x41a2, Data4: [8]byte{0x85, 0xdc, 0x8f, 0xa0, 0xbf, 0x41, 0xb8, 0xda}}
+
+	codecAPILowLatencyMode  = windows.GUID{Data1: 0x9c27891a, Data2: 0xed7a, Data3: 0x40e1, Data4: [8]byte{0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}}
+	codecAPIRateControlMode = windows.GUID{Data1: 0x1c0608e9, Data2: 0x370c, Data3: 0x4710, Data4: [8]byte{0x8a, 0x58, 0xcb, 0x61, 0x81, 0xc8, 0x02, 0x21}}
+	codecAPIMeanBitRate     = windows.GUID{Data1: 0xf7222374, Data2: 0x2144, Data3: 0x4815, Data4: [8]byte{0xb5, 0x50, 0xa3, 0x7f, 0x8e, 0x12, 0xee, 0x52}}
+	codecAPIBufferSize      = windows.GUID{Data1: 0x0db96574, Data2: 0xb6a4, Data3: 0x4c8b, Data4: [8]byte{0x81, 0x06, 0x37, 0x73, 0xde, 0x03, 0x10, 0xcd}}
+	codecAPIGOPSize         = windows.GUID{Data1: 0x95f31b26, Data2: 0x95a4, Data3: 0x41aa, Data4: [8]byte{0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1}}
+	codecAPIBPictureCount   = windows.GUID{Data1: 0x8d390aac, Data2: 0xdc5c, Data3: 0x4200, Data4: [8]byte{0xb5, 0x7f, 0x81, 0x4d, 0x04, 0xba, 0xba, 0xb2}}
+	codecAPIForceKeyFrame   = windows.GUID{Data1: 0x398c1b98, Data2: 0x8353, Data3: 0x475a, Data4: [8]byte{0x9e, 0xf2, 0x8f, 0x26, 0x5d, 0x26, 0x03, 0x45}}
+)
+
+var (
+	mfInitMu sync.Mutex
+	mfRefCnt int
+)
+
+func mfEnsureStartup() error {
+	mfInitMu.Lock()
+	defer mfInitMu.Unlock()
+	if mfRefCnt == 0 {
+		hr, _, _ := procMFStartup.Call(mfVersion, mfStartupNoSocket)
+		if int32(hr) < 0 {
+			return fmt.Errorf("MFStartup failed: 0x%08x", uint32(hr))
+		}
+	}
+	mfRefCnt++
+	return nil
+}
+
+func mfReleaseStartup() {
+	mfInitMu.Lock()
+	defer mfInitMu.Unlock()
+	if mfRefCnt > 0 {
+		mfRefCnt--
+		if mfRefCnt == 0 {
+			_, _, _ = procMFShutdown.Call()
+		}
+	}
+}
+
+func packUint64HiLo(hi, lo uint32) uint64 {
+	return (uint64(hi) << 32) | uint64(lo)
+}
+
+func mfAttrSetGUID(attr uintptr, key *windows.GUID, val *windows.GUID) error {
+	hr := comVtblCall(attr, 24, uintptr(unsafe.Pointer(key)), uintptr(unsafe.Pointer(val)))
+	if int32(hr) < 0 {
+		return fmt.Errorf("SetGUID failed: 0x%08x", uint32(hr))
+	}
+	return nil
+}
+
+func mfAttrSetUINT32(attr uintptr, key *windows.GUID, val uint32) error {
+	hr := comVtblCall(attr, 21, uintptr(unsafe.Pointer(key)), uintptr(val))
+	if int32(hr) < 0 {
+		return fmt.Errorf("SetUINT32 failed: 0x%08x", uint32(hr))
+	}
+	return nil
+}
+
+func mfAttrSetUINT64(attr uintptr, key *windows.GUID, val uint64) error {
+	hr := comVtblCall(attr, 22, uintptr(unsafe.Pointer(key)), uintptr(val))
+	if int32(hr) < 0 {
+		return fmt.Errorf("SetUINT64 failed: 0x%08x", uint32(hr))
+	}
+	return nil
+}
+
+func mfAttrGetUINT32(attr uintptr, key *windows.GUID) (uint32, bool) {
+	var val uint32
+	hr := comVtblCall(attr, 7, uintptr(unsafe.Pointer(key)), uintptr(unsafe.Pointer(&val)))
+	return val, int32(hr) >= 0
+}
+
+func mfAttrGetFriendlyName(attr uintptr) string {
+	var strPtr uintptr
+	var length uint32
+	// IMFAttributes::GetAllocatedString = vtable slot 13
+	hr := comVtblCall(attr, 13, uintptr(unsafe.Pointer(&mfMFTFriendlyName)), uintptr(unsafe.Pointer(&strPtr)), uintptr(unsafe.Pointer(&length)))
+	if int32(hr) < 0 || strPtr == 0 {
+		return ""
+	}
+	defer procCoTaskMemFree.Call(strPtr)
+	slice := unsafe.Slice((*uint16)(cPtr(strPtr)), length+1)
+	return syscall.UTF16ToString(slice)
+}
+
+func codecAPISetUI4(codecAPI uintptr, key *windows.GUID, val uint32) {
+	if codecAPI == 0 {
+		return
+	}
+	v := winVariant{Vt: vtUI4, Val: uint64(val)}
+	comVtblCall(codecAPI, 9, uintptr(unsafe.Pointer(key)), uintptr(unsafe.Pointer(&v)))
+}
+
+func codecAPISetBool(codecAPI uintptr, key *windows.GUID, val bool) {
+	if codecAPI == 0 {
+		return
+	}
+	var b uint64
+	if val {
+		b = 0xFFFF // VARIANT_TRUE
+	}
+	v := winVariant{Vt: vtBool, Val: b}
+	comVtblCall(codecAPI, 9, uintptr(unsafe.Pointer(key)), uintptr(unsafe.Pointer(&v)))
+}
+
+// probeWindowsH264EncoderName discovers the best available Windows Media Foundation H.264 MFT
+// (Hardware NVENC/QSV/AMF preferred, falling back to Microsoft built-in H.264 MFT).
+func probeWindowsH264EncoderName() (name string, isHardware bool) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	_, _, _ = procCoInitializeEx.Call(0, coinitMultithreaded)
+	defer procCoUninitialize.Call()
+	if err := mfEnsureStartup(); err != nil {
+		return "", false
+	}
+	defer mfReleaseStartup()
+
+	inInfo := mftRegisterTypeInfo{GuidMajorType: mfMediaTypeVideo, GuidSubtype: mfVideoFormatNV12}
+	outInfo := mftRegisterTypeInfo{GuidMajorType: mfMediaTypeVideo, GuidSubtype: mfVideoFormatH264}
+
+	// Try Hardware MFTs first.
+	if n := firstMFTName(mftEnumFlagHardware|mftEnumFlagAsyncMFT|mftEnumFlagSyncMFT|mftEnumFlagSortAndFilter, &inInfo, &outInfo); n != "" {
+		return n, true
+	}
+	// Fallback: Sync Software H.264 MFT built into Windows.
+	if n := firstMFTName(mftEnumFlagSyncMFT|mftEnumFlagSortAndFilter, &inInfo, &outInfo); n != "" {
+		return n, false
+	}
+	return "", false
+}
+
+func firstMFTName(flags uint32, inInfo, outInfo *mftRegisterTypeInfo) string {
+	var ppActivate uintptr
+	var count uint32
+	hr, _, _ := procMFTEnumEx.Call(
+		uintptr(unsafe.Pointer(&mftCategoryVideoEncoder)),
+		uintptr(flags),
+		uintptr(unsafe.Pointer(inInfo)),
+		uintptr(unsafe.Pointer(outInfo)),
+		uintptr(unsafe.Pointer(&ppActivate)),
+		uintptr(unsafe.Pointer(&count)),
+	)
+	if int32(hr) < 0 || count == 0 || ppActivate == 0 {
+		return ""
+	}
+	activates := unsafe.Slice((*uintptr)(cPtr(ppActivate)), count)
+	name := mfAttrGetFriendlyName(activates[0])
+	for _, a := range activates {
+		comRelease(a)
+	}
+	_, _, _ = procCoTaskMemFree.Call(ppActivate)
+	return name
+}
+
+// winMFH264Encoder wraps a Windows Media Foundation H.264 IMFTransform encoder (Hardware NVENC/QSV/AMF
+// preferred, Microsoft H.264 MFT fallback) with zero-B-frame low-latency CBR & hot bitrate changes.
+type winMFH264Encoder struct {
+	mu               sync.Mutex
+	mft              uintptr
+	codecAPI         uintptr
+	eventGen         uintptr
+	isAsync          bool
+	isHardware       bool
+	encoderName      string
+	providesOut      bool
+	outBufSize       uint32
+	width            int
+	height           int
+	fps              int
+	bitrateKbps      int
+	pendingInputReqs int
+	closed           bool
+	paramCache       H264ParamCache
+}
+
+func newWinMFH264Encoder(width, height, fps, bitrateKbps int) (*winMFH264Encoder, error) {
+	width &= ^1
+	height &= ^1
+	if width < 64 || height < 64 {
+		return nil, errors.New("invalid H.264 encoder dimensions")
+	}
+	if fps <= 0 {
+		fps = 30
+	}
+	if bitrateKbps <= 0 {
+		bitrateKbps = 3000
+	}
+	if err := mfEnsureStartup(); err != nil {
+		return nil, err
+	}
+
+	inInfo := mftRegisterTypeInfo{GuidMajorType: mfMediaTypeVideo, GuidSubtype: mfVideoFormatNV12}
+	outInfo := mftRegisterTypeInfo{GuidMajorType: mfMediaTypeVideo, GuidSubtype: mfVideoFormatH264}
+
+	// Try Hardware encoders first (NVENC / QuickSync / AMF), then fallback to built-in Sync H.264 MFT.
+	enc, err := openMFH264WithFlags(mftEnumFlagHardware|mftEnumFlagAsyncMFT|mftEnumFlagSyncMFT|mftEnumFlagSortAndFilter, true, &inInfo, &outInfo, width, height, fps, bitrateKbps)
+	if err != nil {
+		enc, err = openMFH264WithFlags(mftEnumFlagSyncMFT|mftEnumFlagSortAndFilter, false, &inInfo, &outInfo, width, height, fps, bitrateKbps)
+	}
+	if err != nil {
+		mfReleaseStartup()
+		return nil, err
+	}
+	return enc, nil
+}
+
+func openMFH264WithFlags(flags uint32, hw bool, inInfo, outInfo *mftRegisterTypeInfo, width, height, fps, bitrateKbps int) (*winMFH264Encoder, error) {
+	var ppActivate uintptr
+	var count uint32
+	hr, _, _ := procMFTEnumEx.Call(
+		uintptr(unsafe.Pointer(&mftCategoryVideoEncoder)),
+		uintptr(flags),
+		uintptr(unsafe.Pointer(inInfo)),
+		uintptr(unsafe.Pointer(outInfo)),
+		uintptr(unsafe.Pointer(&ppActivate)),
+		uintptr(unsafe.Pointer(&count)),
+	)
+	if int32(hr) < 0 || count == 0 || ppActivate == 0 {
+		return nil, fmt.Errorf("MFTEnumEx found no H.264 encoder (flags=0x%x hr=0x%08x)", flags, uint32(hr))
+	}
+	activates := unsafe.Slice((*uintptr)(cPtr(ppActivate)), count)
+	defer func() {
+		for _, a := range activates {
+			comRelease(a)
+		}
+		_, _, _ = procCoTaskMemFree.Call(ppActivate)
+	}()
+
+	var lastErr error
+	for _, act := range activates {
+		name := mfAttrGetFriendlyName(act)
+		var mft uintptr
+		hrAct := comVtblCall(act, 33, uintptr(unsafe.Pointer(&iidIMFTransform)), uintptr(unsafe.Pointer(&mft)))
+		if int32(hrAct) < 0 || mft == 0 {
+			lastErr = fmt.Errorf("ActivateObject(%s) failed: 0x%08x", name, uint32(hrAct))
+			continue
+		}
+		enc, err := configureMFH264Transform(mft, name, hw, width, height, fps, bitrateKbps)
+		if err != nil {
+			comRelease(mft)
+			lastErr = fmt.Errorf("configure(%s): %w", name, err)
+			continue
+		}
+		return enc, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no usable Media Foundation H.264 encoder")
+	}
+	return nil, lastErr
+}
+
+func configureMFH264Transform(mft uintptr, name string, hw bool, width, height, fps, bitrateKbps int) (*winMFH264Encoder, error) {
+	// Check if this is an Async Hardware MFT and unlock it if required.
+	isAsync := false
+	var attr uintptr
+	if int32(comVtblCall(mft, 8, uintptr(unsafe.Pointer(&attr)))) >= 0 && attr != 0 {
+		if v, ok := mfAttrGetUINT32(attr, &mfTransformAsync); ok && v != 0 {
+			isAsync = true
+			_ = mfAttrSetUINT32(attr, &mfTransformUnlock, 1)
+		}
+		comRelease(attr)
+	}
+
+	var eventGen uintptr
+	if isAsync {
+		var err error
+		eventGen, err = comQueryInterface(mft, &iidIMFMediaEventGenerator)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	codecAPI, _ := comQueryInterface(mft, &iidICodecAPI)
+	if codecAPI != 0 {
+		// Ultra-low-latency streaming settings: zero B-frames, CBR, 0.5s VBV cap, 2s GOP.
+		codecAPISetBool(codecAPI, &codecAPILowLatencyMode, true)
+		codecAPISetUI4(codecAPI, &codecAPIRateControlMode, avEncRateControlCBR)
+		codecAPISetUI4(codecAPI, &codecAPIMeanBitRate, uint32(bitrateKbps*1000))
+		codecAPISetUI4(codecAPI, &codecAPIBufferSize, uint32((bitrateKbps*1000/8)/2))
+		codecAPISetUI4(codecAPI, &codecAPIBPictureCount, 0)
+		codecAPISetUI4(codecAPI, &codecAPIGOPSize, uint32(fps*2))
+	}
+
+	// Configure Output Media Type (H.264) FIRST (required by Media Foundation encoders).
+	var outType uintptr
+	if hr, _, _ := procMFCreateMediaType.Call(uintptr(unsafe.Pointer(&outType))); int32(hr) < 0 || outType == 0 {
+		comRelease(codecAPI)
+		comRelease(eventGen)
+		return nil, fmt.Errorf("MFCreateMediaType(out) failed: 0x%08x", uint32(hr))
+	}
+	defer comRelease(outType)
+
+	_ = mfAttrSetGUID(outType, &mfMTMajorType, &mfMediaTypeVideo)
+	_ = mfAttrSetGUID(outType, &mfMTSubtype, &mfVideoFormatH264)
+	_ = mfAttrSetUINT32(outType, &mfMTAvgBitrate, uint32(bitrateKbps*1000))
+	_ = mfAttrSetUINT32(outType, &mfMTInterlaceMode, 2) // Progressive
+	_ = mfAttrSetUINT64(outType, &mfMTFrameSize, packUint64HiLo(uint32(width), uint32(height)))
+	_ = mfAttrSetUINT64(outType, &mfMTFrameRate, packUint64HiLo(uint32(fps), 1))
+	_ = mfAttrSetUINT32(outType, &mfMTMPEG2Profile, eAVEncH264VProfileMain)
+	_ = mfAttrSetUINT32(outType, &mfMTMPEG2Level, eAVEncH264VLevel41)
+
+	if hr := comVtblCall(mft, 16, 0, outType, 0); int32(hr) < 0 {
+		comRelease(codecAPI)
+		comRelease(eventGen)
+		return nil, fmt.Errorf("SetOutputType(H264) failed: 0x%08x", uint32(hr))
+	}
+
+	// Configure Input Media Type (NV12).
+	var inType uintptr
+	if hr, _, _ := procMFCreateMediaType.Call(uintptr(unsafe.Pointer(&inType))); int32(hr) < 0 || inType == 0 {
+		comRelease(codecAPI)
+		comRelease(eventGen)
+		return nil, fmt.Errorf("MFCreateMediaType(in) failed: 0x%08x", uint32(hr))
+	}
+	defer comRelease(inType)
+
+	_ = mfAttrSetGUID(inType, &mfMTMajorType, &mfMediaTypeVideo)
+	_ = mfAttrSetGUID(inType, &mfMTSubtype, &mfVideoFormatNV12)
+	_ = mfAttrSetUINT32(inType, &mfMTInterlaceMode, 2)
+	_ = mfAttrSetUINT64(inType, &mfMTFrameSize, packUint64HiLo(uint32(width), uint32(height)))
+	_ = mfAttrSetUINT64(inType, &mfMTFrameRate, packUint64HiLo(uint32(fps), 1))
+
+	if hr := comVtblCall(mft, 15, 0, inType, 0); int32(hr) < 0 {
+		comRelease(codecAPI)
+		comRelease(eventGen)
+		return nil, fmt.Errorf("SetInputType(NV12) failed: 0x%08x", uint32(hr))
+	}
+
+	var outStreamInfo mftOutputStreamInfo
+	_ = comVtblCall(mft, 7, 0, uintptr(unsafe.Pointer(&outStreamInfo)))
+	providesOut := (outStreamInfo.DwFlags & (mftOutputProvidesSamples | mftOutputCanProvideSamples)) != 0
+	outBufSize := outStreamInfo.CbSize
+	if outBufSize < 256*1024 {
+		outBufSize = 256 * 1024
+	}
+
+	// Start streaming.
+	_ = comVtblCall(mft, 23, mftMessageNotifyBeginStream, 0)
+	_ = comVtblCall(mft, 23, mftMessageNotifyStartStream, 0)
+
+	return &winMFH264Encoder{
+		mft:         mft,
+		codecAPI:    codecAPI,
+		eventGen:    eventGen,
+		isAsync:     isAsync,
+		isHardware:  hw,
+		encoderName: name,
+		providesOut: providesOut,
+		outBufSize:  outBufSize,
+		width:       width,
+		height:      height,
+		fps:         fps,
+		bitrateKbps: bitrateKbps,
+	}, nil
+}
+
+// SetBitrate hot-updates the encoder target bitrate via ICodecAPI without restarting the MFT.
+func (e *winMFH264Encoder) SetBitrate(kbps int) {
+	if kbps < 400 {
+		kbps = 400
+	}
+	e.mu.Lock()
+	if e.closed || e.bitrateKbps == kbps {
+		e.mu.Unlock()
+		return
+	}
+	e.bitrateKbps = kbps
+	codecAPISetUI4(e.codecAPI, &codecAPIMeanBitRate, uint32(kbps*1000))
+	codecAPISetUI4(e.codecAPI, &codecAPIBufferSize, uint32((kbps*1000/8)/2))
+	e.mu.Unlock()
+}
+
+// ForceKeyframe requests an immediate IDR keyframe on the next encoded frame (e.g. on PLI).
+func (e *winMFH264Encoder) ForceKeyframe() {
+	e.mu.Lock()
+	if !e.closed && e.codecAPI != 0 {
+		codecAPISetUI4(e.codecAPI, &codecAPIForceKeyFrame, 1)
+	}
+	e.mu.Unlock()
+}
+
+// EncodeNV12 encodes one packed NV12 frame into zero or more Annex-B H.264 access units.
+func (e *winMFH264Encoder) EncodeNV12(nv12 []byte, sampleTimeHNS, durationHNS int64) (annexB []byte, isIDR bool, err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || e.mft == 0 {
+		return nil, false, errors.New("encoder closed")
+	}
+
+	sample, err := createMFSampleFromBytes(nv12, sampleTimeHNS, durationHNS)
+	if err != nil {
+		return nil, false, err
+	}
+	defer comRelease(sample)
+
+	if e.isAsync {
+		return e.encodeAsyncLocked(sample)
+	}
+	return e.encodeSyncLocked(sample)
+}
+
+func (e *winMFH264Encoder) encodeSyncLocked(inSample uintptr) ([]byte, bool, error) {
+	if hr := comVtblCall(e.mft, 24, 0, inSample, 0); int32(hr) < 0 {
+		return nil, false, fmt.Errorf("ProcessInput failed: 0x%08x", uint32(hr))
+	}
+	return e.drainOutputLocked()
+}
+
+func (e *winMFH264Encoder) encodeAsyncLocked(inSample uintptr) ([]byte, bool, error) {
+	fed := false
+	var outData []byte
+	var outIDR bool
+
+	if e.pendingInputReqs > 0 {
+		e.pendingInputReqs--
+		if hrIn := comVtblCall(e.mft, 24, 0, inSample, 0); int32(hrIn) < 0 {
+			return nil, false, fmt.Errorf("async ProcessInput failed: 0x%08x", uint32(hrIn))
+		}
+		fed = true
+	}
+
+	for attempts := 0; attempts < 16; attempts++ {
+		var evt uintptr
+		// IMFMediaEventGenerator::GetEvent (slot 3), flags=0 (blocking wait)
+		hr := comVtblCall(e.eventGen, 3, 0, uintptr(unsafe.Pointer(&evt)))
+		if int32(hr) < 0 || evt == 0 {
+			return nil, false, fmt.Errorf("GetEvent failed: 0x%08x", uint32(hr))
+		}
+		var evType uint32
+		comVtblCall(evt, 33, uintptr(unsafe.Pointer(&evType)))
+		comRelease(evt)
+
+		switch evType {
+		case meTransformNeedInput:
+			if !fed {
+				if hrIn := comVtblCall(e.mft, 24, 0, inSample, 0); int32(hrIn) < 0 {
+					return nil, false, fmt.Errorf("async ProcessInput failed: 0x%08x", uint32(hrIn))
+				}
+				fed = true
+				if len(outData) > 0 {
+					return outData, outIDR, nil
+				}
+			} else {
+				// Record the extra need-input token so the next EncodeNV12 call feeds immediately.
+				e.pendingInputReqs++
+				return outData, outIDR, nil
+			}
+		case meTransformHaveOutput:
+			data, idr, err := e.drainOutputLocked()
+			if err != nil {
+				return nil, false, err
+			}
+			if len(data) > 0 {
+				if fed {
+					return data, idr, nil
+				}
+				outData, outIDR = data, idr
+			}
+		}
+	}
+	return outData, outIDR, nil
+}
+
+func (e *winMFH264Encoder) drainOutputLocked() ([]byte, bool, error) {
+	var outBuf mftOutputDataBuffer
+	var allocatedSample uintptr
+	if !e.providesOut {
+		var err error
+		allocatedSample, err = createEmptyMFSample(e.outBufSize)
+		if err != nil {
+			return nil, false, err
+		}
+		outBuf.PSample = allocatedSample
+	}
+	var status uint32
+	hr := comVtblCall(e.mft, 25, 0, 1, uintptr(unsafe.Pointer(&outBuf)), uintptr(unsafe.Pointer(&status)))
+	if outBuf.PEvents != 0 {
+		comRelease(outBuf.PEvents)
+	}
+	if uint32(hr) == mfETransformNeedMoreInput {
+		comRelease(allocatedSample)
+		return nil, false, nil
+	}
+	if uint32(hr) == mfETransformStreamChange {
+		comRelease(allocatedSample)
+		var outStreamInfo mftOutputStreamInfo
+		_ = comVtblCall(e.mft, 7, 0, uintptr(unsafe.Pointer(&outStreamInfo)))
+		if outStreamInfo.CbSize > e.outBufSize {
+			e.outBufSize = outStreamInfo.CbSize
+		}
+		return nil, false, nil
+	}
+	if int32(hr) < 0 {
+		comRelease(allocatedSample)
+		return nil, false, fmt.Errorf("ProcessOutput failed: 0x%08x", uint32(hr))
+	}
+
+	sample := outBuf.PSample
+	if sample == 0 {
+		comRelease(allocatedSample)
+		return nil, false, nil
+	}
+	defer comRelease(sample)
+
+	raw, err := readBytesFromMFSample(sample)
+	if err != nil || len(raw) == 0 {
+		return nil, false, err
+	}
+	norm, isIDR := e.paramCache.ProcessAccessUnit(raw)
+	return norm, isIDR, nil
+}
+
+func createMFSampleFromBytes(data []byte, sampleTimeHNS, durationHNS int64) (uintptr, error) {
+	var sample uintptr
+	if hr, _, _ := procMFCreateSample.Call(uintptr(unsafe.Pointer(&sample))); int32(hr) < 0 || sample == 0 {
+		return 0, fmt.Errorf("MFCreateSample failed: 0x%08x", uint32(hr))
+	}
+	var buf uintptr
+	if hr, _, _ := procMFCreateMemoryBuffer.Call(uintptr(len(data)), uintptr(unsafe.Pointer(&buf))); int32(hr) < 0 || buf == 0 {
+		comRelease(sample)
+		return 0, fmt.Errorf("MFCreateMemoryBuffer failed: 0x%08x", uint32(hr))
+	}
+	var ptr uintptr
+	if hr := comVtblCall(buf, 3, uintptr(unsafe.Pointer(&ptr)), 0, 0); int32(hr) < 0 || ptr == 0 {
+		comRelease(buf)
+		comRelease(sample)
+		return 0, fmt.Errorf("IMFMediaBuffer::Lock failed: 0x%08x", uint32(hr))
+	}
+	dst := unsafe.Slice((*byte)(cPtr(ptr)), len(data))
+	copy(dst, data)
+	comVtblCall(buf, 4)                     // Unlock
+	comVtblCall(buf, 6, uintptr(len(data))) // SetCurrentLength
+	comVtblCall(sample, 42, buf)            // AddBuffer
+	comRelease(buf)
+	comVtblCall(sample, 36, uintptr(sampleTimeHNS)) // SetSampleTime
+	comVtblCall(sample, 38, uintptr(durationHNS))   // SetSampleDuration
+	return sample, nil
+}
+
+func createEmptyMFSample(capacity uint32) (uintptr, error) {
+	var sample uintptr
+	if hr, _, _ := procMFCreateSample.Call(uintptr(unsafe.Pointer(&sample))); int32(hr) < 0 || sample == 0 {
+		return 0, fmt.Errorf("MFCreateSample failed: 0x%08x", uint32(hr))
+	}
+	var buf uintptr
+	if hr, _, _ := procMFCreateMemoryBuffer.Call(uintptr(capacity), uintptr(unsafe.Pointer(&buf))); int32(hr) < 0 || buf == 0 {
+		comRelease(sample)
+		return 0, fmt.Errorf("MFCreateMemoryBuffer failed: 0x%08x", uint32(hr))
+	}
+	comVtblCall(sample, 42, buf)
+	comRelease(buf)
+	return sample, nil
+}
+
+func readBytesFromMFSample(sample uintptr) ([]byte, error) {
+	var buf uintptr
+	// IMFSample::ConvertToContiguousBuffer = slot 41
+	if hr := comVtblCall(sample, 41, uintptr(unsafe.Pointer(&buf))); int32(hr) < 0 || buf == 0 {
+		return nil, fmt.Errorf("ConvertToContiguousBuffer failed: 0x%08x", uint32(hr))
+	}
+	defer comRelease(buf)
+
+	var ptr uintptr
+	var maxLen, curLen uint32
+	if hr := comVtblCall(buf, 3, uintptr(unsafe.Pointer(&ptr)), uintptr(unsafe.Pointer(&maxLen)), uintptr(unsafe.Pointer(&curLen))); int32(hr) < 0 || ptr == 0 {
+		return nil, fmt.Errorf("IMFMediaBuffer::Lock(out) failed: 0x%08x", uint32(hr))
+	}
+	defer comVtblCall(buf, 4)
+	if curLen == 0 {
+		return nil, nil
+	}
+	out := make([]byte, curLen)
+	copy(out, unsafe.Slice((*byte)(cPtr(ptr)), curLen))
+	return out, nil
+}
+
+func (e *winMFH264Encoder) Close() {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
+	e.closed = true
+	if e.mft != 0 {
+		comVtblCall(e.mft, 23, mftMessageNotifyEndOfStream, 0)
+		comVtblCall(e.mft, 23, mftMessageCommandDrain, 0)
+	}
+	comRelease(e.codecAPI)
+	comRelease(e.eventGen)
+	comRelease(e.mft)
+	e.codecAPI = 0
+	e.eventGen = 0
+	e.mft = 0
+	e.mu.Unlock()
+	mfReleaseStartup()
+}

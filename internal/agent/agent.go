@@ -58,6 +58,7 @@ type Agent struct {
 	onStreamReady           func(eng *stream.Engine)
 	onStreamState           func(snap stream.TelemetrySnapshot)
 	onStreamFrame           func(frame stream.DecodedFrame)
+	onStreamAudio           func(audio stream.DecodedAudio)
 	onShortcutChange        func(info shortcut.ShortcutInfo, active bool)
 	onTransferProgress      func(view transfer.TransferView)
 	onTransferOffer         func(offer protocol.TransferOffer)
@@ -197,6 +198,13 @@ func WithStreamCallbacks(
 	return func(a *Agent) {
 		a.onStreamState = onState
 		a.onStreamFrame = onFrame
+	}
+}
+
+// WithStreamAudioCallback registers a callback for decoded live stream stereo game audio frames.
+func WithStreamAudioCallback(onAudio func(stream.DecodedAudio)) Option {
+	return func(a *Agent) {
+		a.onStreamAudio = onAudio
 	}
 }
 
@@ -830,6 +838,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			DirectEnsurer:    sm,
 			BulkDroppedFn:    engine.BulkDropped,
 			OnFrame:          a.onStreamFrame,
+			OnAudio:          a.onStreamAudio,
 			OnStateChange:    a.onStreamState,
 		}
 		var (
