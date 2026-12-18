@@ -46,6 +46,8 @@ type App struct {
 	streamBridge           *streamMediaBridge
 	streamAllowRelay       bool
 	streamUploadBudgetMbps int
+	streamHWDecoders       []protocol.StreamCodec
+	streamSWDecoders       []protocol.StreamCodec
 	shelfHostOnly          bool
 	voice                  *voiceSession
 	localPeerID            uint64
@@ -834,7 +836,12 @@ func (a *App) StartAgent(req ConnectRequest) error {
 			a.streamEng = eng
 			allowRelay := a.streamAllowRelay
 			budget := a.streamUploadBudgetMbps
+			hw := append([]protocol.StreamCodec(nil), a.streamHWDecoders...)
+			sw := append([]protocol.StreamCodec(nil), a.streamSWDecoders...)
 			a.mu.Unlock()
+			if len(hw) > 0 || len(sw) > 0 {
+				eng.SetDecoders(hw, sw)
+			}
 			eng.SetPreferences(allowRelay, budget)
 			if a.streamBridge != nil {
 				_, _ = a.streamBridge.ensureStarted()

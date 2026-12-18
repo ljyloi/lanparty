@@ -122,6 +122,10 @@ type Engine struct {
 	decodeHint       string
 	children         []protocol.StreamChildEndpoint
 	childByID        map[uint64]*net.UDPAddr
+
+	// blockMu protects VPS relay cutoff state independently of mu so the 600+ pps UDP
+	// pacing hot path never contends with or deadlocks against Engine lifecycle transitions.
+	blockMu          sync.RWMutex
 	blockedPeers     map[uint64]bool
 	relayBlocked     bool
 	relayBlockReason string
@@ -278,8 +282,11 @@ func (e *Engine) StartBroadcast(req protocol.StreamStartRequest) error {
 	if req.StreamPort == 0 {
 		req.StreamPort = e.localPort
 	}
-	if req.UploadBudgetMbps == 0 {
+	if req.UploadBudgetMbps < 0 {
 		req.UploadBudgetMbps = e.uploadBudgetMbps
+	} else {
+		// Sync local broadcaster budget (including 0 = unlimited) so ABR matches modal selection.
+		e.uploadBudgetMbps = req.UploadBudgetMbps
 	}
 	if req.Codec == "" {
 		req.Codec = protocol.StreamCodecSynthetic
@@ -370,8 +377,19 @@ func (e *Engine) LeaveWatch(reason string) error {
 		streamID = e.roomStream.StreamID
 	}
 	sendSig := e.sendSig
-	e.stopViewerLocked()
+	oldRelayPacer := e.detachViewerLocked()
+	if e.mode != "broadcasting" {
+		e.mode = "idle"
+		e.depth = 0
+		e.parentPeerID = 0
+		e.parentName = ""
+		e.parentAddr = nil
+		e.children = nil
+		e.childByID = make(map[uint64]*net.UDPAddr)
+	}
 	e.mu.Unlock()
+
+	stopDetached(nil, oldRelayPacer)
 	e.notifyState()
 
 	if sendSig != nil && streamID != "" {
@@ -398,8 +416,10 @@ func (e *Engine) SetWindowVisible(visible bool) {
 			streamID := e.activeStreamID
 			sendSig := e.sendSig
 			e.pausedByBg = true
-			e.stopViewerLocked()
+			oldRelayPacer := e.detachViewerLocked()
 			e.mu.Unlock()
+
+			stopDetached(nil, oldRelayPacer)
 			if sendSig != nil {
 				_ = sendSig(protocol.MsgStreamUnsubscribe, protocol.StreamUnsubscribeRequest{
 					StreamID: streamID,
@@ -425,8 +445,34 @@ func (e *Engine) SetWindowVisible(visible bool) {
 	}
 }
 
+type detachedPipelines struct {
+	src    FrameSource
+	pacers []*InterleavedPacer
+}
+
+func (d *detachedPipelines) add(src FrameSource, p *InterleavedPacer) {
+	if src != nil {
+		d.src = src
+	}
+	if p != nil {
+		d.pacers = append(d.pacers, p)
+	}
+}
+
+func stopDetached(src FrameSource, pacers ...*InterleavedPacer) {
+	if src != nil {
+		src.Close()
+	}
+	for _, p := range pacers {
+		if p != nil {
+			p.Stop()
+		}
+	}
+}
+
 // ApplyStreamSync reconciles local broadcaster/viewer/relay pipelines with the server's authoritative state.
 func (e *Engine) ApplyStreamSync(evt protocol.StreamSyncEvent) {
+	var detached detachedPipelines
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
@@ -440,8 +486,8 @@ func (e *Engine) ApplyStreamSync(evt protocol.StreamSyncEvent) {
 		e.activeStreamHash = 0
 		e.watchingDesired = false
 		e.pausedByBg = false
-		e.stopBroadcasterLocked()
-		e.stopViewerLocked()
+		detached.add(e.detachBroadcasterLocked())
+		detached.add(nil, e.detachViewerLocked())
 		e.mode = "idle"
 		e.depth = 0
 		e.children = nil
@@ -449,9 +495,10 @@ func (e *Engine) ApplyStreamSync(evt protocol.StreamSyncEvent) {
 		e.parentPeerID = 0
 		e.parentName = ""
 		e.parentAddr = nil
-		e.relayBlocked = false
-		e.relayBlockReason = ""
 		e.mu.Unlock()
+
+		e.clearBlockedPeers()
+		stopDetached(detached.src, detached.pacers...)
 		e.notifyState()
 		return
 	}
@@ -459,34 +506,41 @@ func (e *Engine) ApplyStreamSync(evt protocol.StreamSyncEvent) {
 	cpInfo := *evt.Stream
 	e.roomStream = &cpInfo
 	if evt.Topology != nil {
-		e.applyTopologyLocked(*evt.Topology)
+		e.applyTopologyLocked(*evt.Topology, &detached)
 	}
 	e.mu.Unlock()
+
+	stopDetached(detached.src, detached.pacers...)
 	e.notifyState()
 }
 
 // ApplyTopology applies a standalone StreamTopologyEvent update.
 func (e *Engine) ApplyTopology(topo protocol.StreamTopologyEvent) {
+	var detached detachedPipelines
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
 		return
 	}
 	if !topo.Active {
-		e.stopBroadcasterLocked()
-		e.stopViewerLocked()
+		detached.add(e.detachBroadcasterLocked())
+		detached.add(nil, e.detachViewerLocked())
 		e.mode = "idle"
 		e.topology = nil
 		e.mu.Unlock()
+
+		stopDetached(detached.src, detached.pacers...)
 		e.notifyState()
 		return
 	}
-	e.applyTopologyLocked(topo)
+	e.applyTopologyLocked(topo, &detached)
 	e.mu.Unlock()
+
+	stopDetached(detached.src, detached.pacers...)
 	e.notifyState()
 }
 
-func (e *Engine) applyTopologyLocked(topo protocol.StreamTopologyEvent) {
+func (e *Engine) applyTopologyLocked(topo protocol.StreamTopologyEvent, detached *detachedPipelines) {
 	cpTopo := topo
 	cpTopo.Nodes = append([]protocol.StreamTreeEdge(nil), topo.Nodes...)
 	e.topology = &cpTopo
@@ -508,8 +562,8 @@ func (e *Engine) applyTopologyLocked(topo protocol.StreamTopologyEvent) {
 
 	if myEdge == nil {
 		// We are in the room, a stream is live, and we are neither broadcasting nor subscribed.
-		e.stopBroadcasterLocked()
-		e.stopViewerLocked()
+		detached.add(e.detachBroadcasterLocked())
+		detached.add(nil, e.detachViewerLocked())
 		e.mode = "idle"
 		e.depth = 0
 		e.parentPeerID = 0
@@ -541,14 +595,14 @@ func (e *Engine) applyTopologyLocked(topo protocol.StreamTopologyEvent) {
 
 	if myEdge.Depth == 0 {
 		// We are the Broadcaster (Root).
-		e.stopViewerLocked()
+		detached.add(nil, e.detachViewerLocked())
 		e.mode = "broadcasting"
 		e.parentPeerID = 0
 		e.parentName = ""
 		e.parentAddr = nil
 
 		if streamChanged || e.broadcasterPacer == nil {
-			e.startBroadcasterLocked()
+			e.startBroadcasterLocked(detached)
 		}
 		if e.abr != nil {
 			e.abr.SyncChildren(childIDs)
@@ -568,7 +622,7 @@ func (e *Engine) applyTopologyLocked(topo protocol.StreamTopologyEvent) {
 	}
 
 	// We are a Viewer (Depth-1 Relay or Depth-2 Leaf).
-	e.stopBroadcasterLocked()
+	detached.add(e.detachBroadcasterLocked())
 	if len(pacerChildren) > 0 && e.allowRelay {
 		e.mode = "relaying"
 	} else {
@@ -581,7 +635,7 @@ func (e *Engine) applyTopologyLocked(topo protocol.StreamTopologyEvent) {
 
 	now := time.Now()
 	if streamChanged || e.receiver == nil {
-		e.startViewerLocked(myEdge.ParentPeerID, uint8(myEdge.Depth))
+		e.startViewerLocked(myEdge.ParentPeerID, uint8(myEdge.Depth), detached)
 	} else {
 		e.receiver.UpdateParent(myEdge.ParentPeerID, uint8(myEdge.Depth), now)
 	}
@@ -612,8 +666,8 @@ func (e *Engine) maybeEnsureDirectEdgeLocked(remotePeerID uint64) {
 	}()
 }
 
-func (e *Engine) startBroadcasterLocked() {
-	e.stopBroadcasterLocked()
+func (e *Engine) startBroadcasterLocked(detached *detachedPipelines) {
+	detached.add(e.detachBroadcasterLocked())
 
 	info := e.roomStream
 	reqW, reqH, reqFPS, reqBr := 1280, 720, 30, 3000
@@ -663,21 +717,18 @@ func (e *Engine) startBroadcasterLocked() {
 	})
 }
 
-func (e *Engine) stopBroadcasterLocked() {
-	if e.source != nil {
-		e.source.Close()
-		e.source = nil
-	}
-	if e.broadcasterPacer != nil {
-		e.broadcasterPacer.Stop()
-		e.broadcasterPacer = nil
-	}
+func (e *Engine) detachBroadcasterLocked() (FrameSource, *InterleavedPacer) {
+	src := e.source
+	pacer := e.broadcasterPacer
+	e.source = nil
+	e.broadcasterPacer = nil
 	e.broadcasterCache = nil
 	e.abr = nil
+	return src, pacer
 }
 
-func (e *Engine) startViewerLocked(parentPeerID uint64, hopDepth uint8) {
-	e.stopViewerLocked()
+func (e *Engine) startViewerLocked(parentPeerID uint64, hopDepth uint8, detached *detachedPipelines) {
+	detached.add(nil, e.detachViewerLocked())
 
 	streamID := e.activeStreamID
 	streamHash := e.activeStreamHash
@@ -720,13 +771,12 @@ func (e *Engine) startViewerLocked(parentPeerID uint64, hopDepth uint8) {
 	})
 }
 
-func (e *Engine) stopViewerLocked() {
-	if e.relayPacer != nil {
-		e.relayPacer.Stop()
-		e.relayPacer = nil
-	}
+func (e *Engine) detachViewerLocked() *InterleavedPacer {
+	pacer := e.relayPacer
+	e.relayPacer = nil
 	e.relay = nil
 	e.receiver = nil
+	return pacer
 }
 
 func (e *Engine) onBroadcasterEncodedFrame(streamID string, streamHash uint32, frame EncodedFrame) {
@@ -802,23 +852,31 @@ func (e *Engine) sendUDPToPeer(peerID uint64, addr *net.UDPAddr, data []byte) er
 	return err
 }
 
+func (e *Engine) clearBlockedPeers() {
+	e.blockMu.Lock()
+	e.blockedPeers = make(map[uint64]bool)
+	e.relayBlocked = false
+	e.relayBlockReason = ""
+	e.blockMu.Unlock()
+}
+
 func (e *Engine) isPeerRelayBlocked(peerID uint64) bool {
 	if peerID == 0 {
 		return false
 	}
 	if e.cfg.PathCheck != nil {
 		if kind, _ := e.cfg.PathCheck(peerID); kind == netstack.PathRelay {
-			e.mu.Lock()
+			e.blockMu.Lock()
 			e.blockedPeers[peerID] = true
 			e.relayBlocked = true
 			e.relayBlockReason = "检测到链路降级为 VPS 中继，已自动阻断视频流量以保护服务器带宽"
-			e.mu.Unlock()
+			e.blockMu.Unlock()
 			return true
 		}
 	}
-	e.mu.Lock()
+	e.blockMu.RLock()
 	blocked := e.blockedPeers[peerID]
-	e.mu.Unlock()
+	e.blockMu.RUnlock()
 	return blocked
 }
 
@@ -887,11 +945,24 @@ func (e *Engine) reportParentStatus(streamID string, parentPeerID uint64, conges
 	})
 }
 
+func udpAddrMatches(got, expected *net.UDPAddr) bool {
+	if got == nil || expected == nil {
+		return false
+	}
+	if !got.IP.Equal(expected.IP) {
+		return false
+	}
+	if expected.Port != 0 && got.Port != expected.Port {
+		return false
+	}
+	return true
+}
+
 func (e *Engine) readLoop() {
 	defer e.wg.Done()
 	buf := make([]byte, MaxPacketSize+64)
 	for {
-		n, _, err := e.conn.ReadFromUDP(buf)
+		n, srcAddr, err := e.conn.ReadFromUDP(buf)
 		if err != nil {
 			if e.ctx.Err() != nil {
 				return
@@ -904,20 +975,31 @@ func (e *Engine) readLoop() {
 			continue
 		}
 		now := time.Now()
-		e.handlePacket(hdr, payload, raw, now)
+		e.handlePacket(srcAddr, hdr, payload, raw, now)
 	}
 }
 
-func (e *Engine) handlePacket(hdr PacketHeader, payload []byte, raw []byte, now time.Time) {
+func (e *Engine) handlePacket(srcAddr *net.UDPAddr, hdr PacketHeader, payload []byte, raw []byte, now time.Time) {
 	e.mu.Lock()
 	activeHash := e.activeStreamHash
 	mode := e.mode
+	parentAddr := e.parentAddr
 	receiver := e.receiver
 	relay := e.relay
 	bPacer := e.broadcasterPacer
 	bCache := e.broadcasterCache
 	abr := e.abr
 	src := e.source
+	childCount := len(e.childByID)
+	var authChildID uint64
+	if hdr.SubType == PacketNACK || hdr.SubType == PacketPLI || hdr.SubType == PacketReceiverReport {
+		for pid, addr := range e.childByID {
+			if udpAddrMatches(srcAddr, addr) {
+				authChildID = pid
+				break
+			}
+		}
+	}
 	e.mu.Unlock()
 
 	if activeHash == 0 || hdr.StreamHash != activeHash {
@@ -926,6 +1008,10 @@ func (e *Engine) handlePacket(hdr PacketHeader, payload []byte, raw []byte, now 
 
 	switch hdr.SubType {
 	case PacketVideo, PacketAudio:
+		// Reject stray/spoofed media packets not originating from the authoritative topology parent.
+		if !udpAddrMatches(srcAddr, parentAddr) {
+			return
+		}
 		// Cut-Through first (<1ms fan-out) BEFORE local frame reassembly!
 		if relay != nil {
 			relay.OnMediaPacket(hdr, raw, now)
@@ -935,10 +1021,14 @@ func (e *Engine) handlePacket(hdr PacketHeader, payload []byte, raw []byte, now 
 		}
 
 	case PacketNACK:
+		if authChildID == 0 {
+			return
+		}
 		nack, err := DecodeNACKPayload(payload)
 		if err != nil {
 			return
 		}
+		nack.SenderPeerID = authChildID
 		if mode == "broadcasting" && bCache != nil && bPacer != nil {
 			for _, seq := range nack.Seqs {
 				if cached, ok := bCache.Get(seq, now); ok {
@@ -951,10 +1041,14 @@ func (e *Engine) handlePacket(hdr PacketHeader, payload []byte, raw []byte, now 
 		}
 
 	case PacketPLI:
+		if authChildID == 0 {
+			return
+		}
 		pli, err := DecodePLIPayload(payload)
 		if err != nil {
 			return
 		}
+		pli.SenderPeerID = authChildID
 		if mode == "broadcasting" && src != nil {
 			src.RequestKeyframe()
 		} else if relay != nil {
@@ -962,22 +1056,19 @@ func (e *Engine) handlePacket(hdr PacketHeader, payload []byte, raw []byte, now 
 		}
 
 	case PacketReceiverReport:
+		if authChildID == 0 {
+			return
+		}
 		rep, err := DecodeReceiverReport(payload)
 		if err != nil {
 			return
 		}
+		// Bind report identity strictly to the authenticated child source address.
+		rep.SenderPeerID = authChildID
 		if mode == "broadcasting" && abr != nil {
 			abr.RecordReport(rep, now)
 		} else if relay != nil {
-			// Depth-1 relay applies local single-slow-child isolation and checks for own congestion.
-			if rep.LossPermille > 250 {
-				relay.SetChildIsolation(rep.SenderPeerID, true, true)
-			} else if rep.LossPermille > 100 {
-				relay.SetChildIsolation(rep.SenderPeerID, true, false)
-			} else if rep.LossPermille < 50 {
-				relay.SetChildIsolation(rep.SenderPeerID, false, false)
-			}
-			relay.CheckSelfCongestion(rep.LossPermille > 50, now)
+			relay.OnChildReport(rep, childCount, now)
 		}
 	}
 }
@@ -1098,6 +1189,16 @@ func (e *Engine) runWatchdogAndABR(now time.Time) {
 		relayBytes = b
 	}
 
+	e.blockMu.Lock()
+	e.blockedPeers = newBlocked
+	e.relayBlocked = blockedAny
+	if blockedAny {
+		e.relayBlockReason = "检测到链路降级为 VPS 中继，已自动阻断视频流量以保护服务器带宽"
+	} else {
+		e.relayBlockReason = ""
+	}
+	e.blockMu.Unlock()
+
 	e.mu.Lock()
 	elapsed := now.Sub(e.lastRateAt).Seconds()
 	if elapsed >= 0.5 {
@@ -1111,13 +1212,6 @@ func (e *Engine) runWatchdogAndABR(now time.Time) {
 		e.lastRelayBytes = relayBytes
 		e.lastRateAt = now
 	}
-	e.blockedPeers = newBlocked
-	e.relayBlocked = blockedAny
-	if blockedAny {
-		e.relayBlockReason = "检测到链路降级为 VPS 中继，已自动阻断视频流量以保护服务器带宽"
-	} else {
-		e.relayBlockReason = ""
-	}
 	if parentLabel != "" {
 		e.parentPathLabel = parentLabel
 	}
@@ -1130,6 +1224,11 @@ func (e *Engine) runWatchdogAndABR(now time.Time) {
 
 // Snapshot returns a thread-safe TelemetrySnapshot for the GUI / API.
 func (e *Engine) Snapshot() TelemetrySnapshot {
+	e.blockMu.RLock()
+	relayBlocked := e.relayBlocked
+	relayBlockReason := e.relayBlockReason
+	e.blockMu.RUnlock()
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -1148,8 +1247,8 @@ func (e *Engine) Snapshot() TelemetrySnapshot {
 		RelayMbps:          e.relayMbps,
 		AllowRelay:         e.allowRelay,
 		UploadBudgetMbps:   e.uploadBudgetMbps,
-		RelayBlocked:       e.relayBlocked,
-		RelayBlockedReason: e.relayBlockReason,
+		RelayBlocked:       relayBlocked,
+		RelayBlockedReason: relayBlockReason,
 		PausedByBackground: e.pausedByBg,
 	}
 	if e.roomStream != nil {
@@ -1208,18 +1307,21 @@ func (e *Engine) notifyState() {
 	}
 }
 
-// Close shuts down the UDP socket, pacer, capture source, and background goroutines cleanly.
+// Close shuts down the UDP socket, pacer, capture source, and background goroutines cleanly
+// without ever holding e.mu while waiting for worker goroutines to exit.
 func (e *Engine) Close() {
+	var detached detachedPipelines
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
 		return
 	}
 	e.closed = true
-	e.stopBroadcasterLocked()
-	e.stopViewerLocked()
+	detached.add(e.detachBroadcasterLocked())
+	detached.add(nil, e.detachViewerLocked())
 	e.mu.Unlock()
 
+	stopDetached(detached.src, detached.pacers...)
 	e.cancel()
 	_ = e.conn.Close()
 	e.wg.Wait()

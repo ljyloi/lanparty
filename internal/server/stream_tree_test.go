@@ -320,3 +320,76 @@ func TestStreamDemotionExpiresAfterWindow(t *testing.T) {
 		t.Fatalf("expected capacity 2 after demotion expired, got %d", capAfter)
 	}
 }
+
+func TestStreamReportParentAuthUnlimitedBudgetAndGhostPruning(t *testing.T) {
+	l := NewLobby("", 16)
+	host, guests := addStreamTestRoom(t, l, "AUTH1", []struct {
+		name string
+		eps  protocol.Endpoints
+	}{
+		{name: "G1", eps: protocol.Endpoints{V4: "2.0.0.1:5000", NATType: protocol.NATCone}},
+		{name: "G2", eps: protocol.Endpoints{V4: "2.0.0.2:5000", NATType: protocol.NATCone}},
+		{name: "G3", eps: protocol.Endpoints{V4: "2.0.0.3:5000", NATType: protocol.NATCone}},
+		{name: "G4-Bystander", eps: protocol.Endpoints{V4: "2.0.0.4:5000", NATType: protocol.NATCone}},
+	})
+
+	// Unlimited upload budget (0) must be preserved, not overwritten to 12.
+	evt, err := l.StartStream("AUTH1", host.PeerID, protocol.StreamStartRequest{
+		BitrateKbps:      3000,
+		UploadBudgetMbps: 0,
+	})
+	if err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+	if evt.Stream.UploadBudgetMbps != 0 {
+		t.Fatalf("expected UploadBudgetMbps=0 (unlimited) to be preserved, got %d", evt.Stream.UploadBudgetMbps)
+	}
+
+	// G1 (relay=true), G2 (relay=false), G3 (relay=false) -> G1 is Depth-1 carrying G3 as Depth-2, G2 is Depth-1 leaf.
+	_, err = l.SubscribeStream("AUTH1", guests[0].PeerID, protocol.StreamSubscribeRequest{AllowRelay: true, UploadBudgetMbps: 12})
+	if err != nil {
+		t.Fatalf("sub G1: %v", err)
+	}
+	_, err = l.SubscribeStream("AUTH1", guests[1].PeerID, protocol.StreamSubscribeRequest{AllowRelay: false, UploadBudgetMbps: 12})
+	if err != nil {
+		t.Fatalf("sub G2: %v", err)
+	}
+	syncEvt, err := l.SubscribeStream("AUTH1", guests[2].PeerID, protocol.StreamSubscribeRequest{AllowRelay: false, UploadBudgetMbps: 12})
+	if err != nil {
+		t.Fatalf("sub G3: %v", err)
+	}
+	if syncEvt.Stream.ViewerCount != 3 {
+		t.Fatalf("expected 3 viewers, got %d", syncEvt.Stream.ViewerCount)
+	}
+
+	// Bystander G4 (not subscribed) MUST NOT be able to demote G1.
+	if _, changed := l.ReportStreamParent("AUTH1", guests[3].PeerID, protocol.StreamParentReport{
+		StreamID:     evt.Stream.StreamID,
+		ParentPeerID: guests[0].PeerID,
+		Congested:    true,
+	}); changed {
+		t.Fatalf("unsubscribed bystander must not be allowed to demote Depth-1 parent")
+	}
+
+	// G2 (subscribed under Host, NOT under G1) MUST NOT be able to demote G1.
+	if _, changed := l.ReportStreamParent("AUTH1", guests[1].PeerID, protocol.StreamParentReport{
+		StreamID:      evt.Stream.StreamID,
+		ParentPeerID:  guests[0].PeerID,
+		LatencyBreach: true,
+	}); changed {
+		t.Fatalf("unrelated subscriber must not be allowed to demote another Depth-1 parent")
+	}
+
+	// Now G1 opts out of relay (allow_relay=false): no Depth-1 node has relay capacity left,
+	// so the unplaced Depth-2 leaf must be pruned cleanly (no ghost subscriber counted in ViewerCount).
+	prunedEvt, err := l.SubscribeStream("AUTH1", guests[0].PeerID, protocol.StreamSubscribeRequest{AllowRelay: false, UploadBudgetMbps: 12})
+	if err != nil {
+		t.Fatalf("G1 opt-out update failed: %v", err)
+	}
+	if prunedEvt.Stream.ViewerCount != len(prunedEvt.Topology.Nodes)-1 {
+		t.Fatalf("ViewerCount (%d) diverged from placed topology viewers (%d)", prunedEvt.Stream.ViewerCount, len(prunedEvt.Topology.Nodes)-1)
+	}
+	if prunedEvt.Stream.ViewerCount != 2 {
+		t.Fatalf("expected 2 placed viewers after all relays opted out, got %d", prunedEvt.Stream.ViewerCount)
+	}
+}

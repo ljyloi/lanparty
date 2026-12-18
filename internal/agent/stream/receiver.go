@@ -16,6 +16,7 @@ const (
 	defaultParentSilenceLimit = 300 * time.Millisecond
 	defaultDepth2RTTLimitMs   = 120
 	maxInFlightFrames         = 16
+	MaxFragmentsPerFrame      = 512
 )
 
 // DecodedFrame is a completely reassembled video/synthetic frame ready for the player bridge.
@@ -168,7 +169,7 @@ func (r *FrameReceiver) OnPacket(hdr PacketHeader, payload []byte, now time.Time
 	if r.streamHash != 0 && hdr.StreamHash != r.streamHash {
 		return
 	}
-	if hdr.FragCnt == 0 || hdr.FragIdx >= hdr.FragCnt {
+	if hdr.FragCnt == 0 || hdr.FragCnt > MaxFragmentsPerFrame || hdr.FragIdx >= hdr.FragCnt {
 		return
 	}
 

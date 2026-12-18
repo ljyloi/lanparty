@@ -721,9 +721,6 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 		}
 		if streamEvt, ok := s.lobby.StreamSnapshot(req.RoomCode); ok {
 			_ = client.send(protocol.MsgStreamSync, streamEvt)
-			if streamEvt.Topology != nil {
-				_ = client.send(protocol.MsgStreamTopology, *streamEvt.Topology)
-			}
 		}
 	} else {
 		if shelfEvt, ok := s.lobby.ShelfSnapshot(req.RoomCode); ok && (len(shelfEvt.Items) > 0 || shelfEvt.HostOnly) {
@@ -731,9 +728,6 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 		}
 		if streamEvt, ok := s.lobby.StreamSnapshot(req.RoomCode); ok && streamEvt.Active {
 			_ = client.send(protocol.MsgStreamSync, streamEvt)
-			if streamEvt.Topology != nil {
-				_ = client.send(protocol.MsgStreamTopology, *streamEvt.Topology)
-			}
 		}
 	}
 

@@ -159,9 +159,6 @@ func (l *Lobby) StartStream(roomCode string, peerID uint64, req protocol.StreamS
 	if req.UploadBudgetMbps < 0 {
 		req.UploadBudgetMbps = defaultUploadBudgetMbps
 	}
-	if req.UploadBudgetMbps == 0 {
-		req.UploadBudgetMbps = defaultUploadBudgetMbps
-	}
 	if req.StreamPort == 0 {
 		req.StreamPort = protocol.DefaultStreamUDPPort
 	}
@@ -350,6 +347,17 @@ func (l *Lobby) SubscribeStream(roomCode string, peerID uint64, req protocol.Str
 		l.recomputeTreeLocked(room, now)
 		return protocol.StreamSyncEvent{}, ErrStreamFull
 	}
+	// If an existing subscriber opted out of relay or lowered budget and some leaves could no longer
+	// be placed, prune those unplaced entries so ViewerCount and StreamMaxViewers stay accurate.
+	if len(placed) < len(st.subscribers) {
+		for pid := range st.subscribers {
+			if !placed[pid] {
+				delete(st.subscribers, pid)
+			}
+		}
+		st.info.ViewerCount = len(st.subscribers)
+		st.negotiatedCodec = negotiateStreamCodec(st.info, st.subscribers)
+	}
 	return l.streamSyncLocked(room), nil
 }
 
@@ -376,6 +384,8 @@ func (l *Lobby) UnsubscribeStream(roomCode string, peerID uint64, streamID strin
 
 // ReportStreamParent records a parent congestion or Depth-2 latency breach (>120ms) and triggers
 // weak-parent demotion + immediate child migration.
+// Security: only the Depth-1 parent itself (self-congestion) or a subscriber currently attached to
+// targetParent may trigger demotion, preventing arbitrary room members from grieving healthy relays.
 func (l *Lobby) ReportStreamParent(roomCode string, reporterPeerID uint64, req protocol.StreamParentReport) (protocol.StreamSyncEvent, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -392,11 +402,23 @@ func (l *Lobby) ReportStreamParent(roomCode string, reporterPeerID uint64, req p
 		return protocol.StreamSyncEvent{}, false
 	}
 
+	reporterSub, reporterIsSub := st.subscribers[reporterPeerID]
+	if !reporterIsSub {
+		return protocol.StreamSyncEvent{}, false
+	}
+
 	now := time.Now()
 	changed := false
 	targetParent := req.ParentPeerID
 	if targetParent == 0 {
 		targetParent = reporterPeerID
+	}
+
+	// Authorize: reporter must either be targetParent (Depth-1 self-report) or currently attached under targetParent.
+	isSelfReport := targetParent == reporterPeerID && reporterSub.lastDepth == 1
+	isChildReport := targetParent != reporterPeerID && reporterSub.lastParentID == targetParent
+	if !isSelfReport && !isChildReport {
+		return protocol.StreamSyncEvent{}, false
 	}
 
 	// Never demote the root broadcaster; only Depth-1 relay parents can be demoted to leaf-only.
@@ -406,15 +428,13 @@ func (l *Lobby) ReportStreamParent(roomCode string, reporterPeerID uint64, req p
 			changed = true
 		}
 	}
-	if sub, ok := st.subscribers[reporterPeerID]; ok {
-		if req.RTTMs > 0 {
-			sub.rttMs = req.RTTMs
-		}
-		if (req.LatencyBreach || req.Congested) && req.ParentPeerID != 0 && req.ParentPeerID != reporterPeerID {
-			sub.excludeParentID = req.ParentPeerID
-			sub.excludeUntil = now.Add(streamDemoteDuration)
-			changed = true
-		}
+	if req.RTTMs > 0 {
+		reporterSub.rttMs = req.RTTMs
+	}
+	if isChildReport && (req.LatencyBreach || req.Congested) {
+		reporterSub.excludeParentID = targetParent
+		reporterSub.excludeUntil = now.Add(streamDemoteDuration)
+		changed = true
 	}
 
 	if !changed {
@@ -780,9 +800,6 @@ func (l *Lobby) recomputeTreeLocked(room *Room, now time.Time) map[uint64]bool {
 func (s *Server) broadcastStreamSync(roomCode string, roomID uint64, evt protocol.StreamSyncEvent) {
 	for _, cl := range s.hub.membersOfRoom(roomCode, roomID, 0) {
 		_ = cl.send(protocol.MsgStreamSync, evt)
-		if evt.Topology != nil {
-			_ = cl.send(protocol.MsgStreamTopology, *evt.Topology)
-		}
 	}
 }
 

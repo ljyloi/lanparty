@@ -27,6 +27,15 @@ type CutThroughRelay struct {
 	congestedSince time.Time
 	onCongested    func()
 	congestedSent  bool
+	childStates    map[uint64]*relayChildState
+}
+
+type relayChildState struct {
+	lossPermille uint16
+	lastReportAt time.Time
+	severeSince  time.Time
+	keyframeOnly bool
+	paused       bool
 }
 
 // NewCutThroughRelay creates a Depth-1 Cut-Through relay backed by pacer and cache.
@@ -40,6 +49,7 @@ func NewCutThroughRelay(pacer *InterleavedPacer, cache *RetransmitCache, sendUps
 		cache:        cache,
 		sendUpstream: sendUpstream,
 		onCongested:  onCongested,
+		childStates:  make(map[uint64]*relayChildState),
 	}
 }
 
@@ -121,6 +131,68 @@ func (r *CutThroughRelay) OnChildPLI(pli PLIPayload, now time.Time) {
 	}
 }
 
+// OnChildReport applies 5s sustained severe-loss isolation for an individual Depth-2 child
+// and only marks this Depth-1 relay as self-congested when a majority of active children
+// suffer >5% loss (so one lagging leaf cannot falsely demote a healthy Depth-1 relay).
+func (r *CutThroughRelay) OnChildReport(rep ReceiverReportPayload, activeChildCount int, now time.Time) {
+	if rep.SenderPeerID == 0 {
+		return
+	}
+	r.mu.Lock()
+	st, ok := r.childStates[rep.SenderPeerID]
+	if !ok {
+		st = &relayChildState{}
+		r.childStates[rep.SenderPeerID] = st
+	}
+	st.lossPermille = rep.LossPermille
+	st.lastReportAt = now
+
+	if rep.LossPermille > 250 {
+		if st.severeSince.IsZero() {
+			st.severeSince = now
+		}
+		st.keyframeOnly = true
+		if now.Sub(st.severeSince) >= DefaultPauseWindow {
+			st.paused = true
+		}
+	} else {
+		st.severeSince = time.Time{}
+		st.paused = false
+		if rep.LossPermille > 100 {
+			st.keyframeOnly = true
+		} else if rep.LossPermille < 50 {
+			st.keyframeOnly = false
+		}
+	}
+	kfOnly := st.keyframeOnly
+	paused := st.paused
+
+	// Evaluate majority congestion across fresh child reports (within 6s).
+	freshTotal := 0
+	freshCongested := 0
+	for pid, cs := range r.childStates {
+		if now.Sub(cs.lastReportAt) > 6*time.Second {
+			delete(r.childStates, pid)
+			continue
+		}
+		freshTotal++
+		if cs.lossPermille > 50 {
+			freshCongested++
+		}
+	}
+	if activeChildCount > freshTotal {
+		freshTotal = activeChildCount
+	}
+	majorityCongested := freshTotal > 0 && freshCongested*2 > freshTotal
+	pacer := r.pacer
+	r.mu.Unlock()
+
+	if pacer != nil {
+		pacer.SetChildIsolation(rep.SenderPeerID, kfOnly, paused)
+	}
+	r.CheckSelfCongestion(majorityCongested, now)
+}
+
 // CheckSelfCongestion monitors whether local P2 drops or majority child loss persist for >=3s;
 // when triggered, notifies onCongested so the server demotes this Depth-1 relay to leaf-only.
 func (r *CutThroughRelay) CheckSelfCongestion(congested bool, now time.Time) {
@@ -149,8 +221,19 @@ func (r *CutThroughRelay) Stats() (forwardedPkts, forwardedBytes, localNACKHits,
 	return r.forwardedPackets.Load(), r.forwardedBytes.Load(), r.localNACKHits.Load(), r.upstreamNACKFwds.Load()
 }
 
-// SetChildren updates downstream targets on the relay's pacer.
+// SetChildren updates downstream targets on the relay's pacer and prunes stale child telemetry.
 func (r *CutThroughRelay) SetChildren(children []PacerChild) {
+	keep := make(map[uint64]bool, len(children))
+	for _, ch := range children {
+		keep[ch.PeerID] = true
+	}
+	r.mu.Lock()
+	for pid := range r.childStates {
+		if !keep[pid] {
+			delete(r.childStates, pid)
+		}
+	}
+	r.mu.Unlock()
 	if r.pacer != nil {
 		r.pacer.SetChildren(children)
 	}

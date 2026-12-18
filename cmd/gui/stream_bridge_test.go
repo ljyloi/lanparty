@@ -87,3 +87,65 @@ func TestStreamMediaBridgeAuthAndBinaryFrameDelivery(t *testing.T) {
 		t.Fatalf("payload mismatch: %q", string(raw[10:]))
 	}
 }
+
+func TestStreamBridgeOriginValidationClientCapAndDecoderCache(t *testing.T) {
+	// Strict origin checks: reject spoofing prefixes like http://localhost.evil.com.
+	if isAllowedStreamBridgeOrigin("http://localhost.evil.com") {
+		t.Fatalf("expected http://localhost.evil.com to be rejected")
+	}
+	if isAllowedStreamBridgeOrigin("https://127.0.0.1.attacker.test") {
+		t.Fatalf("expected https://127.0.0.1.attacker.test to be rejected")
+	}
+	if !isAllowedStreamBridgeOrigin("http://localhost:34115") || !isAllowedStreamBridgeOrigin("wails://wails") {
+		t.Fatalf("expected valid local/wails origins to be allowed")
+	}
+
+	// Pre-room SetStreamDecoders must be cached on App before streamEng exists.
+	app := NewApp()
+	app.SetStreamDecoders([]string{"av1", "hevc"}, []string{"h264"})
+	app.mu.Lock()
+	gotHW := append([]protocol.StreamCodec(nil), app.streamHWDecoders...)
+	gotSW := append([]protocol.StreamCodec(nil), app.streamSWDecoders...)
+	app.mu.Unlock()
+	if len(gotHW) != 2 || gotHW[0] != protocol.StreamCodecAV1 || len(gotSW) != 1 || gotSW[0] != protocol.StreamCodecH264 {
+		t.Fatalf("expected pre-room decoders to be cached on App, got hw=%v sw=%v", gotHW, gotSW)
+	}
+
+	// Enforce maxStreamBridgeClients cap.
+	b := newStreamMediaBridge()
+	defer b.close()
+	info, err := b.ensureStarted()
+	if err != nil {
+		t.Fatalf("ensureStarted: %v", err)
+	}
+	var conns []*websocket.Conn
+	for i := 0; i < maxStreamBridgeClients; i++ {
+		c, _, err := websocket.DefaultDialer.Dial(info.URL, nil)
+		if err != nil {
+			t.Fatalf("dial %d failed: %v", i, err)
+		}
+		conns = append(conns, c)
+	}
+	defer func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+
+	// Wait until all maxStreamBridgeClients are registered.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		b.mu.Lock()
+		n := len(b.clients)
+		b.mu.Unlock()
+		if n == maxStreamBridgeClients {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	_, resp, err := websocket.DefaultDialer.Dial(info.URL, nil)
+	if err == nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 Too Many Requests beyond cap, got resp=%v err=%v", resp, err)
+	}
+}

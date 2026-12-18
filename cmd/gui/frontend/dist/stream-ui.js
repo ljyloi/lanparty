@@ -595,7 +595,8 @@
         const api = appApi();
         if (!api || typeof api.StartLiveStream !== 'function') return;
         const title = ($('streamTitleInput') && $('streamTitleInput').value.trim()) || '';
-        const budget = Number(($('streamModalBudget') && $('streamModalBudget').value) || 12);
+        const rawBudget = $('streamModalBudget') ? $('streamModalBudget').value : '12';
+        const budget = rawBudget === '' || Number.isNaN(Number(rawBudget)) ? 12 : Number(rawBudget);
         const forceTakeover = !!($('streamForceTakeoverCheck') && $('streamForceTakeoverCheck').checked);
         try {
           confirmBtn.disabled = true;

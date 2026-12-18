@@ -630,3 +630,131 @@ func TestWindowHiddenTrayAutoPause(t *testing.T) {
 		t.Fatalf("expected [stream_unsubscribe stream_subscribe], got %v", events)
 	}
 }
+
+func TestConcurrentStartStopCloseNoDeadlock(t *testing.T) {
+	// Rapidly start/stop broadcasting & viewing while synthetic frames and 2ms pacer ticks fire
+	// continuously, verifying that Close()/ApplyStreamSync() never AB-BA deadlock on e.mu.
+	eng, err := NewEngine(EngineConfig{
+		LocalPeerID:      1,
+		LocalVirtualIP:   "127.0.0.1",
+		ListenPort:       0,
+		AllowRelay:       true,
+		UploadBudgetMbps: 0, // unlimited
+		PacerInterval:    1 * time.Millisecond,
+		WatchdogInterval: 20 * time.Millisecond,
+		PathCheck: func(peerID uint64) (netstack.PathKind, time.Duration) {
+			return netstack.PathIPv4Direct, 5 * time.Millisecond
+		},
+	})
+	if err != nil {
+		t.Fatalf("new engine: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 8; i++ {
+			sid := fmt.Sprintf("stress-%d", i)
+			eng.ApplyStreamSync(protocol.StreamSyncEvent{
+				RoomCode: "STRESS",
+				Active:   true,
+				Stream:   &protocol.StreamInfo{StreamID: sid, StreamerPeerID: 1, StreamerIP: "127.0.0.1", StreamPort: eng.LocalPort(), Width: 1280, Height: 720, FPS: 60, BitrateKbps: 4000},
+				Topology: &protocol.StreamTopologyEvent{
+					RoomCode: "STRESS", StreamID: sid, Version: uint64(i + 1), Active: true,
+					Nodes: []protocol.StreamTreeEdge{
+						{
+							PeerID: 1, VirtualIP: "127.0.0.1", StreamPort: eng.LocalPort(), Depth: 0,
+							Children: []protocol.StreamChildEndpoint{{PeerID: 2, VirtualIP: "127.0.0.1", StreamPort: 59999}},
+						},
+					},
+				},
+			})
+			time.Sleep(15 * time.Millisecond)
+			eng.ApplyStreamSync(protocol.StreamSyncEvent{RoomCode: "STRESS", Active: false})
+		}
+		eng.Close()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("deadlock detected during concurrent broadcast start/stop/close")
+	}
+}
+
+func TestUDPSourceAuthFragCapLeaveWatchAndRelayMajorityCongestion(t *testing.T) {
+	var delivered atomic.Uint64
+	viewer, err := NewEngine(EngineConfig{
+		LocalPeerID:      2,
+		LocalVirtualIP:   "127.0.0.1",
+		ListenPort:       0,
+		AllowRelay:       true,
+		UploadBudgetMbps: 12,
+		OnFrame: func(frame DecodedFrame) {
+			delivered.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("new viewer: %v", err)
+	}
+	defer viewer.Close()
+
+	// Configure authoritative parent on 127.0.0.1:49991.
+	streamID := "auth-stream"
+	viewer.ApplyStreamSync(protocol.StreamSyncEvent{
+		RoomCode: "AUTH",
+		Active:   true,
+		Stream:   &protocol.StreamInfo{StreamID: streamID, StreamerPeerID: 1, StreamerIP: "127.0.0.1", StreamPort: 49991},
+		Topology: &protocol.StreamTopologyEvent{
+			RoomCode: "AUTH", StreamID: streamID, Version: 1, Active: true,
+			Nodes: []protocol.StreamTreeEdge{
+				{PeerID: 1, VirtualIP: "127.0.0.1", StreamPort: 49991, Depth: 0},
+				{PeerID: 2, VirtualIP: "127.0.0.1", StreamPort: viewer.LocalPort(), Depth: 1, ParentPeerID: 1, ParentIP: "127.0.0.1", ParentPort: 49991},
+			},
+		},
+	})
+
+	// 1. Spoofed video packet from unauthorized port must be dropped.
+	spoofHdr := PacketHeader{
+		SubType: PacketVideo, Flags: MakeHeaderFlags(protocol.StreamCodecSynthetic, true, false),
+		StreamHash: HashStreamID(streamID), Seq: 1, FrameID: 1, FragIdx: 0, FragCnt: 1, PayloadLen: 12,
+	}
+	spoofWire, _ := EncodePacket(nil, spoofHdr, []byte("spoofed-data"))
+	viewer.handlePacket(&net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 49999}, spoofHdr, spoofWire[StreamHeaderSize:], spoofWire, time.Now())
+	if delivered.Load() != 0 {
+		t.Fatalf("spoofed video packet from unauthorized port should be dropped")
+	}
+
+	// 2. Oversized FragCnt (> MaxFragmentsPerFrame) must be rejected without allocating huge slices.
+	badFragHdr := spoofHdr
+	badFragHdr.FragCnt = MaxFragmentsPerFrame + 100
+	viewer.handlePacket(&net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 49991}, badFragHdr, []byte("x"), spoofWire, time.Now())
+	if delivered.Load() != 0 {
+		t.Fatalf("oversized FragCnt packet should be dropped")
+	}
+
+	// 3. Authorized parent packet succeeds.
+	viewer.handlePacket(&net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 49991}, spoofHdr, spoofWire[StreamHeaderSize:], spoofWire, time.Now())
+	if delivered.Load() != 1 {
+		t.Fatalf("expected authorized parent packet to deliver 1 frame, got %d", delivered.Load())
+	}
+
+	// 4. LeaveWatch immediately transitions Snapshot().Mode to "idle".
+	_ = viewer.LeaveWatch("done")
+	if snap := viewer.Snapshot(); snap.Mode != "idle" || snap.ParentPeerID != 0 {
+		t.Fatalf("expected immediate idle state after LeaveWatch, got mode=%q parent=%d", snap.Mode, snap.ParentPeerID)
+	}
+
+	// 5. CutThroughRelay single slow child (1 of 2 children) must NOT trigger Depth-1 self-demotion.
+	var demoted atomic.Bool
+	relay := NewCutThroughRelay(nil, nil, nil, func() { demoted.Store(true) })
+	t0 := time.Now()
+	for sec := 0; sec <= 5; sec++ {
+		now := t0.Add(time.Duration(sec) * time.Second)
+		relay.OnChildReport(ReceiverReportPayload{SenderPeerID: 10, LossPermille: 0}, 2, now)
+		relay.OnChildReport(ReceiverReportPayload{SenderPeerID: 11, LossPermille: 300}, 2, now)
+	}
+	if demoted.Load() {
+		t.Fatalf("single lagging child (1/2) must not trigger Depth-1 self-demotion")
+	}
+}

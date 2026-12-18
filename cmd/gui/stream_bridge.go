@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,28 @@ import (
 	"github.com/ljyloi/lanparty/internal/agent/stream"
 	"github.com/ljyloi/lanparty/pkg/protocol"
 )
+
+const maxStreamBridgeClients = 4
+
+func isAllowedStreamBridgeOrigin(rawOrigin string) bool {
+	origin := strings.TrimSpace(rawOrigin)
+	if origin == "" || strings.EqualFold(origin, "null") {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if scheme == "wails" {
+		return host == "" || host == "wails" || host == "wails.localhost"
+	}
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "wails.localhost"
+}
 
 // StreamBridgeInfo returns the authenticated loopback WebSocket URL for live video frame delivery.
 type StreamBridgeInfo struct {
@@ -80,17 +103,7 @@ func (b *streamMediaBridge) ensureStarted() (StreamBridgeInfo, error) {
 		ReadBufferSize:  4096,
 		WriteBufferSize: 128 * 1024,
 		CheckOrigin: func(r *http.Request) bool {
-			// Accept Wails desktop webview origins (wails://, http://wails.localhost, http://127.0.0.1, http://localhost)
-			// while still enforcing constant-time per-session bearer token authentication below.
-			origin := strings.ToLower(strings.TrimSpace(r.Header.Get("Origin")))
-			if origin == "" || origin == "null" {
-				return true
-			}
-			return strings.HasPrefix(origin, "wails://") ||
-				strings.HasPrefix(origin, "http://wails.localhost") ||
-				strings.HasPrefix(origin, "https://wails.localhost") ||
-				strings.HasPrefix(origin, "http://localhost") ||
-				strings.HasPrefix(origin, "http://127.0.0.1")
+			return isAllowedStreamBridgeOrigin(r.Header.Get("Origin"))
 		},
 	}
 
@@ -101,12 +114,25 @@ func (b *streamMediaBridge) ensureStarted() (StreamBridgeInfo, error) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		b.mu.Lock()
+		tooMany := len(b.clients) >= maxStreamBridgeClients
+		b.mu.Unlock()
+		if tooMany {
+			http.Error(w, "too many stream bridge clients", http.StatusTooManyRequests)
+			return
+		}
+
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
 		ch := make(chan []byte, 4)
 		b.mu.Lock()
+		if len(b.clients) >= maxStreamBridgeClients {
+			b.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
 		b.clients[conn] = ch
 		b.mu.Unlock()
 
@@ -267,10 +293,16 @@ func (a *App) StreamState() stream.TelemetrySnapshot {
 func (a *App) StartLiveStream(req StreamStartRequestGUI) error {
 	a.mu.Lock()
 	eng := a.streamEng
+	if req.UploadBudgetMbps >= 0 {
+		a.streamUploadBudgetMbps = req.UploadBudgetMbps
+	}
+	allowRelay := a.streamAllowRelay
+	budget := a.streamUploadBudgetMbps
 	a.mu.Unlock()
 	if eng == nil {
 		return errors.New("请先加入房间后再开启画面共享")
 	}
+	eng.SetPreferences(allowRelay, budget)
 	encoders := make([]protocol.StreamCodec, 0, len(req.Encoders))
 	for _, enc := range req.Encoders {
 		if c := protocol.StreamCodec(strings.TrimSpace(enc)); c != "" {
@@ -285,7 +317,7 @@ func (a *App) StartLiveStream(req StreamStartRequestGUI) error {
 		Height:           req.Height,
 		FPS:              req.FPS,
 		BitrateKbps:      req.BitrateKbps,
-		UploadBudgetMbps: req.UploadBudgetMbps,
+		UploadBudgetMbps: budget,
 		AudioEnabled:     req.AudioEnabled,
 		ForceTakeover:    req.ForceTakeover,
 	})
@@ -345,13 +377,8 @@ func (a *App) SetStreamPrefs(allowRelay bool, uploadBudgetMbps int) error {
 }
 
 // SetStreamDecoders lets the frontend report WebCodecs hardware/software decode capability probes.
+// Capabilities are cached on App even before joining a room so they are applied automatically once in-room.
 func (a *App) SetStreamDecoders(hw, sw []string) {
-	a.mu.Lock()
-	eng := a.streamEng
-	a.mu.Unlock()
-	if eng == nil {
-		return
-	}
 	toCodecs := func(in []string) []protocol.StreamCodec {
 		out := make([]protocol.StreamCodec, 0, len(in))
 		for _, s := range in {
@@ -361,7 +388,17 @@ func (a *App) SetStreamDecoders(hw, sw []string) {
 		}
 		return out
 	}
-	eng.SetDecoders(toCodecs(hw), toCodecs(sw))
+	hwCodecs := toCodecs(hw)
+	swCodecs := toCodecs(sw)
+
+	a.mu.Lock()
+	a.streamHWDecoders = hwCodecs
+	a.streamSWDecoders = swCodecs
+	eng := a.streamEng
+	a.mu.Unlock()
+	if eng != nil {
+		eng.SetDecoders(hwCodecs, swCodecs)
+	}
 }
 
 // SetStreamWindowVisible notifies the live stream engine when the app window hides to tray or restores.
