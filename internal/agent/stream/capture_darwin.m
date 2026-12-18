@@ -537,7 +537,7 @@ API_AVAILABLE(macos(12.3))
 
                 if (abl->mNumberBuffers == 1 && abl->mBuffers[0].mData) {
                     // Already interleaved float32.
-                    const float *src = (const float *)abl->mBuffers[0].mData;
+                    float *src = (float *)abl->mBuffers[0].mData;
                     int availFrames = (int)(abl->mBuffers[0].mDataByteSize / (sizeof(float) * (size_t)asbd->mChannelsPerFrame));
                     if (availFrames < frames) frames = availFrames;
                     if (frames > 0 && atomic_load(&s->stopped) == 0) {

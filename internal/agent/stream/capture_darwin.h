@@ -57,7 +57,7 @@ void lp_darwin_session_update(
 void lp_darwin_session_force_keyframe(lp_darwin_session_t *s);
 void lp_darwin_session_stop(lp_darwin_session_t *s);
 
-// Implemented in Go (source_darwin.go).
+// Implemented in Go (source_darwin.go). Note: CGo //export emits non-const pointer types.
 extern void lpDarwinOnVideoFrame(
     uint64_t sessionID,
     int codecID,
@@ -65,7 +65,7 @@ extern void lpDarwinOnVideoFrame(
     uint32_t tsUs,
     int width,
     int height,
-    const uint8_t *data,
+    uint8_t *data,
     int dataLen
 );
 
@@ -74,7 +74,7 @@ extern void lpDarwinOnAudioPCM(
     int sampleRate,
     int channels,
     uint32_t tsUs,
-    const float *interleaved,
+    float *interleaved,
     int frameCount
 );
 
