@@ -720,8 +720,8 @@
           os: 'windows',
           native_capture: true,
           process_audio_loopback: true,
-          hardware_encoders: ['h264', 'synthetic'],
-          encoder_label: '硬件编码 · NVIDIA H.264 Encoder MFT',
+          hardware_encoders: ['av1', 'hevc', 'h264', 'synthetic'],
+          encoder_label: '硬件编码 · NVIDIA AV1 / HEVC / H.264 MFT',
         }),
         ListStreamSources: async () => [
           {
@@ -883,7 +883,7 @@
         stream_id: 'demo-stream-1',
         version: 2,
         active: true,
-        negotiated_codec: 'synthetic',
+        negotiated_codec: codec,
         nodes: [
           {
             peer_id: 101,

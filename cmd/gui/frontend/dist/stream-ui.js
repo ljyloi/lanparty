@@ -66,13 +66,14 @@
     const sw = [];
     const tests = [
       { id: 'av1', codec: 'av01.0.04M.08' },
-      { id: 'hevc', codec: 'hvc1.1.6.L93.B0' },
+      { id: 'hevc', codec: 'hvc1.1.6.L93.B0', hevc: { format: 'annexb' } },
       { id: 'h264', codec: 'avc1.4D0029', avc: { format: 'annexb' } },
     ];
     if (typeof window.VideoDecoder === 'function' && typeof window.VideoDecoder.isConfigSupported === 'function') {
       for (const item of tests) {
         const base = { codec: item.codec, optimizeForLatency: true };
         if (item.avc) base.avc = item.avc;
+        if (item.hevc) base.hevc = item.hevc;
         try {
           const hwRes = await window.VideoDecoder.isConfigSupported(
             Object.assign({}, base, { hardwareAcceleration: 'prefer-hardware' })
@@ -256,6 +257,8 @@
       };
       if (codecId === 1) {
         baseCfg.avc = { format: 'annexb' };
+      } else if (codecId === 2) {
+        baseCfg.hevc = { format: 'annexb' };
       }
       const primaryAccel = preferSoftwareDecode ? 'prefer-software' : 'prefer-hardware';
       try {
@@ -656,6 +659,50 @@
     }
   }
 
+  function getNativeHardwareEncoders() {
+    const raw = (platformCaps && Array.isArray(platformCaps.hardware_encoders) && platformCaps.hardware_encoders) || [];
+    const allowed = ['av1', 'hevc', 'h264'];
+    const filtered = raw.filter((c) => allowed.includes(c));
+    if (filtered.length > 0) return filtered;
+    return platformCaps && platformCaps.native_capture ? ['h264'] : [];
+  }
+
+  function renderCodecSelectOptions() {
+    const sel = $('streamCodecSelect');
+    if (!sel) return;
+    const src = selectedSource;
+    const isNative = !!(src && src.kind !== 'synthetic' && platformCaps && platformCaps.native_capture);
+    const nativeEncs = getNativeHardwareEncoders();
+    const prevVal = sel.value || 'auto';
+
+    if (!isNative || nativeEncs.length === 0) {
+      sel.innerHTML = '<option value="synthetic">Stage-1 联调合成流（无显卡编码）</option>';
+      sel.value = 'synthetic';
+      sel.disabled = true;
+      return;
+    }
+
+    const shortLabel = { av1: 'AV1', hevc: 'HEVC', h264: 'H.264' };
+    const optionDesc = {
+      av1: '优先 AV1 硬件编码（高压缩率，支持回退）',
+      hevc: '优先 HEVC / H.265 硬件编码（省带宽）',
+      h264: '仅 H.264（最高兼容）',
+    };
+    const opts = [
+      `<option value="auto">自动协商（${nativeEncs.map((c) => shortLabel[c] || c.toUpperCase()).join(' / ')}）</option>`,
+    ];
+    nativeEncs.forEach((c) => {
+      opts.push(`<option value="${esc(c)}">${esc(optionDesc[c] || codecLabel(c))}</option>`);
+    });
+    sel.innerHTML = opts.join('');
+    sel.disabled = false;
+    if (prevVal === 'auto' || nativeEncs.includes(prevVal)) {
+      sel.value = prevVal;
+    } else {
+      sel.value = 'auto';
+    }
+  }
+
   function updateAudioOptionHint() {
     const check = $('streamAudioEnableCheck');
     const hint = $('streamAudioHint');
@@ -667,6 +714,18 @@
       check.checked = false;
       check.disabled = true;
       hint.textContent = '当前选中测试画面源（或当前系统尚未接入原生抓音），不会采集本地游戏声音。';
+      return;
+    }
+
+    if (platformCaps && platformCaps.os === 'darwin') {
+      if (!platformCaps.process_audio_loopback) {
+        check.checked = false;
+        check.disabled = true;
+        hint.textContent = 'macOS 13.0+ 才支持 ScreenCaptureKit 原生防回声抓音（当前系统版本仅推送画面）。';
+        return;
+      }
+      check.disabled = false;
+      hint.textContent = 'macOS ScreenCaptureKit 原生防回声抓音：48 kHz 立体声采集，自动剔除 LANParty 房内队友语音回声。';
       return;
     }
 
@@ -685,6 +744,7 @@
     if (!Array.isArray(captureSources) || captureSources.length === 0) {
       grid.innerHTML = '<div class="muted" style="font-size:12px;">未检测到可用画面源，点击「刷新列表」重试。</div>';
       updateAudioOptionHint();
+      renderCodecSelectOptions();
       return;
     }
 
@@ -695,6 +755,7 @@
         captureSources[0];
     }
 
+    const isDarwin = !!(platformCaps && platformCaps.os === 'darwin');
     grid.innerHTML = captureSources
       .map((src) => {
         const active = selectedSource && selectedSource.id === src.id ? ' active' : '';
@@ -702,7 +763,9 @@
         const res = src.width && src.height ? `${src.width}×${src.height}` : '';
         const metaParts = [];
         if (src.process_name) metaParts.push(src.process_name);
-        if (src.kind === 'window' && src.pid) metaParts.push('单进程抓音');
+        if (src.kind === 'window' && src.pid) {
+          metaParts.push(isDarwin ? '防回声抓音' : '单进程抓音');
+        }
         if (src.kind === 'monitor' && src.is_primary) metaParts.push('主显示器');
         if (src.kind === 'synthetic') metaParts.push('纯 P2P 压测流');
         return `<button class="stream-source-card${active}" type="button" role="option" aria-selected="${active ? 'true' : 'false'}" data-source-id="${esc(src.id)}">
@@ -724,7 +787,8 @@
         selectedSource = found;
         const audioCheck = $('streamAudioEnableCheck');
         const wasDisabled = !!(audioCheck && audioCheck.disabled);
-        if (audioCheck && wasDisabled && found.kind !== 'synthetic' && platformCaps && platformCaps.native_capture) {
+        const canAudio = !!(platformCaps && platformCaps.native_capture && (platformCaps.os !== 'darwin' || platformCaps.process_audio_loopback));
+        if (audioCheck && wasDisabled && found.kind !== 'synthetic' && canAudio) {
           audioCheck.checked = true;
         }
         renderCaptureSources();
@@ -732,6 +796,7 @@
     });
 
     updateAudioOptionHint();
+    renderCodecSelectOptions();
   }
 
   async function refreshCaptureSources() {
@@ -744,9 +809,13 @@
     }
     if (banner && platformCaps) {
       if (platformCaps.native_capture) {
-        banner.innerHTML = `<strong>${esc(platformCaps.encoder_label || '原生硬件编码就绪')}</strong> · 支持 DXGI 桌面采集、游戏窗口捕获与 48 kHz WASAPI 单进程防回声抓音（零 VPS 视频流量）。`;
+        if (platformCaps.os === 'darwin') {
+          banner.innerHTML = `<strong>${esc(platformCaps.encoder_label || 'Apple VideoToolbox 硬件编码就绪')}</strong> · 支持 ScreenCaptureKit 桌面/窗口零拷贝采集、HEVC/H.264 硬件编码与防回声抓音（零 VPS 视频流量）。`;
+        } else {
+          banner.innerHTML = `<strong>${esc(platformCaps.encoder_label || '原生硬件编码就绪')}</strong> · 支持 DXGI 桌面采集、AV1/HEVC/H.264 硬件编码与 48 kHz WASAPI 单进程防回声抓音（零 VPS 视频流量）。`;
+        }
       } else {
-        banner.innerHTML = `<strong>${esc(platformCaps.encoder_label || 'Stage-1 联调源')}</strong> · 当前系统可使用测试画面验证 2 层 P2P 接力树、2ms 平滑发包与 ABR；Windows 已支持原生硬件 H.264 直播。`;
+        banner.innerHTML = `<strong>${esc(platformCaps.encoder_label || 'Stage-1 联调源')}</strong> · 当前系统可使用测试画面验证 2 层 P2P 接力树、2ms 平滑发包与 ABR；Windows 与 macOS 12.3+ 已支持原生硬件多编码直播。`;
       }
     }
 
@@ -861,8 +930,29 @@
         const budget = rawBudget === '' || Number.isNaN(Number(rawBudget)) ? 12 : Number(rawBudget);
         const forceTakeover = !!($('streamForceTakeoverCheck') && $('streamForceTakeoverCheck').checked);
         const src = selectedSource || { id: 'synthetic', kind: 'synthetic', pid: 0 };
-        const useNativeH264 = src.kind !== 'synthetic' && !!(platformCaps && platformCaps.native_capture);
-        const audioEnabled = useNativeH264 && !!($('streamAudioEnableCheck') && $('streamAudioEnableCheck').checked);
+        const useNative = src.kind !== 'synthetic' && !!(platformCaps && platformCaps.native_capture);
+        const audioEnabled = useNative && !!($('streamAudioEnableCheck') && $('streamAudioEnableCheck').checked);
+
+        let encoders = ['synthetic'];
+        let primaryCodec = 'synthetic';
+        if (useNative) {
+          const nativeEncs = getNativeHardwareEncoders();
+          const pref = ($('streamCodecSelect') && $('streamCodecSelect').value) || 'auto';
+          let chosen = nativeEncs.slice();
+          if (pref === 'h264') {
+            chosen = ['h264'];
+          } else if (pref === 'hevc') {
+            chosen = nativeEncs.filter((c) => c === 'hevc' || c === 'h264');
+            if (!chosen.includes('hevc')) chosen.unshift('hevc');
+          } else if (pref === 'av1') {
+            chosen = nativeEncs.slice();
+            if (!chosen.includes('av1')) chosen.unshift('av1');
+          }
+          if (chosen.length === 0) chosen = ['h264'];
+          primaryCodec = chosen[0];
+          encoders = chosen.concat(['synthetic']);
+        }
+
         try {
           confirmBtn.disabled = true;
           await api.StartLiveStream({
@@ -870,8 +960,8 @@
             source_id: src.id,
             source_kind: src.kind,
             source_pid: Number(src.pid) || 0,
-            codec: useNativeH264 ? 'h264' : 'synthetic',
-            encoders: useNativeH264 ? ['h264', 'synthetic'] : ['synthetic'],
+            codec: primaryCodec,
+            encoders: encoders,
             width: selectedPreset.width,
             height: selectedPreset.height,
             fps: selectedPreset.fps,
@@ -881,7 +971,11 @@
             force_takeover: forceTakeover,
           });
           closeStartModal();
-          showToastMsg(useNativeH264 ? '已开启原生硬件编码游戏直播（P2P 2 层接力树）' : '已开启房间游戏直播（P2P 2 层接力树）');
+          showToastMsg(
+            useNative
+              ? `已开启原生硬件编码直播（${codecLabel(primaryCodec)} · P2P 2 层接力树）`
+              : '已开启房间游戏直播（P2P 2 层接力树）',
+          );
         } catch (err) {
           showToastMsg('开启直播失败：' + (err && err.message ? err.message : String(err)));
         } finally {

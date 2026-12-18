@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !(windows || (darwin && cgo))
 
 package stream
 
@@ -9,8 +9,8 @@ import (
 )
 
 // ListCaptureTargets returns available capture sources on the current platform.
-// Stage 2 delivers native display/window capture on Windows; macOS (Stage 3) and Linux (Stage 4)
-// currently expose the Stage 1 synthetic live stream source.
+// Stage 2 delivers native display/window capture on Windows; Stage 3 delivers native
+// ScreenCaptureKit + VideoToolbox on macOS (CGo builds); Linux native capture arrives in Stage 4.
 func ListCaptureTargets() []CaptureTarget {
 	return []CaptureTarget{SyntheticCaptureTarget()}
 }
@@ -22,7 +22,7 @@ func DetectPlatformCapabilities() PlatformCapabilities {
 		NativeCapture:        false,
 		ProcessAudioLoopback: false,
 		HardwareEncoders:     []protocol.StreamCodec{protocol.StreamCodecSynthetic},
-		EncoderLabel:         "Stage-1 仿真测试源（原生采集将于 Stage 3/4 接入）",
+		EncoderLabel:         "Stage-1 仿真测试源（Linux 原生采集将于 Stage 4 接入）",
 	}
 }
 

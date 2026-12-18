@@ -626,6 +626,11 @@ func (e *Engine) applyTopologyLocked(topo protocol.StreamTopologyEvent, detached
 		if streamChanged || e.broadcasterPacer == nil {
 			e.startBroadcasterLocked(detached)
 		}
+		if topo.NegotiatedCodec != "" {
+			if cs, ok := e.source.(CodecSwitchableSource); ok {
+				cs.SetCodec(topo.NegotiatedCodec)
+			}
+		}
 		if e.abr != nil {
 			e.abr.SyncChildren(childIDs)
 			target := e.abr.SetUploadBudgetAndFanout(e.uploadBudgetMbps, max(1, len(pacerChildren)))
@@ -709,6 +714,9 @@ func (e *Engine) startBroadcasterLocked(detached *detachedPipelines) {
 		title = info.Title
 		codec = info.Codec
 		audioEnabled = info.AudioEnabled
+	}
+	if e.topology != nil && e.topology.NegotiatedCodec != "" {
+		codec = e.topology.NegotiatedCodec
 	}
 	req.Title = title
 	req.Codec = codec

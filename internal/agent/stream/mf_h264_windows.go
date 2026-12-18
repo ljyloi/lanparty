@@ -11,6 +11,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/ljyloi/lanparty/pkg/protocol"
 	"golang.org/x/sys/windows"
 )
 
@@ -50,6 +51,8 @@ const (
 	eAVEncH264VProfileMain      = 77
 	eAVEncH264VProfileHigh      = 100
 	eAVEncH264VLevel41          = 41
+	eAVEncH265VProfileMain4208  = 1
+	eAVEncH265VLevel41          = 123
 )
 
 type mftRegisterTypeInfo struct {
@@ -84,6 +87,8 @@ var (
 	mfMediaTypeVideo        = windows.GUID{Data1: 0x73646976, Data2: 0x0000, Data3: 0x0010, Data4: [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
 	mfVideoFormatNV12       = windows.GUID{Data1: 0x3231564e, Data2: 0x0000, Data3: 0x0010, Data4: [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
 	mfVideoFormatH264       = windows.GUID{Data1: 0x34363248, Data2: 0x0000, Data3: 0x0010, Data4: [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
+	mfVideoFormatHEVC       = windows.GUID{Data1: 0x43564548, Data2: 0x0000, Data3: 0x0010, Data4: [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
+	mfVideoFormatAV1        = windows.GUID{Data1: 0x31305641, Data2: 0x0000, Data3: 0x0010, Data4: [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
 
 	mfMTMajorType             = windows.GUID{Data1: 0x48eba18e, Data2: 0xf8c9, Data3: 0x4687, Data4: [8]byte{0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f}}
 	mfMTSubtype               = windows.GUID{Data1: 0xf7e34c9a, Data2: 0x42e8, Data3: 0x4714, Data4: [8]byte{0xb7, 0x4b, 0xcb, 0x29, 0xd7, 0x2c, 0x35, 0xe5}}
@@ -211,30 +216,66 @@ func codecAPISetBool(codecAPI uintptr, key *windows.GUID, val bool) {
 	comVtblCall(codecAPI, 9, uintptr(unsafe.Pointer(key)), uintptr(unsafe.Pointer(&v)))
 }
 
-// probeWindowsH264EncoderName discovers the best available Windows Media Foundation H.264 MFT
-// (Hardware NVENC/QSV/AMF preferred, falling back to Microsoft built-in H.264 MFT).
-func probeWindowsH264EncoderName() (name string, isHardware bool) {
+// probeWindowsVideoEncoders discovers all available Windows Media Foundation hardware encoders
+// in preference order (AV1 > HEVC > H.264), falling back to built-in Microsoft H.264 MFT.
+func probeWindowsVideoEncoders() (codecs []protocol.StreamCodec, primaryName string, isHardware bool) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	_, _, _ = procCoInitializeEx.Call(0, coinitMultithreaded)
 	defer procCoUninitialize.Call()
 	if err := mfEnsureStartup(); err != nil {
-		return "", false
+		return []protocol.StreamCodec{protocol.StreamCodecH264, protocol.StreamCodecSynthetic}, "", false
 	}
 	defer mfReleaseStartup()
 
 	inInfo := mftRegisterTypeInfo{GuidMajorType: mfMediaTypeVideo, GuidSubtype: mfVideoFormatNV12}
-	outInfo := mftRegisterTypeInfo{GuidMajorType: mfMediaTypeVideo, GuidSubtype: mfVideoFormatH264}
+	// Match strictly GPU hardware MFTs (NVENC/QSV/AMF) so software Store extensions (e.g. SW AV1) are never reported as HW.
+	hwFlags := uint32(mftEnumFlagHardware | mftEnumFlagSortAndFilter)
 
-	// Try Hardware MFTs first.
-	if n := firstMFTName(mftEnumFlagHardware|mftEnumFlagAsyncMFT|mftEnumFlagSyncMFT|mftEnumFlagSortAndFilter, &inInfo, &outInfo); n != "" {
-		return n, true
+	candidates := []struct {
+		codec   protocol.StreamCodec
+		subtype windows.GUID
+	}{
+		{protocol.StreamCodecAV1, mfVideoFormatAV1},
+		{protocol.StreamCodecHEVC, mfVideoFormatHEVC},
+		{protocol.StreamCodecH264, mfVideoFormatH264},
 	}
-	// Fallback: Sync Software H.264 MFT built into Windows.
-	if n := firstMFTName(mftEnumFlagSyncMFT|mftEnumFlagSortAndFilter, &inInfo, &outInfo); n != "" {
-		return n, false
+
+	var foundH264 bool
+	for _, c := range candidates {
+		outInfo := mftRegisterTypeInfo{GuidMajorType: mfMediaTypeVideo, GuidSubtype: c.subtype}
+		if n := firstMFTName(hwFlags, &inInfo, &outInfo); n != "" {
+			codecs = append(codecs, c.codec)
+			if primaryName == "" {
+				primaryName = n
+				isHardware = true
+			}
+			if c.codec == protocol.StreamCodecH264 {
+				foundH264 = true
+			}
+		}
 	}
-	return "", false
+
+	if !foundH264 {
+		outH264 := mftRegisterTypeInfo{GuidMajorType: mfMediaTypeVideo, GuidSubtype: mfVideoFormatH264}
+		if n := firstMFTName(mftEnumFlagSyncMFT|mftEnumFlagSortAndFilter, &inInfo, &outH264); n != "" && primaryName == "" {
+			primaryName = n
+		}
+		codecs = append(codecs, protocol.StreamCodecH264)
+	}
+	codecs = append(codecs, protocol.StreamCodecSynthetic)
+	return codecs, primaryName, isHardware
+}
+
+func mfSubtypeForCodec(codec protocol.StreamCodec) windows.GUID {
+	switch codec {
+	case protocol.StreamCodecAV1:
+		return mfVideoFormatAV1
+	case protocol.StreamCodecHEVC:
+		return mfVideoFormatHEVC
+	default:
+		return mfVideoFormatH264
+	}
 }
 
 func firstMFTName(flags uint32, inInfo, outInfo *mftRegisterTypeInfo) string {
@@ -260,10 +301,12 @@ func firstMFTName(flags uint32, inInfo, outInfo *mftRegisterTypeInfo) string {
 	return name
 }
 
-// winMFH264Encoder wraps a Windows Media Foundation H.264 IMFTransform encoder (Hardware NVENC/QSV/AMF
-// preferred, Microsoft H.264 MFT fallback) with zero-B-frame low-latency CBR & hot bitrate changes.
+// winMFH264Encoder wraps a Windows Media Foundation IMFTransform video encoder supporting
+// AV1, HEVC (H.265), and H.264 (Hardware NVENC/QSV/AMF preferred, Microsoft H.264 MFT fallback)
+// with zero-B-frame low-latency CBR and hot bitrate updates.
 type winMFH264Encoder struct {
 	mu               sync.Mutex
+	codec            protocol.StreamCodec
 	mft              uintptr
 	codecAPI         uintptr
 	eventGen         uintptr
@@ -279,13 +322,17 @@ type winMFH264Encoder struct {
 	pendingInputReqs int
 	closed           bool
 	paramCache       H264ParamCache
+	hevcCache        HEVCParamCache
 }
 
-func newWinMFH264Encoder(width, height, fps, bitrateKbps int) (*winMFH264Encoder, error) {
+func newWinMFVideoEncoder(codec protocol.StreamCodec, width, height, fps, bitrateKbps int) (*winMFH264Encoder, error) {
+	if codec != protocol.StreamCodecAV1 && codec != protocol.StreamCodecHEVC {
+		codec = protocol.StreamCodecH264
+	}
 	width &= ^1
 	height &= ^1
 	if width < 64 || height < 64 {
-		return nil, errors.New("invalid H.264 encoder dimensions")
+		return nil, errors.New("invalid video encoder dimensions")
 	}
 	if fps <= 0 {
 		fps = 30
@@ -298,12 +345,18 @@ func newWinMFH264Encoder(width, height, fps, bitrateKbps int) (*winMFH264Encoder
 	}
 
 	inInfo := mftRegisterTypeInfo{GuidMajorType: mfMediaTypeVideo, GuidSubtype: mfVideoFormatNV12}
-	outInfo := mftRegisterTypeInfo{GuidMajorType: mfMediaTypeVideo, GuidSubtype: mfVideoFormatH264}
+	hwFlags := uint32(mftEnumFlagHardware | mftEnumFlagSortAndFilter)
 
-	// Try Hardware encoders first (NVENC / QuickSync / AMF), then fallback to built-in Sync H.264 MFT.
-	enc, err := openMFH264WithFlags(mftEnumFlagHardware|mftEnumFlagAsyncMFT|mftEnumFlagSyncMFT|mftEnumFlagSortAndFilter, true, &inInfo, &outInfo, width, height, fps, bitrateKbps)
+	// Try requested codec on hardware MFT first; if AV1/HEVC hardware fails, degrade cleanly to H.264.
+	outInfo := mftRegisterTypeInfo{GuidMajorType: mfMediaTypeVideo, GuidSubtype: mfSubtypeForCodec(codec)}
+	enc, err := openMFVideoWithFlags(codec, hwFlags, true, &inInfo, &outInfo, width, height, fps, bitrateKbps)
+	if err != nil && codec != protocol.StreamCodecH264 {
+		h264Out := mftRegisterTypeInfo{GuidMajorType: mfMediaTypeVideo, GuidSubtype: mfVideoFormatH264}
+		enc, err = openMFVideoWithFlags(protocol.StreamCodecH264, hwFlags, true, &inInfo, &h264Out, width, height, fps, bitrateKbps)
+	}
 	if err != nil {
-		enc, err = openMFH264WithFlags(mftEnumFlagSyncMFT|mftEnumFlagSortAndFilter, false, &inInfo, &outInfo, width, height, fps, bitrateKbps)
+		h264Out := mftRegisterTypeInfo{GuidMajorType: mfMediaTypeVideo, GuidSubtype: mfVideoFormatH264}
+		enc, err = openMFVideoWithFlags(protocol.StreamCodecH264, mftEnumFlagSyncMFT|mftEnumFlagSortAndFilter, false, &inInfo, &h264Out, width, height, fps, bitrateKbps)
 	}
 	if err != nil {
 		mfReleaseStartup()
@@ -312,7 +365,7 @@ func newWinMFH264Encoder(width, height, fps, bitrateKbps int) (*winMFH264Encoder
 	return enc, nil
 }
 
-func openMFH264WithFlags(flags uint32, hw bool, inInfo, outInfo *mftRegisterTypeInfo, width, height, fps, bitrateKbps int) (*winMFH264Encoder, error) {
+func openMFVideoWithFlags(codec protocol.StreamCodec, flags uint32, hw bool, inInfo, outInfo *mftRegisterTypeInfo, width, height, fps, bitrateKbps int) (*winMFH264Encoder, error) {
 	var ppActivate uintptr
 	var count uint32
 	hr, _, _ := procMFTEnumEx.Call(
@@ -324,7 +377,7 @@ func openMFH264WithFlags(flags uint32, hw bool, inInfo, outInfo *mftRegisterType
 		uintptr(unsafe.Pointer(&count)),
 	)
 	if int32(hr) < 0 || count == 0 || ppActivate == 0 {
-		return nil, fmt.Errorf("MFTEnumEx found no H.264 encoder (flags=0x%x hr=0x%08x)", flags, uint32(hr))
+		return nil, fmt.Errorf("MFTEnumEx found no %s encoder (flags=0x%x hr=0x%08x)", codec, flags, uint32(hr))
 	}
 	activates := unsafe.Slice((*uintptr)(cPtr(ppActivate)), count)
 	defer func() {
@@ -343,21 +396,21 @@ func openMFH264WithFlags(flags uint32, hw bool, inInfo, outInfo *mftRegisterType
 			lastErr = fmt.Errorf("ActivateObject(%s) failed: 0x%08x", name, uint32(hrAct))
 			continue
 		}
-		enc, err := configureMFH264Transform(mft, name, hw, width, height, fps, bitrateKbps)
+		enc, err := configureMFVideoTransform(codec, mft, name, hw, width, height, fps, bitrateKbps)
 		if err != nil {
 			comRelease(mft)
-			lastErr = fmt.Errorf("configure(%s): %w", name, err)
+			lastErr = fmt.Errorf("configure(%s/%s): %w", codec, name, err)
 			continue
 		}
 		return enc, nil
 	}
 	if lastErr == nil {
-		lastErr = errors.New("no usable Media Foundation H.264 encoder")
+		lastErr = fmt.Errorf("no usable Media Foundation %s encoder", codec)
 	}
 	return nil, lastErr
 }
 
-func configureMFH264Transform(mft uintptr, name string, hw bool, width, height, fps, bitrateKbps int) (*winMFH264Encoder, error) {
+func configureMFVideoTransform(codec protocol.StreamCodec, mft uintptr, name string, hw bool, width, height, fps, bitrateKbps int) (*winMFH264Encoder, error) {
 	// Check if this is an Async Hardware MFT and unlock it if required.
 	isAsync := false
 	var attr uintptr
@@ -379,7 +432,7 @@ func configureMFH264Transform(mft uintptr, name string, hw bool, width, height, 
 	}
 
 	codecAPI, _ := comQueryInterface(mft, &iidICodecAPI)
-	// Configure Output Media Type (H.264) FIRST (required by Media Foundation encoders).
+	// Configure Output Media Type (AV1/HEVC/H.264) FIRST (required by Media Foundation encoders).
 	var outType uintptr
 	if hr, _, _ := procMFCreateMediaType.Call(uintptr(unsafe.Pointer(&outType))); int32(hr) < 0 || outType == 0 {
 		comRelease(codecAPI)
@@ -388,20 +441,27 @@ func configureMFH264Transform(mft uintptr, name string, hw bool, width, height, 
 	}
 	defer comRelease(outType)
 
+	sub := mfSubtypeForCodec(codec)
 	_ = mfAttrSetGUID(outType, &mfMTMajorType, &mfMediaTypeVideo)
-	_ = mfAttrSetGUID(outType, &mfMTSubtype, &mfVideoFormatH264)
+	_ = mfAttrSetGUID(outType, &mfMTSubtype, &sub)
 	_ = mfAttrSetUINT32(outType, &mfMTAvgBitrate, uint32(bitrateKbps*1000))
 	_ = mfAttrSetUINT32(outType, &mfMTInterlaceMode, 2) // Progressive
 	_ = mfAttrSetUINT64(outType, &mfMTFrameSize, packUint64HiLo(uint32(width), uint32(height)))
 	_ = mfAttrSetUINT64(outType, &mfMTFrameRate, packUint64HiLo(uint32(fps), 1))
 	_ = mfAttrSetUINT64(outType, &mfMTPixelAspectRatio, packUint64HiLo(1, 1))
-	_ = mfAttrSetUINT32(outType, &mfMTMPEG2Profile, eAVEncH264VProfileMain)
-	_ = mfAttrSetUINT32(outType, &mfMTMPEG2Level, eAVEncH264VLevel41)
+	switch codec {
+	case protocol.StreamCodecH264:
+		_ = mfAttrSetUINT32(outType, &mfMTMPEG2Profile, eAVEncH264VProfileMain)
+		_ = mfAttrSetUINT32(outType, &mfMTMPEG2Level, eAVEncH264VLevel41)
+	case protocol.StreamCodecHEVC:
+		_ = mfAttrSetUINT32(outType, &mfMTMPEG2Profile, eAVEncH265VProfileMain4208)
+		_ = mfAttrSetUINT32(outType, &mfMTMPEG2Level, eAVEncH265VLevel41)
+	}
 
 	if hr := comVtblCall(mft, 16, 0, outType, 0); int32(hr) < 0 {
 		comRelease(codecAPI)
 		comRelease(eventGen)
-		return nil, fmt.Errorf("SetOutputType(H264) failed: 0x%08x", uint32(hr))
+		return nil, fmt.Errorf("SetOutputType(%s) failed: 0x%08x", codec, uint32(hr))
 	}
 
 	// Configure Input Media Type (NV12) with explicit stride, sample size, and square PAR (required by QSV/AMF).
@@ -453,6 +513,7 @@ func configureMFH264Transform(mft uintptr, name string, hw bool, width, height, 
 	_ = comVtblCall(mft, 23, mftMessageNotifyStartStream, 0)
 
 	return &winMFH264Encoder{
+		codec:       codec,
 		mft:         mft,
 		codecAPI:    codecAPI,
 		eventGen:    eventGen,
@@ -625,8 +686,16 @@ func (e *winMFH264Encoder) drainOutputLocked() ([]byte, bool, error) {
 	if err != nil || len(raw) == 0 {
 		return nil, false, err
 	}
-	norm, isIDR := e.paramCache.ProcessAccessUnit(raw)
-	return norm, isIDR, nil
+	switch e.codec {
+	case protocol.StreamCodecHEVC:
+		norm, isKey := e.hevcCache.ProcessAccessUnit(raw)
+		return norm, isKey, nil
+	case protocol.StreamCodecAV1:
+		return raw, IsAV1Keyframe(raw), nil
+	default:
+		norm, isIDR := e.paramCache.ProcessAccessUnit(raw)
+		return norm, isIDR, nil
+	}
 }
 
 func createMFSampleFromBytes(data []byte, sampleTimeHNS, durationHNS int64) (uintptr, error) {

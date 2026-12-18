@@ -992,9 +992,16 @@
           </select>
         </div>
         <div class="field">
-          <label>传输与解码策略</label>
-          <div id="streamCodecCapabilityHint" class="stream-cap-pill">正在探测本机硬件解码能力...</div>
+          <label for="streamCodecSelect">硬件编码偏好</label>
+          <select id="streamCodecSelect">
+            <option value="auto" selected>自动协商（AV1 / HEVC / H.264）</option>
+            <option value="h264">仅 H.264（最高兼容）</option>
+          </select>
         </div>
+      </div>
+      <div class="field">
+        <label>观众端解码能力探测</label>
+        <div id="streamCodecCapabilityHint" class="stream-cap-pill">正在探测本机硬件解码能力...</div>
       </div>
       <label id="streamForceTakeoverWrap" class="inline-check" style="margin-top: 4px;" hidden>
         <input id="streamForceTakeoverCheck" type="checkbox">
