@@ -41,7 +41,9 @@ type EngineConfig struct {
 	DirectEnsurer     DirectEnsurer
 	BulkDroppedFn     func() uint64
 	SourceFactory     func(req protocol.StreamStartRequest, target ABRTarget) FrameSource
+	AudioFactory      func(req protocol.StreamStartRequest) AudioSource
 	OnFrame           func(frame DecodedFrame)
+	OnAudio           func(audio DecodedAudio)
 	OnStateChange     func(snap TelemetrySnapshot)
 	PacerInterval     time.Duration
 	WatchdogInterval  time.Duration
@@ -108,6 +110,7 @@ type Engine struct {
 	watchingDesired  bool
 	hwDecoders       []protocol.StreamCodec
 	swDecoders       []protocol.StreamCodec
+	lastStartReq     protocol.StreamStartRequest
 
 	roomStream       *protocol.StreamInfo
 	topology         *protocol.StreamTopologyEvent
@@ -132,10 +135,12 @@ type Engine struct {
 
 	// Broadcaster pipeline.
 	source            FrameSource
+	audioSource       AudioSource
 	abr               *ABRController
 	broadcasterPacer  *InterleavedPacer
 	broadcasterCache  *RetransmitCache
 	seqCounter        atomic.Uint32
+	audioSeqCounter   atomic.Uint32
 	broadcasterTarget ABRTarget
 
 	// Viewer + Depth-1 Relay pipeline.
@@ -303,6 +308,7 @@ func (e *Engine) StartBroadcast(req protocol.StreamStartRequest) error {
 	if req.BitrateKbps <= 0 {
 		req.BitrateKbps = 3000
 	}
+	e.lastStartReq = req
 	e.mu.Unlock()
 
 	if sendSig == nil {
@@ -389,7 +395,7 @@ func (e *Engine) LeaveWatch(reason string) error {
 	}
 	e.mu.Unlock()
 
-	stopDetached(nil, oldRelayPacer)
+	stopDetached(nil, nil, oldRelayPacer)
 	e.notifyState()
 
 	if sendSig != nil && streamID != "" {
@@ -419,7 +425,7 @@ func (e *Engine) SetWindowVisible(visible bool) {
 			oldRelayPacer := e.detachViewerLocked()
 			e.mu.Unlock()
 
-			stopDetached(nil, oldRelayPacer)
+			stopDetached(nil, nil, oldRelayPacer)
 			if sendSig != nil {
 				_ = sendSig(protocol.MsgStreamUnsubscribe, protocol.StreamUnsubscribeRequest{
 					StreamID: streamID,
@@ -446,8 +452,9 @@ func (e *Engine) SetWindowVisible(visible bool) {
 }
 
 type detachedPipelines struct {
-	src    FrameSource
-	pacers []*InterleavedPacer
+	src      FrameSource
+	audioSrc AudioSource
+	pacers   []*InterleavedPacer
 }
 
 func (d *detachedPipelines) add(src FrameSource, p *InterleavedPacer) {
@@ -459,9 +466,18 @@ func (d *detachedPipelines) add(src FrameSource, p *InterleavedPacer) {
 	}
 }
 
-func stopDetached(src FrameSource, pacers ...*InterleavedPacer) {
+func (d *detachedPipelines) addAudio(a AudioSource) {
+	if a != nil {
+		d.audioSrc = a
+	}
+}
+
+func stopDetached(src FrameSource, audioSrc AudioSource, pacers ...*InterleavedPacer) {
 	if src != nil {
 		src.Close()
+	}
+	if audioSrc != nil {
+		audioSrc.Close()
 	}
 	for _, p := range pacers {
 		if p != nil {
@@ -486,7 +502,9 @@ func (e *Engine) ApplyStreamSync(evt protocol.StreamSyncEvent) {
 		e.activeStreamHash = 0
 		e.watchingDesired = false
 		e.pausedByBg = false
-		detached.add(e.detachBroadcasterLocked())
+		s, a, p := e.detachBroadcasterLocked()
+		detached.add(s, p)
+		detached.addAudio(a)
 		detached.add(nil, e.detachViewerLocked())
 		e.mode = "idle"
 		e.depth = 0
@@ -498,7 +516,7 @@ func (e *Engine) ApplyStreamSync(evt protocol.StreamSyncEvent) {
 		e.mu.Unlock()
 
 		e.clearBlockedPeers()
-		stopDetached(detached.src, detached.pacers...)
+		stopDetached(detached.src, detached.audioSrc, detached.pacers...)
 		e.notifyState()
 		return
 	}
@@ -510,7 +528,7 @@ func (e *Engine) ApplyStreamSync(evt protocol.StreamSyncEvent) {
 	}
 	e.mu.Unlock()
 
-	stopDetached(detached.src, detached.pacers...)
+	stopDetached(detached.src, detached.audioSrc, detached.pacers...)
 	e.notifyState()
 }
 
@@ -523,20 +541,22 @@ func (e *Engine) ApplyTopology(topo protocol.StreamTopologyEvent) {
 		return
 	}
 	if !topo.Active {
-		detached.add(e.detachBroadcasterLocked())
+		s, a, p := e.detachBroadcasterLocked()
+		detached.add(s, p)
+		detached.addAudio(a)
 		detached.add(nil, e.detachViewerLocked())
 		e.mode = "idle"
 		e.topology = nil
 		e.mu.Unlock()
 
-		stopDetached(detached.src, detached.pacers...)
+		stopDetached(detached.src, detached.audioSrc, detached.pacers...)
 		e.notifyState()
 		return
 	}
 	e.applyTopologyLocked(topo, &detached)
 	e.mu.Unlock()
 
-	stopDetached(detached.src, detached.pacers...)
+	stopDetached(detached.src, detached.audioSrc, detached.pacers...)
 	e.notifyState()
 }
 
@@ -562,7 +582,9 @@ func (e *Engine) applyTopologyLocked(topo protocol.StreamTopologyEvent, detached
 
 	if myEdge == nil {
 		// We are in the room, a stream is live, and we are neither broadcasting nor subscribed.
-		detached.add(e.detachBroadcasterLocked())
+		s, a, p := e.detachBroadcasterLocked()
+		detached.add(s, p)
+		detached.addAudio(a)
 		detached.add(nil, e.detachViewerLocked())
 		e.mode = "idle"
 		e.depth = 0
@@ -622,7 +644,9 @@ func (e *Engine) applyTopologyLocked(topo protocol.StreamTopologyEvent, detached
 	}
 
 	// We are a Viewer (Depth-1 Relay or Depth-2 Leaf).
-	detached.add(e.detachBroadcasterLocked())
+	s, a, p := e.detachBroadcasterLocked()
+	detached.add(s, p)
+	detached.addAudio(a)
 	if len(pacerChildren) > 0 && e.allowRelay {
 		e.mode = "relaying"
 	} else {
@@ -667,12 +691,16 @@ func (e *Engine) maybeEnsureDirectEdgeLocked(remotePeerID uint64) {
 }
 
 func (e *Engine) startBroadcasterLocked(detached *detachedPipelines) {
-	detached.add(e.detachBroadcasterLocked())
+	oldS, oldA, oldP := e.detachBroadcasterLocked()
+	detached.add(oldS, oldP)
+	detached.addAudio(oldA)
 
 	info := e.roomStream
+	req := e.lastStartReq
 	reqW, reqH, reqFPS, reqBr := 1280, 720, 30, 3000
 	title := "LANParty Live"
 	codec := protocol.StreamCodecSynthetic
+	audioEnabled := req.AudioEnabled
 	if info != nil {
 		reqW = info.Width
 		reqH = info.Height
@@ -680,7 +708,15 @@ func (e *Engine) startBroadcasterLocked(detached *detachedPipelines) {
 		reqBr = info.BitrateKbps
 		title = info.Title
 		codec = info.Codec
+		audioEnabled = info.AudioEnabled
 	}
+	req.Title = title
+	req.Codec = codec
+	req.Width = reqW
+	req.Height = reqH
+	req.FPS = reqFPS
+	req.BitrateKbps = reqBr
+	req.AudioEnabled = audioEnabled
 
 	e.abr = NewABRController(ABRConfig{
 		RequestedWidth:   reqW,
@@ -694,37 +730,53 @@ func (e *Engine) startBroadcasterLocked(detached *detachedPipelines) {
 	e.broadcasterPacer = NewInterleavedPacer(e.sendUDPToPeer, e.cfg.PacerInterval, e.broadcasterTarget.BitrateKbps)
 	e.broadcasterPacer.Start()
 
-	var src FrameSource
+	var (
+		src      FrameSource
+		audioSrc AudioSource
+	)
 	if e.cfg.SourceFactory != nil {
-		src = e.cfg.SourceFactory(protocol.StreamStartRequest{
-			Title:       title,
-			Codec:       codec,
-			Width:       reqW,
-			Height:      reqH,
-			FPS:         reqFPS,
-			BitrateKbps: reqBr,
-		}, e.broadcasterTarget)
+		src = e.cfg.SourceFactory(req, e.broadcasterTarget)
+		if e.cfg.AudioFactory != nil && audioEnabled {
+			audioSrc = e.cfg.AudioFactory(req)
+		}
+	} else {
+		platReq := req
+		if e.cfg.AudioFactory != nil {
+			platReq.AudioEnabled = false
+		}
+		src, audioSrc = NewPlatformSources(platReq, e.broadcasterTarget)
+		if e.cfg.AudioFactory != nil && audioEnabled {
+			audioSrc = e.cfg.AudioFactory(req)
+		}
 	}
 	if src == nil {
 		src = NewSyntheticSource(title, e.broadcasterTarget)
 	}
 	e.source = src
+	e.audioSource = audioSrc
 
 	streamID := e.activeStreamID
 	streamHash := e.activeStreamHash
 	_ = src.Start(e.ctx, func(frame EncodedFrame) {
 		e.onBroadcasterEncodedFrame(streamID, streamHash, frame)
 	})
+	if audioSrc != nil {
+		_ = audioSrc.Start(e.ctx, func(af AudioFrame) {
+			e.onBroadcasterAudioFrame(streamHash, af)
+		})
+	}
 }
 
-func (e *Engine) detachBroadcasterLocked() (FrameSource, *InterleavedPacer) {
+func (e *Engine) detachBroadcasterLocked() (FrameSource, AudioSource, *InterleavedPacer) {
 	src := e.source
+	audioSrc := e.audioSource
 	pacer := e.broadcasterPacer
 	e.source = nil
+	e.audioSource = nil
 	e.broadcasterPacer = nil
 	e.broadcasterCache = nil
 	e.abr = nil
-	return src, pacer
+	return src, audioSrc, pacer
 }
 
 func (e *Engine) startViewerLocked(parentPeerID uint64, hopDepth uint8, detached *detachedPipelines) {
@@ -762,6 +814,11 @@ func (e *Engine) startViewerLocked(parentPeerID uint64, hopDepth uint8, detached
 				e.cfg.OnFrame(frame)
 			}
 		},
+		OnAudio: func(audio DecodedAudio) {
+			if e.cfg.OnAudio != nil {
+				e.cfg.OnAudio(audio)
+			}
+		},
 		OnParentSilence: func(silentParent uint64) {
 			e.onParentSilence(streamID, silentParent)
 		},
@@ -777,6 +834,35 @@ func (e *Engine) detachViewerLocked() *InterleavedPacer {
 	e.relay = nil
 	e.receiver = nil
 	return pacer
+}
+
+func (e *Engine) onBroadcasterAudioFrame(streamHash uint32, af AudioFrame) {
+	if len(af.Payload) == 0 || len(af.Payload) > MaxFragmentPayload {
+		return
+	}
+	e.mu.Lock()
+	pacer := e.broadcasterPacer
+	activeHash := e.activeStreamHash
+	e.mu.Unlock()
+	if pacer == nil || activeHash != streamHash {
+		return
+	}
+	var buf [MaxPacketSize]byte
+	hdr := PacketHeader{
+		SubType:     PacketAudio,
+		Flags:       FlagKeyframe, // preserve game audio even when a lagging viewer is in video keyframe-only mode
+		StreamHash:  streamHash,
+		Seq:         e.audioSeqCounter.Add(1),
+		TimestampUs: af.TimestampUs,
+		FragIdx:     0,
+		FragCnt:     1,
+		PayloadLen:  uint16(len(af.Payload)),
+	}
+	pkt, err := EncodePacket(buf[:0], hdr, af.Payload)
+	if err != nil {
+		return
+	}
+	pacer.EnqueueAll(pkt, true)
 }
 
 func (e *Engine) onBroadcasterEncodedFrame(streamID string, streamHash uint32, frame EncodedFrame) {
@@ -1317,11 +1403,13 @@ func (e *Engine) Close() {
 		return
 	}
 	e.closed = true
-	detached.add(e.detachBroadcasterLocked())
+	s, a, p := e.detachBroadcasterLocked()
+	detached.add(s, p)
+	detached.addAudio(a)
 	detached.add(nil, e.detachViewerLocked())
 	e.mu.Unlock()
 
-	stopDetached(detached.src, detached.pacers...)
+	stopDetached(detached.src, detached.audioSrc, detached.pacers...)
 	e.cancel()
 	_ = e.conn.Close()
 	e.wg.Wait()

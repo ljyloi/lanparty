@@ -652,6 +652,9 @@ type StreamStartRequest struct {
 	StreamPort       uint16        `json:"stream_port,omitempty"`
 	AudioEnabled     bool          `json:"audio_enabled,omitempty"`
 	ForceTakeover    bool          `json:"force_takeover,omitempty"`
+	SourceID         string        `json:"source_id,omitempty"`
+	SourceKind       string        `json:"source_kind,omitempty"`
+	SourcePID        uint32        `json:"source_pid,omitempty"`
 }
 
 // StreamStopRequest stops the room's active stream (allowed for the broadcaster or room host).

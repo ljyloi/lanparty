@@ -73,7 +73,11 @@ func (r *CutThroughRelay) OnMediaPacket(hdr PacketHeader, raw []byte, now time.T
 	if len(raw) == 0 {
 		return
 	}
-	r.cache.Put(hdr.Seq, raw, now)
+	// Only cache PacketVideo for hop-by-hop NACK recovery; PacketAudio uses an independent
+	// sequence space and self-contained 20ms frames that are never NACKed.
+	if hdr.SubType == PacketVideo {
+		r.cache.Put(hdr.Seq, raw, now)
+	}
 
 	r.mu.Lock()
 	allow := r.allowRelay

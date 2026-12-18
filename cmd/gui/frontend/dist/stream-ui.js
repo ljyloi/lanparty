@@ -18,7 +18,21 @@
   let probedCodecs = { hw: ['h264'], sw: ['h264'] };
   let webDecoder = null;
   let webDecoderCodec = '';
+  let waitingForKeyframe = true;
+  let preferSoftwareDecode = false;
   let canvasCtx = null;
+
+  // Stage 2 capture source & platform capabilities state.
+  let platformCaps = null;
+  let captureSources = [];
+  let selectedSource = null;
+
+  // Stage 2 low-latency WebAudio stereo game-audio playback state.
+  let audioCtx = null;
+  let audioGain = null;
+  let audioMuted = false;
+  let audioVolume = 0.85;
+  let nextAudioTime = 0;
 
   function appApi() {
     return (window.go && window.go.main && window.go.main.App) || null;
@@ -53,24 +67,22 @@
     const tests = [
       { id: 'av1', codec: 'av01.0.04M.08' },
       { id: 'hevc', codec: 'hvc1.1.6.L93.B0' },
-      { id: 'h264', codec: 'avc1.640028' },
+      { id: 'h264', codec: 'avc1.4D0029', avc: { format: 'annexb' } },
     ];
     if (typeof window.VideoDecoder === 'function' && typeof window.VideoDecoder.isConfigSupported === 'function') {
       for (const item of tests) {
+        const base = { codec: item.codec, optimizeForLatency: true };
+        if (item.avc) base.avc = item.avc;
         try {
-          const hwRes = await window.VideoDecoder.isConfigSupported({
-            codec: item.codec,
-            hardwareAcceleration: 'prefer-hardware',
-            optimizeForLatency: true,
-          });
+          const hwRes = await window.VideoDecoder.isConfigSupported(
+            Object.assign({}, base, { hardwareAcceleration: 'prefer-hardware' })
+          );
           if (hwRes && hwRes.supported) hw.push(item.id);
         } catch (_) {}
         try {
-          const swRes = await window.VideoDecoder.isConfigSupported({
-            codec: item.codec,
-            hardwareAcceleration: 'prefer-software',
-            optimizeForLatency: true,
-          });
+          const swRes = await window.VideoDecoder.isConfigSupported(
+            Object.assign({}, base, { hardwareAcceleration: 'prefer-software' })
+          );
           if (swRes && swRes.supported) sw.push(item.id);
         } catch (_) {}
       }
@@ -202,7 +214,7 @@
 
   function decodeWebCodecsFrame(codecId, isKey, tsUs, payload) {
     if (typeof window.VideoDecoder !== 'function') return;
-    const codecMap = { 1: 'avc1.640028', 2: 'hvc1.1.6.L93.B0', 3: 'av01.0.04M.08' };
+    const codecMap = { 1: 'avc1.4D0029', 2: 'hvc1.1.6.L93.B0', 3: 'av01.0.04M.08' };
     const codecStr = codecMap[codecId];
     if (!codecStr) return;
 
@@ -210,7 +222,12 @@
       if (webDecoder) {
         try { webDecoder.close(); } catch (_) {}
       }
+      if (webDecoderCodec !== codecStr) {
+        preferSoftwareDecode = false;
+      }
       webDecoderCodec = codecStr;
+      waitingForKeyframe = true;
+      const tryingHardware = !preferSoftwareDecode;
       webDecoder = new window.VideoDecoder({
         output: (videoFrame) => {
           const canvas = $('streamCanvas');
@@ -225,28 +242,38 @@
           videoFrame.close();
         },
         error: () => {
-          // Allow fallback re-init on next keyframe.
+          // If hardware acceleration failed asynchronously, latch software decode fallback for the next IDR.
+          if (tryingHardware) {
+            preferSoftwareDecode = true;
+          }
           webDecoder = null;
+          waitingForKeyframe = true;
         },
       });
+      const baseCfg = {
+        codec: codecStr,
+        optimizeForLatency: true,
+      };
+      if (codecId === 1) {
+        baseCfg.avc = { format: 'annexb' };
+      }
+      const primaryAccel = preferSoftwareDecode ? 'prefer-software' : 'prefer-hardware';
       try {
-        webDecoder.configure({
-          codec: codecStr,
-          hardwareAcceleration: 'prefer-hardware',
-          optimizeForLatency: true,
-        });
+        webDecoder.configure(Object.assign({}, baseCfg, { hardwareAcceleration: primaryAccel }));
       } catch (_) {
+        preferSoftwareDecode = true;
         try {
-          webDecoder.configure({
-            codec: codecStr,
-            hardwareAcceleration: 'prefer-software',
-            optimizeForLatency: true,
-          });
+          webDecoder.configure(Object.assign({}, baseCfg, { hardwareAcceleration: 'prefer-software' }));
         } catch (_) {
           webDecoder = null;
           return;
         }
       }
+    }
+
+    if (waitingForKeyframe) {
+      if (!isKey) return;
+      waitingForKeyframe = false;
     }
 
     try {
@@ -257,15 +284,93 @@
           data: payload,
         })
       );
-    } catch (_) {}
+    } catch (_) {
+      waitingForKeyframe = true;
+    }
+  }
+
+  function ensureAudioContext(sampleRate) {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!audioCtx || audioCtx.state === 'closed') {
+      try {
+        audioCtx = new AudioCtx({ sampleRate: sampleRate || 48000, latencyHint: 'interactive' });
+      } catch (_) {
+        audioCtx = new AudioCtx();
+      }
+      audioGain = audioCtx.createGain();
+      audioGain.gain.value = audioMuted ? 0 : audioVolume;
+      audioGain.connect(audioCtx.destination);
+      nextAudioTime = 0;
+    }
+    if (audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+    return audioCtx;
+  }
+
+  function syncAudioGain() {
+    if (audioGain && audioCtx) {
+      audioGain.gain.setValueAtTime(audioMuted ? 0 : audioVolume, audioCtx.currentTime);
+    }
+    const muteBtn = $('streamAudioMuteBtn');
+    if (muteBtn) {
+      muteBtn.textContent = audioMuted || audioVolume <= 0 ? '已静音' : '声音开';
+      muteBtn.classList.toggle('btn-danger', audioMuted || audioVolume <= 0);
+    }
+    const volText = $('streamAudioVolText');
+    if (volText) {
+      volText.textContent = `${Math.round((audioMuted ? 0 : audioVolume) * 100)}%`;
+    }
+  }
+
+  function handleBinaryAudioFrame(buf) {
+    if (buf.byteLength < 12) return;
+    if (latestState && latestState.mode === 'broadcasting') return;
+    const view = new DataView(buf);
+    const channels = Math.max(1, Math.min(2, view.getUint8(1) || 2));
+    const sampleRate = view.getUint16(2, false) || 48000;
+    const totalSamples = (buf.byteLength - 8) / 2;
+    const frames = Math.floor(totalSamples / channels);
+    if (frames <= 0) return;
+
+    const ctx = ensureAudioContext(sampleRate);
+    if (!ctx || !audioGain) return;
+
+    const audioBuf = ctx.createBuffer(channels, frames, sampleRate);
+    const left = audioBuf.getChannelData(0);
+    const right = channels > 1 ? audioBuf.getChannelData(1) : null;
+    for (let i = 0; i < frames; i++) {
+      const base = 8 + i * channels * 2;
+      left[i] = view.getInt16(base, true) / 32768.0;
+      if (right) {
+        right[i] = view.getInt16(base + 2, true) / 32768.0;
+      }
+    }
+
+    const now = ctx.currentTime;
+    // Keep a tiny 40 ms jitter buffer and catch up automatically if queued audio exceeds 180 ms.
+    if (nextAudioTime < now || nextAudioTime > now + 0.18) {
+      nextAudioTime = now + 0.04;
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(audioGain);
+    src.start(nextAudioTime);
+    nextAudioTime += audioBuf.duration;
   }
 
   function handleBinaryBridgeFrame(buf) {
-    if (!(buf instanceof ArrayBuffer) || buf.byteLength < 14) return;
+    if (!(buf instanceof ArrayBuffer) || buf.byteLength < 8) return;
     const view = new DataView(buf);
-    const codecId = view.getUint8(0);
+    const firstByte = view.getUint8(0);
+    if (firstByte === 0x80) {
+      handleBinaryAudioFrame(buf);
+      return;
+    }
+    if (buf.byteLength < 14) return;
+    const codecId = firstByte;
     const flags = view.getUint8(1);
-    const frameID = view.getUint32(2, false);
     const tsUs = view.getUint32(6, false);
     const payload = new Uint8Array(buf, 10);
 
@@ -299,6 +404,13 @@
       try { webDecoder.close(); } catch (_) {}
       webDecoder = null;
       webDecoderCodec = '';
+      waitingForKeyframe = true;
+    }
+    if (audioCtx) {
+      try { audioCtx.close(); } catch (_) {}
+      audioCtx = null;
+      audioGain = null;
+      nextAudioTime = 0;
     }
   }
 
@@ -515,6 +627,7 @@
       const statNet = $('streamStatNet');
       const statCodec = $('streamStatCodec');
       const statViewers = $('streamStatViewers');
+      const audioCtrl = $('streamAudioControls');
 
       if (statRes) statRes.textContent = `${snap.width || 1280}×${snap.height || 720} · ${snap.fps || 30}fps`;
       if (statBr) {
@@ -529,12 +642,126 @@
       }
       if (statCodec) statCodec.textContent = codecLabel(snap.codec);
       if (statViewers) statViewers.textContent = `${(snap.stream && snap.stream.viewer_count) || 0} / 6`;
+      if (audioCtrl) {
+        audioCtrl.hidden = !isWatching;
+        syncAudioGain();
+      }
 
       renderTreeStrip(snap.topology, snap.local_peer_id);
       ensureMediaBridge();
     } else {
+      const audioCtrl = $('streamAudioControls');
+      if (audioCtrl) audioCtrl.hidden = true;
       stopMediaBridge();
     }
+  }
+
+  function updateAudioOptionHint() {
+    const check = $('streamAudioEnableCheck');
+    const hint = $('streamAudioHint');
+    if (!check || !hint) return;
+
+    const src = selectedSource;
+    const isNative = !!(src && src.kind !== 'synthetic' && platformCaps && platformCaps.native_capture);
+    if (!isNative) {
+      check.checked = false;
+      check.disabled = true;
+      hint.textContent = '当前选中测试画面源（或当前系统尚未接入原生抓音），不会采集本地游戏声音。';
+      return;
+    }
+
+    check.disabled = false;
+    if (src.kind === 'window' && src.pid > 0) {
+      const procLabel = src.process_name ? `「${src.process_name}」` : `PID ${src.pid}`;
+      hint.textContent = `Windows WASAPI 单进程抓音：仅采集 ${procLabel} 声音，彻底隔绝房内队友语音回声。`;
+    } else {
+      hint.textContent = '全屏显示器模式将采集系统默认播放声音（推荐优先选择具体游戏窗口以隔绝队友语音回声）。';
+    }
+  }
+
+  function renderCaptureSources() {
+    const grid = $('streamSourceGrid');
+    if (!grid) return;
+    if (!Array.isArray(captureSources) || captureSources.length === 0) {
+      grid.innerHTML = '<div class="muted" style="font-size:12px;">未检测到可用画面源，点击「刷新列表」重试。</div>';
+      updateAudioOptionHint();
+      return;
+    }
+
+    if (!selectedSource || !captureSources.some((s) => s.id === selectedSource.id)) {
+      selectedSource =
+        captureSources.find((s) => s.kind === 'window') ||
+        captureSources.find((s) => s.kind === 'monitor' && s.is_primary) ||
+        captureSources[0];
+    }
+
+    grid.innerHTML = captureSources
+      .map((src) => {
+        const active = selectedSource && selectedSource.id === src.id ? ' active' : '';
+        const kindLabel = src.kind === 'window' ? '游戏窗口' : src.kind === 'monitor' ? '显示器' : '测试源';
+        const res = src.width && src.height ? `${src.width}×${src.height}` : '';
+        const metaParts = [];
+        if (src.process_name) metaParts.push(src.process_name);
+        if (src.kind === 'window' && src.pid) metaParts.push('单进程抓音');
+        if (src.kind === 'monitor' && src.is_primary) metaParts.push('主显示器');
+        if (src.kind === 'synthetic') metaParts.push('纯 P2P 压测流');
+        return `<button class="stream-source-card${active}" type="button" role="option" aria-selected="${active ? 'true' : 'false'}" data-source-id="${esc(src.id)}">
+          <div class="stream-source-card-top">
+            <span class="stream-source-kind ${esc(src.kind)}">${esc(kindLabel)}</span>
+            <span class="mono muted" style="font-size:10.5px;">${esc(res)}</span>
+          </div>
+          <div class="stream-source-title" title="${esc(src.title)}">${esc(src.title)}</div>
+          <div class="stream-source-meta">${esc(metaParts.join(' · ') || src.id)}</div>
+        </button>`;
+      })
+      .join('');
+
+    grid.querySelectorAll('[data-source-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-source-id');
+        const found = captureSources.find((s) => s.id === id);
+        if (!found) return;
+        selectedSource = found;
+        const audioCheck = $('streamAudioEnableCheck');
+        const wasDisabled = !!(audioCheck && audioCheck.disabled);
+        if (audioCheck && wasDisabled && found.kind !== 'synthetic' && platformCaps && platformCaps.native_capture) {
+          audioCheck.checked = true;
+        }
+        renderCaptureSources();
+      });
+    });
+
+    updateAudioOptionHint();
+  }
+
+  async function refreshCaptureSources() {
+    const api = appApi();
+    const banner = $('streamPlatformBanner');
+    if (api && typeof api.StreamCapabilities === 'function') {
+      try {
+        platformCaps = await api.StreamCapabilities();
+      } catch (_) {}
+    }
+    if (banner && platformCaps) {
+      if (platformCaps.native_capture) {
+        banner.innerHTML = `<strong>${esc(platformCaps.encoder_label || '原生硬件编码就绪')}</strong> · 支持 DXGI 桌面采集、游戏窗口捕获与 48 kHz WASAPI 单进程防回声抓音（零 VPS 视频流量）。`;
+      } else {
+        banner.innerHTML = `<strong>${esc(platformCaps.encoder_label || 'Stage-1 联调源')}</strong> · 当前系统可使用测试画面验证 2 层 P2P 接力树、2ms 平滑发包与 ABR；Windows 已支持原生硬件 H.264 直播。`;
+      }
+    }
+
+    if (api && typeof api.ListStreamSources === 'function') {
+      try {
+        const list = await api.ListStreamSources();
+        if (Array.isArray(list) && list.length > 0) {
+          captureSources = list;
+        }
+      } catch (_) {}
+    }
+    if (captureSources.length === 0) {
+      captureSources = [{ id: 'synthetic', kind: 'synthetic', title: 'Stage-1 联调测试画面（无显卡依赖）', width: 1280, height: 720 }];
+    }
+    renderCaptureSources();
   }
 
   function openStartModal() {
@@ -556,6 +783,7 @@
     if (takeoverWrap) takeoverWrap.hidden = !isOtherStreaming;
     if (takeoverCheck) takeoverCheck.checked = isOtherStreaming;
     modal.hidden = false;
+    refreshCaptureSources();
   }
 
   function closeStartModal() {
@@ -572,6 +800,40 @@
 
     const cancelBtn = $('cancelStreamStartBtn');
     if (cancelBtn) cancelBtn.addEventListener('click', closeStartModal);
+
+    const refreshBtn = $('refreshStreamSourcesBtn');
+    if (refreshBtn) {
+      refreshBtn.addEventListener('click', async () => {
+        refreshBtn.disabled = true;
+        try {
+          await refreshCaptureSources();
+        } finally {
+          refreshBtn.disabled = false;
+        }
+      });
+    }
+
+    const muteBtn = $('streamAudioMuteBtn');
+    if (muteBtn) {
+      muteBtn.addEventListener('click', () => {
+        audioMuted = !audioMuted;
+        if (!audioMuted) {
+          ensureAudioContext(48000);
+        }
+        syncAudioGain();
+      });
+    }
+
+    const volSlider = $('streamAudioVolumeSlider');
+    if (volSlider) {
+      volSlider.addEventListener('input', () => {
+        audioVolume = Math.max(0, Math.min(1, Number(volSlider.value) / 100));
+        if (audioVolume > 0 && audioMuted) {
+          audioMuted = false;
+        }
+        syncAudioGain();
+      });
+    }
 
     const presetRow = $('streamPresetRow');
     if (presetRow) {
@@ -598,22 +860,28 @@
         const rawBudget = $('streamModalBudget') ? $('streamModalBudget').value : '12';
         const budget = rawBudget === '' || Number.isNaN(Number(rawBudget)) ? 12 : Number(rawBudget);
         const forceTakeover = !!($('streamForceTakeoverCheck') && $('streamForceTakeoverCheck').checked);
+        const src = selectedSource || { id: 'synthetic', kind: 'synthetic', pid: 0 };
+        const useNativeH264 = src.kind !== 'synthetic' && !!(platformCaps && platformCaps.native_capture);
+        const audioEnabled = useNativeH264 && !!($('streamAudioEnableCheck') && $('streamAudioEnableCheck').checked);
         try {
           confirmBtn.disabled = true;
           await api.StartLiveStream({
             title,
-            codec: 'synthetic',
-            encoders: ['synthetic'],
+            source_id: src.id,
+            source_kind: src.kind,
+            source_pid: Number(src.pid) || 0,
+            codec: useNativeH264 ? 'h264' : 'synthetic',
+            encoders: useNativeH264 ? ['h264', 'synthetic'] : ['synthetic'],
             width: selectedPreset.width,
             height: selectedPreset.height,
             fps: selectedPreset.fps,
             bitrate_kbps: selectedPreset.bitrate_kbps,
             upload_budget_mbps: budget,
-            audio_enabled: false,
+            audio_enabled: audioEnabled,
             force_takeover: forceTakeover,
           });
           closeStartModal();
-          showToastMsg('已开启房间游戏直播（P2P 2 层接力树）');
+          showToastMsg(useNativeH264 ? '已开启原生硬件编码游戏直播（P2P 2 层接力树）' : '已开启房间游戏直播（P2P 2 层接力树）');
         } catch (err) {
           showToastMsg('开启直播失败：' + (err && err.message ? err.message : String(err)));
         } finally {
@@ -627,6 +895,8 @@
       watchBtn.addEventListener('click', async () => {
         const api = appApi();
         if (!api || typeof api.WatchLiveStream !== 'function') return;
+        // Unlock WebAudio synchronously inside the click gesture so browser autoplay never mutes game audio.
+        ensureAudioContext(48000);
         try {
           watchBtn.disabled = true;
           await api.WatchLiveStream();
@@ -709,6 +979,7 @@
   async function init() {
     bindEvents();
     probeWebCodecsSupport();
+    syncAudioGain();
     const api = appApi();
     if (api && typeof api.StreamState === 'function') {
       try {

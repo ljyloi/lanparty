@@ -328,6 +328,11 @@
                   <span class="stream-metric"><strong>延迟 / 丢包</strong> <span id="streamStatNet" class="mono">-</span></span>
                   <span class="stream-metric"><strong>编码</strong> <span id="streamStatCodec" class="mono">-</span></span>
                   <span class="stream-metric"><strong>观众</strong> <span id="streamStatViewers" class="mono">0</span></span>
+                  <div id="streamAudioControls" class="stream-audio-controls" hidden>
+                    <button id="streamAudioMuteBtn" class="btn btn-xs" type="button" title="静音或恢复直播游戏声音">声音开</button>
+                    <input id="streamAudioVolumeSlider" class="stream-vol-slider" type="range" min="0" max="100" value="85" aria-label="直播游戏音量">
+                    <span id="streamAudioVolText" class="mono muted">85%</span>
+                  </div>
                 </div>
                 <div id="streamTreeStrip" class="stream-tree-strip"></div>
               </div>
@@ -946,8 +951,24 @@
         <button id="closeStreamStartModal" class="btn btn-sm" type="button">关闭</button>
       </div>
       <p class="modal-desc">房间内同一时间仅允许 1 位成员开播。所有视频流均走局域网 / P2P 直连并在 P2 最低优先级发送，绝不消耗 VPS 流量，也不会拖慢联机游戏与语音延迟。</p>
-      <div class="stream-stage-note">
-        <strong>Stage 1 联调源</strong>：当前使用低开销实时测试画面流验证 2ms 平滑发包、2 层 P2P 接力树、NACK 补包与 ABR 自适应；Stage 2 将接入原生 DXGI / ScreenCaptureKit / PipeWire 硬件编码。
+      <div id="streamPlatformBanner" class="stream-stage-note">
+        <strong>正在检测本机采集与硬件编码能力...</strong>
+      </div>
+      <div class="field">
+        <div class="stream-source-header">
+          <label>选择共享画面源（显示器 / 游戏窗口）</label>
+          <button id="refreshStreamSourcesBtn" class="btn btn-xs" type="button">刷新列表</button>
+        </div>
+        <div id="streamSourceGrid" class="stream-source-grid" role="listbox" aria-label="可共享的显示器与窗口列表">
+          <div class="muted" style="font-size:12px;">正在扫描当前显示器与可见窗口...</div>
+        </div>
+      </div>
+      <div id="streamAudioOptWrap" class="stream-audio-opt">
+        <label class="inline-check">
+          <input id="streamAudioEnableCheck" type="checkbox" checked>
+          <span>共享游戏声音（48 kHz 立体声 · 单进程抓音防回声）</span>
+        </label>
+        <div id="streamAudioHint" class="stream-audio-hint">选择具体游戏窗口后，仅抓取该游戏进程声音，自动避开房内队友语音回声。</div>
       </div>
       <div class="field">
         <label for="streamTitleInput">直播标题</label>

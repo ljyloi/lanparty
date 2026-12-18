@@ -858,6 +858,11 @@ func (a *App) StartAgent(req ConnectRequest) error {
 				}
 			},
 		),
+		agent.WithStreamAudioCallback(func(audio stream.DecodedAudio) {
+			if a.streamBridge != nil {
+				a.streamBridge.pushAudio(audio)
+			}
+		}),
 		agent.WithOnShortcutChange(func(info shortcut.ShortcutInfo, active bool) {
 			a.emit("shortcut:list", a.ActiveShortcuts())
 		}),

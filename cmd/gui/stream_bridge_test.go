@@ -149,3 +149,65 @@ func TestStreamBridgeOriginValidationClientCapAndDecoderCache(t *testing.T) {
 		t.Fatalf("expected 429 Too Many Requests beyond cap, got resp=%v err=%v", resp, err)
 	}
 }
+
+func TestStreamMediaBridgePushAudio(t *testing.T) {
+	b := newStreamMediaBridge()
+	defer b.close()
+
+	info, err := b.ensureStarted()
+	if err != nil {
+		t.Fatalf("ensureStarted: %v", err)
+	}
+	conn, _, err := websocket.DefaultDialer.Dial(info.URL, nil)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn.Close()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		b.mu.Lock()
+		n := len(b.clients)
+		b.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	pcm := []int16{1000, -1000, 12345, -12345}
+	b.pushAudio(stream.DecodedAudio{
+		StreamID:    "s1",
+		TimestampUs: 88888,
+		SampleRate:  48000,
+		Channels:    2,
+		PCM:         pcm,
+	})
+
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	msgType, raw, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("ReadMessage: %v", err)
+	}
+	if msgType != websocket.BinaryMessage {
+		t.Fatalf("expected BinaryMessage, got %d", msgType)
+	}
+	if len(raw) != 8+len(pcm)*2 {
+		t.Fatalf("expected %d bytes, got %d", 8+len(pcm)*2, len(raw))
+	}
+	if raw[0] != 0x80 || raw[1] != 2 {
+		t.Fatalf("unexpected audio magic/channels: 0x%x / %d", raw[0], raw[1])
+	}
+	if gotRate := binary.BigEndian.Uint16(raw[2:4]); gotRate != 48000 {
+		t.Fatalf("expected 48000 Hz, got %d", gotRate)
+	}
+	if gotTS := binary.BigEndian.Uint32(raw[4:8]); gotTS != 88888 {
+		t.Fatalf("expected ts 88888, got %d", gotTS)
+	}
+	for i, want := range pcm {
+		got := int16(binary.LittleEndian.Uint16(raw[8+i*2 : 10+i*2]))
+		if got != want {
+			t.Fatalf("pcm[%d] = %d, want %d", i, got, want)
+		}
+	}
+}
