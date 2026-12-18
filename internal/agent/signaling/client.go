@@ -67,6 +67,10 @@ type EventHandlers struct {
 	OnVoiceRouteUpdate   func(evt protocol.VoiceRouteUpdate)
 	OnVoiceKeyDistribute func(evt protocol.VoiceKeyDistribute)
 	OnVoiceChannelList   func(channels []protocol.VoiceChannelSummary)
+
+	// In-room game live streaming callbacks.
+	OnStreamSync     func(evt protocol.StreamSyncEvent)
+	OnStreamTopology func(evt protocol.StreamTopologyEvent)
 }
 
 // Client manages the WebSocket signaling session between an Agent and the public server.
@@ -468,6 +472,18 @@ func (c *Client) RunLoop(ctx context.Context, h EventHandlers) error {
 			if h.OnVoiceChannelList != nil {
 				if list, err := protocol.UnmarshalPayload[[]protocol.VoiceChannelSummary](env); err == nil {
 					h.OnVoiceChannelList(list)
+				}
+			}
+		case protocol.MsgStreamSync:
+			if h.OnStreamSync != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.StreamSyncEvent](env); err == nil {
+					h.OnStreamSync(evt)
+				}
+			}
+		case protocol.MsgStreamTopology:
+			if h.OnStreamTopology != nil {
+				if evt, err := protocol.UnmarshalPayload[protocol.StreamTopologyEvent](env); err == nil {
+					h.OnStreamTopology(evt)
 				}
 			}
 		}

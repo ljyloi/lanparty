@@ -15,6 +15,7 @@ import (
 	"github.com/ljyloi/lanparty/internal/agent/netstack"
 	"github.com/ljyloi/lanparty/internal/agent/shortcut"
 	"github.com/ljyloi/lanparty/internal/agent/signaling"
+	"github.com/ljyloi/lanparty/internal/agent/stream"
 	"github.com/ljyloi/lanparty/internal/agent/transfer"
 	"github.com/ljyloi/lanparty/internal/agent/tunnel"
 	"github.com/ljyloi/lanparty/internal/version"
@@ -31,36 +32,42 @@ type peerRateSnap struct {
 }
 
 type App struct {
-	ctx               context.Context
-	runCtx            context.Context
-	mu                sync.Mutex
-	cancel            context.CancelFunc
-	done              chan struct{}
-	bind              *netstack.MagicBind
-	engine            tunnel.Engine
-	agentSig          *signaling.Client
-	shortcutMgr       *shortcut.Manager
-	transferMgr       *transfer.Manager
-	shelfHostOnly     bool
-	voice             *voiceSession
-	localPeerID       uint64
-	localRole         protocol.Role
-	roster            []protocol.RoomMember
-	prevStats         map[uint64]peerRateSnap
-	status            SessionStatus
-	lastNetCheck      *NetworkResult
-	lastNetCheckAt    time.Time
-	tray              *trayController
-	closeToTray       bool
-	forceQuit         bool
-	localCfg          LocalConfig
-	configDirOverride string
-	ipcDirOverride    string
-	localAPI          *localAPIServer
-	pendingDeepLink   *DeepLinkAction
-	startMinimized    bool
-	frontendReady     bool
-	updating          bool
+	ctx                    context.Context
+	runCtx                 context.Context
+	mu                     sync.Mutex
+	cancel                 context.CancelFunc
+	done                   chan struct{}
+	bind                   *netstack.MagicBind
+	engine                 tunnel.Engine
+	agentSig               *signaling.Client
+	shortcutMgr            *shortcut.Manager
+	transferMgr            *transfer.Manager
+	streamEng              *stream.Engine
+	streamBridge           *streamMediaBridge
+	streamAllowRelay       bool
+	streamUploadBudgetMbps int
+	streamHWDecoders       []protocol.StreamCodec
+	streamSWDecoders       []protocol.StreamCodec
+	shelfHostOnly          bool
+	voice                  *voiceSession
+	localPeerID            uint64
+	localRole              protocol.Role
+	roster                 []protocol.RoomMember
+	prevStats              map[uint64]peerRateSnap
+	status                 SessionStatus
+	lastNetCheck           *NetworkResult
+	lastNetCheckAt         time.Time
+	tray                   *trayController
+	closeToTray            bool
+	forceQuit              bool
+	localCfg               LocalConfig
+	configDirOverride      string
+	ipcDirOverride         string
+	localAPI               *localAPIServer
+	pendingDeepLink        *DeepLinkAction
+	startMinimized         bool
+	frontendReady          bool
+	updating               bool
 }
 
 type SessionStatus struct {
@@ -196,8 +203,11 @@ type ExitEvent struct {
 
 func NewApp() *App {
 	return &App{
-		voice: newVoiceSession(),
-		tray:  newTrayController(),
+		voice:                  newVoiceSession(),
+		tray:                   newTrayController(),
+		streamBridge:           newStreamMediaBridge(),
+		streamAllowRelay:       true,
+		streamUploadBudgetMbps: 12,
 	}
 }
 
@@ -307,6 +317,7 @@ func (a *App) ShowWindow() {
 		wailsruntime.WindowUnminimise(ctx)
 		activatePlatformWindow()
 	}
+	a.SetStreamWindowVisible(true)
 }
 
 // HideToTray hides the main window into the system tray when available, or safely
@@ -315,6 +326,7 @@ func (a *App) HideToTray() bool {
 	a.mu.Lock()
 	ctx := a.ctx
 	a.mu.Unlock()
+	a.SetStreamWindowVisible(false)
 	if a.TrayAvailable() {
 		if ctx != nil {
 			wailsruntime.WindowHide(ctx)
@@ -342,6 +354,7 @@ func (a *App) beforeClose(ctx context.Context) (prevent bool) {
 
 	trayOK := a.TrayAvailable()
 	if closeToTray && trayOK {
+		a.SetStreamWindowVisible(false)
 		if ctx != nil {
 			wailsruntime.WindowHide(ctx)
 		}
@@ -354,8 +367,9 @@ func (a *App) beforeClose(ctx context.Context) (prevent bool) {
 		inVoice, voiceChan = a.voice.activeChannelInfo()
 	}
 	activeTransfers := a.activeTransferCount()
+	streaming := a.isStreamingActive()
 
-	if !running && !inVoice && activeTransfers == 0 {
+	if !running && !inVoice && activeTransfers == 0 && !streaming {
 		return false
 	}
 	if ctx != nil {
@@ -366,6 +380,7 @@ func (a *App) beforeClose(ctx context.Context) (prevent bool) {
 			"in_voice":         inVoice,
 			"voice_channel":    voiceChan,
 			"active_transfers": activeTransfers,
+			"streaming":        streaming,
 			"tray_available":   trayOK,
 		})
 	}
@@ -376,6 +391,7 @@ func (a *App) MinimiseWindow() {
 	a.mu.Lock()
 	ctx := a.ctx
 	a.mu.Unlock()
+	a.SetStreamWindowVisible(false)
 	if ctx != nil {
 		wailsruntime.WindowMinimise(ctx)
 	}
@@ -415,6 +431,9 @@ func (a *App) shutdown(context.Context) {
 	_ = a.LeaveVoiceChannel()
 	if a.voice != nil {
 		a.voice.closeBridge()
+	}
+	if a.streamBridge != nil {
+		a.streamBridge.close()
 	}
 	a.mu.Lock()
 	cancel := a.cancel
@@ -812,6 +831,33 @@ func (a *App) StartAgent(req ConnectRequest) error {
 			a.emit("shelf:sync", a.ListShelf())
 			a.emit("transfer:list", a.ActiveTransfers())
 		}),
+		agent.WithStreamObserver(func(eng *stream.Engine) {
+			a.mu.Lock()
+			a.streamEng = eng
+			allowRelay := a.streamAllowRelay
+			budget := a.streamUploadBudgetMbps
+			hw := append([]protocol.StreamCodec(nil), a.streamHWDecoders...)
+			sw := append([]protocol.StreamCodec(nil), a.streamSWDecoders...)
+			a.mu.Unlock()
+			if len(hw) > 0 || len(sw) > 0 {
+				eng.SetDecoders(hw, sw)
+			}
+			eng.SetPreferences(allowRelay, budget)
+			if a.streamBridge != nil {
+				_, _ = a.streamBridge.ensureStarted()
+			}
+			a.emit("stream:state", eng.Snapshot())
+		}),
+		agent.WithStreamCallbacks(
+			func(snap stream.TelemetrySnapshot) {
+				a.emit("stream:state", snap)
+			},
+			func(frame stream.DecodedFrame) {
+				if a.streamBridge != nil {
+					a.streamBridge.pushFrame(frame)
+				}
+			},
+		),
 		agent.WithOnShortcutChange(func(info shortcut.ShortcutInfo, active bool) {
 			a.emit("shortcut:list", a.ActiveShortcuts())
 		}),
@@ -951,6 +997,7 @@ func (a *App) StartAgent(req ConnectRequest) error {
 		a.agentSig = nil
 		a.shortcutMgr = nil
 		a.transferMgr = nil
+		a.streamEng = nil
 		a.shelfHostOnly = false
 		a.localPeerID = 0
 		a.roster = nil
@@ -976,6 +1023,7 @@ func (a *App) StartAgent(req ConnectRequest) error {
 		a.emit("shelf:sync", ShelfStateView{Items: []protocol.ShelfItem{}})
 		a.emit("transfer:list", []transfer.TransferView{})
 		a.emit("shortcut:list", []ShortcutView{})
+		a.emit("stream:state", a.StreamState())
 		a.emit("agent:state", status)
 		exit := ExitEvent{}
 		if runErr != nil && !errors.Is(runErr, context.Canceled) {

@@ -18,26 +18,29 @@ import (
 )
 
 var (
-	ErrUnauthorized       = errors.New("invalid group secret")
-	ErrInvalidPassword    = errors.New("invalid room password")
-	ErrRoomExists         = errors.New("room already exists")
-	ErrRoomNotFound       = errors.New("room not found")
-	ErrRoomFull           = errors.New("room is full")
-	ErrTooManyRooms       = errors.New("server room limit reached")
-	ErrInvalidRoomCode    = errors.New("room code is required")
-	ErrInvalidRole        = errors.New("invalid role")
-	ErrInvalidInput       = errors.New("invalid request field")
-	ErrDuplicatePubKey    = errors.New("wireguard public key already in room")
-	ErrInvalidResumeToken = errors.New("invalid or expired resume token")
-	ErrForbidden          = errors.New("forbidden")
-	ErrShelfFull          = errors.New("room shelf is full")
-	ErrShelfItemNotFound  = errors.New("shelf item not found")
-	ErrChannelNotFound    = errors.New("voice channel not found")
-	ErrChannelFull        = errors.New("voice channel is full")
-	ErrTooManyChannels    = errors.New("voice channel limit reached")
-	ErrPeerNotFound       = errors.New("target peer not found in room")
-	ErrNotInRoom          = errors.New("not in a room")
-	ErrNotInVoice         = errors.New("not in a voice channel")
+	ErrUnauthorized        = errors.New("invalid group secret")
+	ErrInvalidPassword     = errors.New("invalid room password")
+	ErrRoomExists          = errors.New("room already exists")
+	ErrRoomNotFound        = errors.New("room not found")
+	ErrRoomFull            = errors.New("room is full")
+	ErrTooManyRooms        = errors.New("server room limit reached")
+	ErrInvalidRoomCode     = errors.New("room code is required")
+	ErrInvalidRole         = errors.New("invalid role")
+	ErrInvalidInput        = errors.New("invalid request field")
+	ErrDuplicatePubKey     = errors.New("wireguard public key already in room")
+	ErrInvalidResumeToken  = errors.New("invalid or expired resume token")
+	ErrForbidden           = errors.New("forbidden")
+	ErrShelfFull           = errors.New("room shelf is full")
+	ErrShelfItemNotFound   = errors.New("shelf item not found")
+	ErrChannelNotFound     = errors.New("voice channel not found")
+	ErrChannelFull         = errors.New("voice channel is full")
+	ErrTooManyChannels     = errors.New("voice channel limit reached")
+	ErrPeerNotFound        = errors.New("target peer not found in room")
+	ErrNotInRoom           = errors.New("not in a room")
+	ErrNotInVoice          = errors.New("not in a voice channel")
+	ErrStreamAlreadyActive = errors.New("another member is already streaming in this room")
+	ErrStreamNotFound      = errors.New("no active live stream in this room")
+	ErrStreamFull          = errors.New("live stream viewer capacity reached")
 )
 
 const (
@@ -91,6 +94,7 @@ type Room struct {
 	UsedIPs       map[byte]bool                  // last octet in 10.10.0.x (1 = host, 2..254 = guests)
 	Shelf         map[string]*protocol.ShelfItem // keyed by ShareID
 	ShelfHostOnly bool
+	Stream        *roomStreamState
 }
 
 // Lobby manages active rooms in memory. Rooms are automatically torn down

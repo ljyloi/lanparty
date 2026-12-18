@@ -517,6 +517,18 @@ func (s *Server) handleSignalingWS(w http.ResponseWriter, r *http.Request) {
 		case protocol.MsgShortcutTeardown:
 			s.onShortcutTeardown(client, env)
 
+		// In-room game live streaming signaling (control plane only; zero VPS video traffic).
+		case protocol.MsgStreamStart:
+			s.onStreamStart(client, env)
+		case protocol.MsgStreamStop:
+			s.onStreamStop(client, env)
+		case protocol.MsgStreamSubscribe:
+			s.onStreamSubscribe(client, env)
+		case protocol.MsgStreamUnsubscribe:
+			s.onStreamUnsubscribe(client, env)
+		case protocol.MsgStreamParentReport:
+			s.onStreamParentReport(client, env)
+
 		default:
 			client.sendError("unsupported_type", "unsupported signaling message type")
 		}
@@ -707,8 +719,16 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 		} else if shelfEvt, ok := s.lobby.ShelfSnapshot(req.RoomCode); ok {
 			_ = client.send(protocol.MsgShelfSync, shelfEvt)
 		}
-	} else if shelfEvt, ok := s.lobby.ShelfSnapshot(req.RoomCode); ok && (len(shelfEvt.Items) > 0 || shelfEvt.HostOnly) {
-		_ = client.send(protocol.MsgShelfSync, shelfEvt)
+		if streamEvt, ok := s.lobby.StreamSnapshot(req.RoomCode); ok {
+			_ = client.send(protocol.MsgStreamSync, streamEvt)
+		}
+	} else {
+		if shelfEvt, ok := s.lobby.ShelfSnapshot(req.RoomCode); ok && (len(shelfEvt.Items) > 0 || shelfEvt.HostOnly) {
+			_ = client.send(protocol.MsgShelfSync, shelfEvt)
+		}
+		if streamEvt, ok := s.lobby.StreamSnapshot(req.RoomCode); ok && streamEvt.Active {
+			_ = client.send(protocol.MsgStreamSync, streamEvt)
+		}
 	}
 
 	if member.Role == protocol.RoleHost {
@@ -764,6 +784,11 @@ func (s *Server) cleanupClient(client *wsClient, immediate bool) {
 	}
 	if shelfEvt, changed := s.lobby.MarkShelfOwnerOnline(roomCode, peerID, false); changed {
 		s.broadcastShelfSync(roomCode, roomID, shelfEvt)
+	}
+	// Immediately migrate any Depth-2 children if a Depth-1 relay subscriber drops;
+	// keep broadcaster lock during reconnect grace until permanent leave expires.
+	if streamEvt, changed := s.lobby.HandleStreamPeerUnavailable(roomCode, peerID, false); changed {
+		s.broadcastStreamSync(roomCode, roomID, streamEvt)
 	}
 	s.broadcastRoster(roomCode, roomID, 0)
 
@@ -840,6 +865,9 @@ func (s *Server) finalizeLeave(roomCode string, roomID, connID, peerID uint64, v
 
 	if shelfEvt, changed := s.lobby.RemoveShelfItemsByOwner(roomCode, peerID); changed {
 		s.broadcastShelfSync(roomCode, roomID, shelfEvt)
+	}
+	if streamEvt, changed := s.lobby.HandleStreamPeerUnavailable(roomCode, peerID, true); changed {
+		s.broadcastStreamSync(roomCode, roomID, streamEvt)
 	}
 	if host != nil {
 		_ = host.send(protocol.MsgPeerLeft, leftEvt)
@@ -1100,6 +1128,12 @@ func errorCodeFor(err error) string {
 		return "not_in_room"
 	case errors.Is(err, ErrNotInVoice):
 		return "not_in_voice"
+	case errors.Is(err, ErrStreamAlreadyActive):
+		return "stream_already_active"
+	case errors.Is(err, ErrStreamNotFound):
+		return "stream_not_found"
+	case errors.Is(err, ErrStreamFull):
+		return "stream_full"
 	default:
 		return "join_failed"
 	}

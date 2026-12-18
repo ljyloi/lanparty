@@ -163,6 +163,28 @@ func (e *WireGuardEngine) SetVoicePriorityPort(port uint16) {
 	}
 }
 
+// SetStreamBulkPort configures the live stream UDP port placed into the P2 Bulk drop-tail queue.
+func (e *WireGuardEngine) SetStreamBulkPort(port uint16) {
+	e.mu.Lock()
+	it := e.intercept
+	e.mu.Unlock()
+	if it != nil {
+		it.SetStreamBulkPort(port)
+	}
+}
+
+// BulkDropped returns the cumulative count of P2 live-stream packets dropped by InterceptTUN
+// when the bulk queue saturated, used as an early local congestion signal by ABR.
+func (e *WireGuardEngine) BulkDropped() uint64 {
+	e.mu.Lock()
+	it := e.intercept
+	e.mu.Unlock()
+	if it == nil {
+		return 0
+	}
+	return it.BulkDropped()
+}
+
 // PingVirtualIP sends encrypted in-tunnel ICMP Echo probes to targetIP.
 func (e *WireGuardEngine) PingVirtualIP(ctx context.Context, targetIP string, count int, timeout time.Duration) (PingResult, error) {
 	e.mu.Lock()

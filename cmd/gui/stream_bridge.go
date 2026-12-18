@@ -1,0 +1,423 @@
+package main
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/ljyloi/lanparty/internal/agent/stream"
+	"github.com/ljyloi/lanparty/pkg/protocol"
+)
+
+const maxStreamBridgeClients = 4
+
+func isAllowedStreamBridgeOrigin(rawOrigin string) bool {
+	origin := strings.TrimSpace(rawOrigin)
+	if origin == "" || strings.EqualFold(origin, "null") {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if scheme == "wails" {
+		return host == "" || host == "wails" || host == "wails.localhost"
+	}
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "wails.localhost"
+}
+
+// StreamBridgeInfo returns the authenticated loopback WebSocket URL for live video frame delivery.
+type StreamBridgeInfo struct {
+	URL string `json:"url"`
+}
+
+// StreamStartRequestGUI is the Wails frontend request payload to start a live stream.
+type StreamStartRequestGUI struct {
+	Title            string   `json:"title"`
+	Codec            string   `json:"codec"`
+	Encoders         []string `json:"encoders"`
+	Width            int      `json:"width"`
+	Height           int      `json:"height"`
+	FPS              int      `json:"fps"`
+	BitrateKbps      int      `json:"bitrate_kbps"`
+	UploadBudgetMbps int      `json:"upload_budget_mbps"`
+	AudioEnabled     bool     `json:"audio_enabled"`
+	ForceTakeover    bool     `json:"force_takeover"`
+}
+
+// streamMediaBridge pushes reassembled video/synthetic frames over an authenticated 127.0.0.1
+// WebSocket so the frontend canvas/WebCodecs player receives binary frames at 30-60fps with zero
+// JSON/base64 IPC bottleneck.
+type streamMediaBridge struct {
+	mu      sync.Mutex
+	ln      net.Listener
+	srv     *http.Server
+	url     string
+	token   string
+	clients map[*websocket.Conn]chan []byte
+}
+
+func newStreamMediaBridge() *streamMediaBridge {
+	return &streamMediaBridge{
+		clients: make(map[*websocket.Conn]chan []byte),
+	}
+}
+
+func randomBridgeToken() string {
+	var b [24]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func (b *streamMediaBridge) ensureStarted() (StreamBridgeInfo, error) {
+	b.mu.Lock()
+	if b.url != "" {
+		info := StreamBridgeInfo{URL: b.url}
+		b.mu.Unlock()
+		return info, nil
+	}
+	b.mu.Unlock()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return StreamBridgeInfo{}, fmt.Errorf("listen stream bridge: %w", err)
+	}
+	token := randomBridgeToken()
+
+	upgrader := websocket.Upgrader{
+		ReadBufferSize:  4096,
+		WriteBufferSize: 128 * 1024,
+		CheckOrigin: func(r *http.Request) bool {
+			return isAllowedStreamBridgeOrigin(r.Header.Get("Origin"))
+		},
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
+		gotToken := r.URL.Query().Get("token")
+		if subtle.ConstantTimeCompare([]byte(gotToken), []byte(token)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		b.mu.Lock()
+		tooMany := len(b.clients) >= maxStreamBridgeClients
+		b.mu.Unlock()
+		if tooMany {
+			http.Error(w, "too many stream bridge clients", http.StatusTooManyRequests)
+			return
+		}
+
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		ch := make(chan []byte, 4)
+		b.mu.Lock()
+		if len(b.clients) >= maxStreamBridgeClients {
+			b.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		b.clients[conn] = ch
+		b.mu.Unlock()
+
+		defer func() {
+			b.mu.Lock()
+			if cur, ok := b.clients[conn]; ok {
+				delete(b.clients, conn)
+				close(cur)
+			}
+			b.mu.Unlock()
+			_ = conn.Close()
+		}()
+
+		// Drain reader so WebSocket close/pong frames are processed promptly.
+		doneRead := make(chan struct{})
+		go func() {
+			defer close(doneRead)
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}()
+
+		for {
+			select {
+			case <-doneRead:
+				return
+			case frame, ok := <-ch:
+				if !ok {
+					return
+				}
+				_ = conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+				if err := conn.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+					return
+				}
+			}
+		}
+	})
+
+	srv := &http.Server{Handler: mux}
+	addr := ln.Addr().String()
+	wsURL := fmt.Sprintf("ws://%s/stream?token=%s", addr, token)
+
+	b.mu.Lock()
+	if b.url != "" {
+		// Another goroutine won the race.
+		info := StreamBridgeInfo{URL: b.url}
+		b.mu.Unlock()
+		_ = ln.Close()
+		return info, nil
+	}
+	b.ln = ln
+	b.srv = srv
+	b.token = token
+	b.url = wsURL
+	b.mu.Unlock()
+
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	return StreamBridgeInfo{URL: wsURL}, nil
+}
+
+// pushFrame encodes a DecodedFrame into a 10-byte binary header + payload and broadcasts it
+// non-blockingly to connected player WebSockets (dropping stale frames when a consumer lags).
+func (b *streamMediaBridge) pushFrame(frame stream.DecodedFrame) {
+	if len(frame.Payload) == 0 {
+		return
+	}
+	b.mu.Lock()
+	if len(b.clients) == 0 {
+		b.mu.Unlock()
+		return
+	}
+	// Binary wire format for local WebSocket:
+	//   [0]    codecID (0=synthetic, 1=h264, 2=hevc, 3=av1)
+	//   [1]    flags   (bit0 = keyframe)
+	//   [2..5] frameID (uint32 BE)
+	//   [6..9] timestampUs (uint32 BE)
+	//   [10..] payload bytes
+	msg := make([]byte, 10+len(frame.Payload))
+	msg[0] = protocol.StreamCodecID(frame.Codec)
+	if frame.IsKeyframe {
+		msg[1] = 1
+	}
+	binary.BigEndian.PutUint32(msg[2:6], frame.FrameID)
+	binary.BigEndian.PutUint32(msg[6:10], frame.TimestampUs)
+	copy(msg[10:], frame.Payload)
+
+	for _, ch := range b.clients {
+		select {
+		case ch <- msg:
+		default:
+			// Drop oldest queued frame so live playback stays at minimum latency.
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- msg:
+			default:
+			}
+		}
+	}
+	b.mu.Unlock()
+}
+
+func (b *streamMediaBridge) close() {
+	b.mu.Lock()
+	srv := b.srv
+	ln := b.ln
+	b.srv = nil
+	b.ln = nil
+	b.url = ""
+	for conn, ch := range b.clients {
+		delete(b.clients, conn)
+		close(ch)
+		_ = conn.Close()
+	}
+	b.mu.Unlock()
+	if srv != nil {
+		_ = srv.Close()
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+}
+
+// --- Wails Exported Live Stream Methods on *App ---
+
+// StreamBridgeInfo ensures the local loopback video frame WebSocket bridge is running and returns its URL.
+func (a *App) StreamBridgeInfo() (StreamBridgeInfo, error) {
+	if a.streamBridge == nil {
+		return StreamBridgeInfo{}, errors.New("stream bridge unavailable")
+	}
+	return a.streamBridge.ensureStarted()
+}
+
+// StreamState returns the live stream engine's current telemetry & relay tree snapshot.
+func (a *App) StreamState() stream.TelemetrySnapshot {
+	a.mu.Lock()
+	eng := a.streamEng
+	allowRelay := a.streamAllowRelay
+	budget := a.streamUploadBudgetMbps
+	a.mu.Unlock()
+	if eng == nil {
+		return stream.TelemetrySnapshot{
+			Mode:             "idle",
+			AllowRelay:       allowRelay,
+			UploadBudgetMbps: budget,
+		}
+	}
+	return eng.Snapshot()
+}
+
+// StartLiveStream acquires the room's single-broadcaster lock and starts live streaming.
+func (a *App) StartLiveStream(req StreamStartRequestGUI) error {
+	a.mu.Lock()
+	eng := a.streamEng
+	if req.UploadBudgetMbps >= 0 {
+		a.streamUploadBudgetMbps = req.UploadBudgetMbps
+	}
+	allowRelay := a.streamAllowRelay
+	budget := a.streamUploadBudgetMbps
+	a.mu.Unlock()
+	if eng == nil {
+		return errors.New("请先加入房间后再开启画面共享")
+	}
+	eng.SetPreferences(allowRelay, budget)
+	encoders := make([]protocol.StreamCodec, 0, len(req.Encoders))
+	for _, enc := range req.Encoders {
+		if c := protocol.StreamCodec(strings.TrimSpace(enc)); c != "" {
+			encoders = append(encoders, c)
+		}
+	}
+	return eng.StartBroadcast(protocol.StreamStartRequest{
+		Title:            req.Title,
+		Codec:            protocol.StreamCodec(strings.TrimSpace(req.Codec)),
+		Encoders:         encoders,
+		Width:            req.Width,
+		Height:           req.Height,
+		FPS:              req.FPS,
+		BitrateKbps:      req.BitrateKbps,
+		UploadBudgetMbps: budget,
+		AudioEnabled:     req.AudioEnabled,
+		ForceTakeover:    req.ForceTakeover,
+	})
+}
+
+// StopLiveStream stops the room's active live stream (allowed for broadcaster or room host).
+func (a *App) StopLiveStream(reason string) error {
+	a.mu.Lock()
+	eng := a.streamEng
+	a.mu.Unlock()
+	if eng == nil {
+		return nil
+	}
+	return eng.StopBroadcast(reason)
+}
+
+// WatchLiveStream subscribes the current room member to watch the active live stream.
+func (a *App) WatchLiveStream() error {
+	a.mu.Lock()
+	eng := a.streamEng
+	a.mu.Unlock()
+	if eng == nil {
+		return errors.New("当前未在房间内")
+	}
+	if a.streamBridge != nil {
+		_, _ = a.streamBridge.ensureStarted()
+	}
+	return eng.Watch()
+}
+
+// LeaveLiveStream stops watching the room's live stream (migrating any Depth-2 children cleanly).
+func (a *App) LeaveLiveStream(reason string) error {
+	a.mu.Lock()
+	eng := a.streamEng
+	a.mu.Unlock()
+	if eng == nil {
+		return nil
+	}
+	return eng.LeaveWatch(reason)
+}
+
+// SetStreamPrefs updates the user's anti-PCDN relay opt-in toggle and upload bandwidth budget cap.
+func (a *App) SetStreamPrefs(allowRelay bool, uploadBudgetMbps int) error {
+	if uploadBudgetMbps < 0 {
+		uploadBudgetMbps = 12
+	}
+	a.mu.Lock()
+	a.streamAllowRelay = allowRelay
+	a.streamUploadBudgetMbps = uploadBudgetMbps
+	eng := a.streamEng
+	a.mu.Unlock()
+	if eng != nil {
+		eng.SetPreferences(allowRelay, uploadBudgetMbps)
+	}
+	a.emit("stream:state", a.StreamState())
+	return nil
+}
+
+// SetStreamDecoders lets the frontend report WebCodecs hardware/software decode capability probes.
+// Capabilities are cached on App even before joining a room so they are applied automatically once in-room.
+func (a *App) SetStreamDecoders(hw, sw []string) {
+	toCodecs := func(in []string) []protocol.StreamCodec {
+		out := make([]protocol.StreamCodec, 0, len(in))
+		for _, s := range in {
+			if c := protocol.StreamCodec(strings.TrimSpace(s)); c != "" {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	hwCodecs := toCodecs(hw)
+	swCodecs := toCodecs(sw)
+
+	a.mu.Lock()
+	a.streamHWDecoders = hwCodecs
+	a.streamSWDecoders = swCodecs
+	eng := a.streamEng
+	a.mu.Unlock()
+	if eng != nil {
+		eng.SetDecoders(hwCodecs, swCodecs)
+	}
+}
+
+// SetStreamWindowVisible notifies the live stream engine when the app window hides to tray or restores.
+func (a *App) SetStreamWindowVisible(visible bool) {
+	a.mu.Lock()
+	eng := a.streamEng
+	a.mu.Unlock()
+	if eng != nil {
+		eng.SetWindowVisible(visible)
+	}
+}
+
+func (a *App) isStreamingActive() bool {
+	a.mu.Lock()
+	eng := a.streamEng
+	a.mu.Unlock()
+	if eng == nil {
+		return false
+	}
+	snap := eng.Snapshot()
+	return snap.Mode == "broadcasting"
+}

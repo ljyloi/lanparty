@@ -70,7 +70,9 @@ type InterceptTUN struct {
 
 	toWGHigh          chan tunPacket
 	toWG              chan tunPacket
+	toWGBulk          chan tunPacket
 	voicePriorityPort atomic.Uint32
+	streamBulkPort    atomic.Uint32
 	closed            chan struct{}
 	once              sync.Once
 
@@ -84,10 +86,11 @@ type InterceptTUN struct {
 	broadcastSent      atomic.Uint64
 	broadcastInjected  atomic.Uint64
 	hostL3ForwardedCnt atomic.Uint64
+	bulkDropped        atomic.Uint64
 }
 
 // NewInterceptTUN wraps inner with LAN broadcast fan-out, optional Host L3 forwarding,
-// and strict-priority P0 QoS scheduling for voice UDP frames and ICMP diagnostics.
+// and strict 3-tier QoS scheduling (P0 voice/ICMP > P1 game > P2 live-stream bulk).
 func NewInterceptTUN(inner tun.Device, virtualIP, subnetCIDR string, isHost bool) *InterceptTUN {
 	localIP := net.ParseIP(virtualIP).To4()
 	_, subnet, _ := net.ParseCIDR(subnetCIDR)
@@ -99,21 +102,36 @@ func NewInterceptTUN(inner tun.Device, virtualIP, subnetCIDR string, isHost bool
 		isHost:      isHost,
 		toWGHigh:    make(chan tunPacket, 256),
 		toWG:        make(chan tunPacket, 512),
+		toWGBulk:    make(chan tunPacket, 256),
 		closed:      make(chan struct{}),
 		peerIPs:     make(map[string]net.IP),
 		pingWaiters: make(map[uint16]chan time.Time),
 	}
 	it.voicePriorityPort.Store(48100)
+	it.streamBulkPort.Store(48200)
 
 	go it.pumpInner()
 	return it
 }
 
-// SetVoicePriorityPort updates the UDP port given strict P0 priority over bulk TCP traffic.
+// SetVoicePriorityPort updates the UDP port given strict P0 priority over game and bulk traffic.
 func (it *InterceptTUN) SetVoicePriorityPort(port uint16) {
 	if port > 0 {
 		it.voicePriorityPort.Store(uint32(port))
 	}
+}
+
+// SetStreamBulkPort updates the UDP port classified into the P2 drop-tail bulk queue (default 48200).
+func (it *InterceptTUN) SetStreamBulkPort(port uint16) {
+	if port > 0 {
+		it.streamBulkPort.Store(uint32(port))
+	}
+}
+
+// BulkDropped returns the cumulative number of P2 live-stream/bulk packets dropped due to queue saturation.
+// Stream ABR monitors this counter to detect local outbound congestion immediately.
+func (it *InterceptTUN) BulkDropped() uint64 {
+	return it.bulkDropped.Load()
 }
 
 // PingVirtualIP sends count encrypted ICMP Echo Requests through the live WireGuard
@@ -351,34 +369,46 @@ func (it *InterceptTUN) wrapAndSendBroadcast(innerBroadcast []byte, excludeIP ne
 	}
 }
 
-func (it *InterceptTUN) isHighPriorityPacket(pkt []byte) bool {
+type qosTier uint8
+
+const (
+	qosTierGame qosTier = iota
+	qosTierHigh
+	qosTierBulk
+)
+
+func (it *InterceptTUN) classifyQoSTier(pkt []byte) qosTier {
 	if len(pkt) < 20 || (pkt[0]>>4) != 4 {
-		return false
+		return qosTierGame
 	}
 	ihl := int(pkt[0]&0x0F) * 4
 	if ihl < 20 || len(pkt) < ihl {
-		return false
+		return qosTierGame
 	}
 	proto := pkt[9]
 	if proto == 1 { // ICMP ping diagnostics
-		return true
+		return qosTierHigh
 	}
 	if proto == 17 && len(pkt) >= ihl+4 { // UDP (only inspect ports on first/unfragmented packet)
 		fragOffset := uint16(pkt[6]&0x1F)<<8 | uint16(pkt[7])
 		if fragOffset != 0 {
-			return false
+			return qosTierGame
 		}
 		srcPort := uint16(pkt[ihl])<<8 | uint16(pkt[ihl+1])
 		dstPort := uint16(pkt[ihl+2])<<8 | uint16(pkt[ihl+3])
 		vPort := uint16(it.voicePriorityPort.Load())
 		if vPort > 0 && (srcPort == vPort || dstPort == vPort) {
-			return true
+			return qosTierHigh
 		}
 		if dstPort == BroadcastTunnelPort || srcPort == BroadcastTunnelPort {
-			return true
+			return qosTierHigh
+		}
+		sPort := uint16(it.streamBulkPort.Load())
+		if sPort > 0 && (srcPort == sPort || dstPort == sPort) {
+			return qosTierBulk
 		}
 	}
-	return false
+	return qosTierGame
 }
 
 func (it *InterceptTUN) enqueueToWG(pkt []byte) {
@@ -386,16 +416,23 @@ func (it *InterceptTUN) enqueueToWG(pkt []byte) {
 }
 
 func (it *InterceptTUN) enqueuePacket(pkt tunPacket) {
+	tier := it.classifyQoSTier(pkt.data)
 	ch := it.toWG
-	if it.isHighPriorityPacket(pkt.data) {
+	switch tier {
+	case qosTierHigh:
 		ch = it.toWGHigh
+	case qosTierBulk:
+		ch = it.toWGBulk
 	}
 	select {
 	case <-it.closed:
 		pkt.release()
 	case ch <- pkt:
 	default:
-		// Drop if queue is temporarily full to avoid head-of-line blocking real-time traffic.
+		// Drop-tail when queue is saturated to avoid head-of-line blocking real-time traffic.
+		if tier == qosTierBulk {
+			it.bulkDropped.Add(1)
+		}
 		pkt.release()
 	}
 }
@@ -404,8 +441,9 @@ func (it *InterceptTUN) File() *os.File { return it.inner.File() }
 
 // Read delivers normal outbound OS packets, encapsulated broadcast fan-out packets,
 // and Host user-space L3 forwarded packets to wireguard-go in batches up to BatchSize().
-// High-priority voice/ICMP packets (toWGHigh) are drained ahead of bulk traffic (toWG)
-// with a bounded per-batch quota so bulk/game flows can never be permanently starved.
+// Strict 3-tier priority: P0 voice/ICMP (toWGHigh) > P1 game (toWG) > P2 live-stream bulk (toWGBulk).
+// A bounded per-batch quota keeps P0 from permanently starving P1, while P2 is only drained when
+// both P0 and P1 queues are empty.
 func (it *InterceptTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	if len(bufs) == 0 || len(sizes) == 0 {
 		return 0, errors.New("intercept tun read buffer too small")
@@ -427,7 +465,7 @@ func (it *InterceptTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error
 		maxHighRun = 1
 	}
 
-	// Fast non-blocking check: prefer toWGHigh if already queued.
+	// Fast non-blocking preference: P0 -> P1 -> blocking wait across P0/P1/P2.
 	select {
 	case <-it.closed:
 		return 0, os.ErrClosed
@@ -440,6 +478,15 @@ func (it *InterceptTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error
 		case first = <-it.toWGHigh:
 			highCount = 1
 		case first = <-it.toWG:
+		default:
+			select {
+			case <-it.closed:
+				return 0, os.ErrClosed
+			case first = <-it.toWGHigh:
+				highCount = 1
+			case first = <-it.toWG:
+			case first = <-it.toWGBulk:
+			}
 		}
 	}
 	if len(bufs[0]) < offset+len(first.data) {
@@ -451,8 +498,8 @@ func (it *InterceptTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error
 
 	count := 1
 	for count < maxBatch {
-		// Fairness guardrail: if high-priority traffic already filled maxHighRun slots,
-		// give toWG a chance to claim the remaining slot(s) before draining more high-priority.
+		// Fairness guardrail: if P0 traffic already filled maxHighRun slots,
+		// give P1 game traffic a chance to claim the remaining slot(s).
 		if highCount >= maxHighRun {
 			select {
 			case pkt := <-it.toWG:
@@ -467,39 +514,50 @@ func (it *InterceptTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error
 			default:
 			}
 		}
+
+		// Strictly drain P0 first, then P1 game, and only pull P2 live-stream bulk when P0 & P1 are empty.
+		var (
+			pkt  tunPacket
+			ok   bool
+			high bool
+		)
 		select {
-		case pkt := <-it.toWGHigh:
-			if len(bufs[count]) < offset+len(pkt.data) {
-				pkt.release()
-				return count, nil
-			}
-			sizes[count] = copy(bufs[count][offset:], pkt.data)
-			pkt.release()
-			highCount++
-			count++
+		case pkt = <-it.toWGHigh:
+			ok = true
+			high = true
 		default:
 			select {
-			case pkt := <-it.toWGHigh:
-				if len(bufs[count]) < offset+len(pkt.data) {
-					pkt.release()
-					return count, nil
-				}
-				sizes[count] = copy(bufs[count][offset:], pkt.data)
-				pkt.release()
-				highCount++
-				count++
-			case pkt := <-it.toWG:
-				if len(bufs[count]) < offset+len(pkt.data) {
-					pkt.release()
-					return count, nil
-				}
-				sizes[count] = copy(bufs[count][offset:], pkt.data)
-				pkt.release()
-				count++
+			case pkt = <-it.toWGHigh:
+				ok = true
+				high = true
+			case pkt = <-it.toWG:
+				ok = true
 			default:
-				return count, nil
+				select {
+				case pkt = <-it.toWGHigh:
+					ok = true
+					high = true
+				case pkt = <-it.toWG:
+					ok = true
+				case pkt = <-it.toWGBulk:
+					ok = true
+				default:
+				}
 			}
 		}
+		if !ok {
+			return count, nil
+		}
+		if len(bufs[count]) < offset+len(pkt.data) {
+			pkt.release()
+			return count, nil
+		}
+		sizes[count] = copy(bufs[count][offset:], pkt.data)
+		pkt.release()
+		if high {
+			highCount++
+		}
+		count++
 	}
 	return count, nil
 }
