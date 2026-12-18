@@ -349,7 +349,19 @@ func TestEngineAudioRelayThroughDepth1ToDepth2(t *testing.T) {
 		mu.Lock()
 		c1, c2 := d1AudioCount, d2AudioCount
 		mu.Unlock()
-		if c1 >= 3 && c2 >= 3 {
+		s1 := d1.Snapshot()
+		s2 := d2.Snapshot()
+		if c1 >= 5 && c2 >= 5 && s1.FramesDelivered >= 3 && s2.FramesDelivered >= 3 {
+			// Regression check (P0-1): interleaved 50Hz audio MUST NOT pollute video sequence numbers
+			// or trigger spurious NACKs / loss on either Depth-1 or Depth-2.
+			if s1.NACKsSent != 0 || s2.NACKsSent != 0 {
+				t.Fatalf("expected 0 spurious NACKs during concurrent audio+video streaming, got D1=%d D2=%d",
+					s1.NACKsSent, s2.NACKsSent)
+			}
+			if s1.LossPercent != 0 || s2.LossPercent != 0 {
+				t.Fatalf("expected 0%% fake loss during concurrent audio+video streaming, got D1=%.1f%% D2=%.1f%%",
+					s1.LossPercent, s2.LossPercent)
+			}
 			return
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -357,5 +369,6 @@ func TestEngineAudioRelayThroughDepth1ToDepth2(t *testing.T) {
 	mu.Lock()
 	c1, c2 := d1AudioCount, d2AudioCount
 	mu.Unlock()
-	t.Fatalf("expected >=3 stereo audio frames on D1 and D2, got D1=%d D2=%d", c1, c2)
+	t.Fatalf("expected >=5 stereo audio frames and >=3 video frames on D1 and D2, got audio=(%d,%d) video=(%d,%d)",
+		c1, c2, d1.Snapshot().FramesDelivered, d2.Snapshot().FramesDelivered)
 }

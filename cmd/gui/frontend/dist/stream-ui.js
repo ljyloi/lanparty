@@ -19,6 +19,7 @@
   let webDecoder = null;
   let webDecoderCodec = '';
   let waitingForKeyframe = true;
+  let preferSoftwareDecode = false;
   let canvasCtx = null;
 
   // Stage 2 capture source & platform capabilities state.
@@ -66,24 +67,22 @@
     const tests = [
       { id: 'av1', codec: 'av01.0.04M.08' },
       { id: 'hevc', codec: 'hvc1.1.6.L93.B0' },
-      { id: 'h264', codec: 'avc1.640028' },
+      { id: 'h264', codec: 'avc1.4D0029', avc: { format: 'annexb' } },
     ];
     if (typeof window.VideoDecoder === 'function' && typeof window.VideoDecoder.isConfigSupported === 'function') {
       for (const item of tests) {
+        const base = { codec: item.codec, optimizeForLatency: true };
+        if (item.avc) base.avc = item.avc;
         try {
-          const hwRes = await window.VideoDecoder.isConfigSupported({
-            codec: item.codec,
-            hardwareAcceleration: 'prefer-hardware',
-            optimizeForLatency: true,
-          });
+          const hwRes = await window.VideoDecoder.isConfigSupported(
+            Object.assign({}, base, { hardwareAcceleration: 'prefer-hardware' })
+          );
           if (hwRes && hwRes.supported) hw.push(item.id);
         } catch (_) {}
         try {
-          const swRes = await window.VideoDecoder.isConfigSupported({
-            codec: item.codec,
-            hardwareAcceleration: 'prefer-software',
-            optimizeForLatency: true,
-          });
+          const swRes = await window.VideoDecoder.isConfigSupported(
+            Object.assign({}, base, { hardwareAcceleration: 'prefer-software' })
+          );
           if (swRes && swRes.supported) sw.push(item.id);
         } catch (_) {}
       }
@@ -215,7 +214,7 @@
 
   function decodeWebCodecsFrame(codecId, isKey, tsUs, payload) {
     if (typeof window.VideoDecoder !== 'function') return;
-    const codecMap = { 1: 'avc1.4D002A', 2: 'hvc1.1.6.L93.B0', 3: 'av01.0.04M.08' };
+    const codecMap = { 1: 'avc1.4D0029', 2: 'hvc1.1.6.L93.B0', 3: 'av01.0.04M.08' };
     const codecStr = codecMap[codecId];
     if (!codecStr) return;
 
@@ -223,8 +222,12 @@
       if (webDecoder) {
         try { webDecoder.close(); } catch (_) {}
       }
+      if (webDecoderCodec !== codecStr) {
+        preferSoftwareDecode = false;
+      }
       webDecoderCodec = codecStr;
       waitingForKeyframe = true;
+      const tryingHardware = !preferSoftwareDecode;
       webDecoder = new window.VideoDecoder({
         output: (videoFrame) => {
           const canvas = $('streamCanvas');
@@ -239,7 +242,10 @@
           videoFrame.close();
         },
         error: () => {
-          // Reset cleanly and re-init on the next IDR keyframe.
+          // If hardware acceleration failed asynchronously, latch software decode fallback for the next IDR.
+          if (tryingHardware) {
+            preferSoftwareDecode = true;
+          }
           webDecoder = null;
           waitingForKeyframe = true;
         },
@@ -251,9 +257,11 @@
       if (codecId === 1) {
         baseCfg.avc = { format: 'annexb' };
       }
+      const primaryAccel = preferSoftwareDecode ? 'prefer-software' : 'prefer-hardware';
       try {
-        webDecoder.configure(Object.assign({}, baseCfg, { hardwareAcceleration: 'prefer-hardware' }));
+        webDecoder.configure(Object.assign({}, baseCfg, { hardwareAcceleration: primaryAccel }));
       } catch (_) {
+        preferSoftwareDecode = true;
         try {
           webDecoder.configure(Object.assign({}, baseCfg, { hardwareAcceleration: 'prefer-software' }));
         } catch (_) {
@@ -715,7 +723,8 @@
         if (!found) return;
         selectedSource = found;
         const audioCheck = $('streamAudioEnableCheck');
-        if (audioCheck && found.kind !== 'synthetic' && platformCaps && platformCaps.native_capture) {
+        const wasDisabled = !!(audioCheck && audioCheck.disabled);
+        if (audioCheck && wasDisabled && found.kind !== 'synthetic' && platformCaps && platformCaps.native_capture) {
           audioCheck.checked = true;
         }
         renderCaptureSources();
@@ -808,6 +817,9 @@
     if (muteBtn) {
       muteBtn.addEventListener('click', () => {
         audioMuted = !audioMuted;
+        if (!audioMuted) {
+          ensureAudioContext(48000);
+        }
         syncAudioGain();
       });
     }
@@ -883,6 +895,8 @@
       watchBtn.addEventListener('click', async () => {
         const api = appApi();
         if (!api || typeof api.WatchLiveStream !== 'function') return;
+        // Unlock WebAudio synchronously inside the click gesture so browser autoplay never mutes game audio.
+        ensureAudioContext(48000);
         try {
           watchBtn.disabled = true;
           await api.WatchLiveStream();

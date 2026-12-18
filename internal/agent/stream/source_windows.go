@@ -168,6 +168,7 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 	startTime := time.Now()
 	frameIdx := uint64(0)
 	var consecutiveCapErrs int
+	var consecutiveEncErrs int
 
 	for {
 		s.mu.Lock()
@@ -221,14 +222,31 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 				durHNS := int64(10_000_000 / encFPS)
 				tsHNS := time.Since(startTime).Nanoseconds() / 100
 				annexB, isIDR, encErr := encoder.EncodeNV12(nv12Buf, tsHNS, durHNS)
-				if encErr == nil && len(annexB) > 0 && onFrame != nil {
+				if encErr != nil {
+					consecutiveEncErrs++
+					if consecutiveEncErrs >= 15 {
+						// Attempt one clean MFT recreate (e.g. after GPU driver TDR); fall back if still broken.
+						encoder.Close()
+						newEnc, reErr := newWinMFH264Encoder(encW, encH, encFPS, encBitrate)
+						if reErr != nil {
+							encoder = nil
+							s.runFallback(ctx, onFrame)
+							return
+						}
+						encoder = newEnc
+						consecutiveEncErrs = 0
+						encoder.ForceKeyframe()
+					}
+				} else if len(annexB) > 0 && onFrame != nil {
+					consecutiveEncErrs = 0
+					frameIdx++
 					onFrame(EncodedFrame{
+						FrameID:     uint32(frameIdx),
 						Codec:       protocol.StreamCodecH264,
 						IsKeyframe:  isIDR,
 						TimestampUs: uint32(time.Since(startTime).Microseconds()),
 						Payload:     annexB,
 					})
-					frameIdx++
 				}
 			}
 		}
@@ -241,7 +259,12 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 		timer := time.NewTimer(sleepDur)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 			return
 		case <-timer.C:
 		}

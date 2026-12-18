@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -39,6 +40,8 @@ const (
 	mftOutputCanProvideSamples  = 0x00000200
 	mfETransformNeedMoreInput   = 0xC00D6D72
 	mfETransformStreamChange    = 0xC00D6D61
+	mfENoEventsAvailable        = 0xC00D3E80
+	mfEventFlagNoWait           = 0x00000001
 	meTransformNeedInput        = 600
 	meTransformHaveOutput       = 601
 	vtBool                      = 11
@@ -82,17 +85,22 @@ var (
 	mfVideoFormatNV12       = windows.GUID{Data1: 0x3231564e, Data2: 0x0000, Data3: 0x0010, Data4: [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
 	mfVideoFormatH264       = windows.GUID{Data1: 0x34363248, Data2: 0x0000, Data3: 0x0010, Data4: [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
 
-	mfMTMajorType     = windows.GUID{Data1: 0x48eba18e, Data2: 0xf8c9, Data3: 0x4687, Data4: [8]byte{0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f}}
-	mfMTSubtype       = windows.GUID{Data1: 0xf7e34c9a, Data2: 0x42e8, Data3: 0x4714, Data4: [8]byte{0xb7, 0x4b, 0xcb, 0x29, 0xd7, 0x2c, 0x35, 0xe5}}
-	mfMTAvgBitrate    = windows.GUID{Data1: 0x20332624, Data2: 0xfb0d, Data3: 0x4d9e, Data4: [8]byte{0xbd, 0x0d, 0xcb, 0xf6, 0x78, 0x6c, 0x10, 0x2e}}
-	mfMTInterlaceMode = windows.GUID{Data1: 0xe2724bb8, Data2: 0xe676, Data3: 0x4806, Data4: [8]byte{0xb4, 0xb2, 0xa8, 0xd6, 0xef, 0xb4, 0x4c, 0xcd}}
-	mfMTFrameSize     = windows.GUID{Data1: 0x1652c33d, Data2: 0xd6b2, Data3: 0x4012, Data4: [8]byte{0xb8, 0x34, 0x72, 0x03, 0x08, 0x49, 0xa3, 0x7d}}
-	mfMTFrameRate     = windows.GUID{Data1: 0xc459a2e8, Data2: 0x3d2c, Data3: 0x4e44, Data4: [8]byte{0xb1, 0x32, 0xfe, 0xe5, 0x15, 0x6c, 0x7b, 0xb0}}
-	mfMTMPEG2Profile  = windows.GUID{Data1: 0xad76a80b, Data2: 0x2d5c, Data3: 0x4e0b, Data4: [8]byte{0xb3, 0x75, 0x64, 0xe5, 0x20, 0x13, 0x70, 0x36}}
-	mfMTMPEG2Level    = windows.GUID{Data1: 0x96f66574, Data2: 0x11c5, Data3: 0x4015, Data4: [8]byte{0x86, 0x66, 0xbf, 0xf5, 0x16, 0x43, 0x6d, 0xa7}}
-	mfTransformAsync  = windows.GUID{Data1: 0xf81a699a, Data2: 0x649a, Data3: 0x497d, Data4: [8]byte{0x8c, 0x73, 0x29, 0xf8, 0xfe, 0xd6, 0xad, 0x7a}}
-	mfTransformUnlock = windows.GUID{Data1: 0xe5666d6b, Data2: 0x3422, Data3: 0x4eb6, Data4: [8]byte{0xa4, 0x21, 0xda, 0x7d, 0xb1, 0xf8, 0xe2, 0x07}}
-	mfMFTFriendlyName = windows.GUID{Data1: 0x314ffbae, Data2: 0x5b41, Data3: 0x4c95, Data4: [8]byte{0x9c, 0x19, 0x4e, 0x7d, 0x58, 0x6f, 0xac, 0xe3}}
+	mfMTMajorType             = windows.GUID{Data1: 0x48eba18e, Data2: 0xf8c9, Data3: 0x4687, Data4: [8]byte{0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f}}
+	mfMTSubtype               = windows.GUID{Data1: 0xf7e34c9a, Data2: 0x42e8, Data3: 0x4714, Data4: [8]byte{0xb7, 0x4b, 0xcb, 0x29, 0xd7, 0x2c, 0x35, 0xe5}}
+	mfMTAvgBitrate            = windows.GUID{Data1: 0x20332624, Data2: 0xfb0d, Data3: 0x4d9e, Data4: [8]byte{0xbd, 0x0d, 0xcb, 0xf6, 0x78, 0x6c, 0x10, 0x2e}}
+	mfMTInterlaceMode         = windows.GUID{Data1: 0xe2724bb8, Data2: 0xe676, Data3: 0x4806, Data4: [8]byte{0xb4, 0xb2, 0xa8, 0xd6, 0xef, 0xb4, 0x4c, 0xcd}}
+	mfMTFrameSize             = windows.GUID{Data1: 0x1652c33d, Data2: 0xd6b2, Data3: 0x4012, Data4: [8]byte{0xb8, 0x34, 0x72, 0x03, 0x08, 0x49, 0xa3, 0x7d}}
+	mfMTFrameRate             = windows.GUID{Data1: 0xc459a2e8, Data2: 0x3d2c, Data3: 0x4e44, Data4: [8]byte{0xb1, 0x32, 0xfe, 0xe5, 0x15, 0x6c, 0x7b, 0xb0}}
+	mfMTPixelAspectRatio      = windows.GUID{Data1: 0xc6376a1e, Data2: 0x8d0a, Data3: 0x4027, Data4: [8]byte{0xbe, 0x45, 0x6d, 0x9a, 0x0a, 0xd3, 0x9b, 0xb6}}
+	mfMTDefaultStride         = windows.GUID{Data1: 0x644b4e48, Data2: 0x1e02, Data3: 0x4516, Data4: [8]byte{0xb0, 0xeb, 0xc0, 0x1c, 0xa9, 0xd4, 0x9a, 0xc6}}
+	mfMTSampleSize            = windows.GUID{Data1: 0xdad3ab78, Data2: 0x1990, Data3: 0x408b, Data4: [8]byte{0xbc, 0xe2, 0xeb, 0xa6, 0x73, 0xda, 0xcc, 0x10}}
+	mfMTFixedSizeSamples      = windows.GUID{Data1: 0xb8ebefaf, Data2: 0xb718, Data3: 0x4e04, Data4: [8]byte{0xb0, 0xa9, 0x11, 0x67, 0x75, 0xe3, 0x32, 0x1b}}
+	mfMTAllSamplesIndependent = windows.GUID{Data1: 0xc9173739, Data2: 0x5e56, Data3: 0x461c, Data4: [8]byte{0xb7, 0x13, 0x46, 0xfb, 0x99, 0x5c, 0xb9, 0x5f}}
+	mfMTMPEG2Profile          = windows.GUID{Data1: 0xad76a80b, Data2: 0x2d5c, Data3: 0x4e0b, Data4: [8]byte{0xb3, 0x75, 0x64, 0xe5, 0x20, 0x13, 0x70, 0x36}}
+	mfMTMPEG2Level            = windows.GUID{Data1: 0x96f66574, Data2: 0x11c5, Data3: 0x4015, Data4: [8]byte{0x86, 0x66, 0xbf, 0xf5, 0x16, 0x43, 0x6d, 0xa7}}
+	mfTransformAsync          = windows.GUID{Data1: 0xf81a699a, Data2: 0x649a, Data3: 0x497d, Data4: [8]byte{0x8c, 0x73, 0x29, 0xf8, 0xfe, 0xd6, 0xad, 0x7a}}
+	mfTransformUnlock         = windows.GUID{Data1: 0xe5666d6b, Data2: 0x3422, Data3: 0x4eb6, Data4: [8]byte{0xa4, 0x21, 0xda, 0x7d, 0xb1, 0xf8, 0xe2, 0x07}}
+	mfMFTFriendlyName         = windows.GUID{Data1: 0x314ffbae, Data2: 0x5b41, Data3: 0x4c95, Data4: [8]byte{0x9c, 0x19, 0x4e, 0x7d, 0x58, 0x6f, 0xac, 0xe3}}
 
 	iidIMFTransform           = windows.GUID{Data1: 0xbf94c121, Data2: 0x5b05, Data3: 0x4e6f, Data4: [8]byte{0x80, 0x00, 0xba, 0x59, 0x89, 0x61, 0x41, 0x4d}}
 	iidIMFMediaEventGenerator = windows.GUID{Data1: 0x2cd0bd52, Data2: 0xbcd5, Data3: 0x4b89, Data4: [8]byte{0xb6, 0x2c, 0xea, 0xdc, 0x0c, 0x03, 0x1e, 0x7d}}
@@ -371,16 +379,6 @@ func configureMFH264Transform(mft uintptr, name string, hw bool, width, height, 
 	}
 
 	codecAPI, _ := comQueryInterface(mft, &iidICodecAPI)
-	if codecAPI != 0 {
-		// Ultra-low-latency streaming settings: zero B-frames, CBR, 0.5s VBV cap, 2s GOP.
-		codecAPISetBool(codecAPI, &codecAPILowLatencyMode, true)
-		codecAPISetUI4(codecAPI, &codecAPIRateControlMode, avEncRateControlCBR)
-		codecAPISetUI4(codecAPI, &codecAPIMeanBitRate, uint32(bitrateKbps*1000))
-		codecAPISetUI4(codecAPI, &codecAPIBufferSize, uint32((bitrateKbps*1000/8)/2))
-		codecAPISetUI4(codecAPI, &codecAPIBPictureCount, 0)
-		codecAPISetUI4(codecAPI, &codecAPIGOPSize, uint32(fps*2))
-	}
-
 	// Configure Output Media Type (H.264) FIRST (required by Media Foundation encoders).
 	var outType uintptr
 	if hr, _, _ := procMFCreateMediaType.Call(uintptr(unsafe.Pointer(&outType))); int32(hr) < 0 || outType == 0 {
@@ -396,6 +394,7 @@ func configureMFH264Transform(mft uintptr, name string, hw bool, width, height, 
 	_ = mfAttrSetUINT32(outType, &mfMTInterlaceMode, 2) // Progressive
 	_ = mfAttrSetUINT64(outType, &mfMTFrameSize, packUint64HiLo(uint32(width), uint32(height)))
 	_ = mfAttrSetUINT64(outType, &mfMTFrameRate, packUint64HiLo(uint32(fps), 1))
+	_ = mfAttrSetUINT64(outType, &mfMTPixelAspectRatio, packUint64HiLo(1, 1))
 	_ = mfAttrSetUINT32(outType, &mfMTMPEG2Profile, eAVEncH264VProfileMain)
 	_ = mfAttrSetUINT32(outType, &mfMTMPEG2Level, eAVEncH264VLevel41)
 
@@ -405,7 +404,7 @@ func configureMFH264Transform(mft uintptr, name string, hw bool, width, height, 
 		return nil, fmt.Errorf("SetOutputType(H264) failed: 0x%08x", uint32(hr))
 	}
 
-	// Configure Input Media Type (NV12).
+	// Configure Input Media Type (NV12) with explicit stride, sample size, and square PAR (required by QSV/AMF).
 	var inType uintptr
 	if hr, _, _ := procMFCreateMediaType.Call(uintptr(unsafe.Pointer(&inType))); int32(hr) < 0 || inType == 0 {
 		comRelease(codecAPI)
@@ -419,11 +418,26 @@ func configureMFH264Transform(mft uintptr, name string, hw bool, width, height, 
 	_ = mfAttrSetUINT32(inType, &mfMTInterlaceMode, 2)
 	_ = mfAttrSetUINT64(inType, &mfMTFrameSize, packUint64HiLo(uint32(width), uint32(height)))
 	_ = mfAttrSetUINT64(inType, &mfMTFrameRate, packUint64HiLo(uint32(fps), 1))
+	_ = mfAttrSetUINT64(inType, &mfMTPixelAspectRatio, packUint64HiLo(1, 1))
+	_ = mfAttrSetUINT32(inType, &mfMTDefaultStride, uint32(width))
+	_ = mfAttrSetUINT32(inType, &mfMTSampleSize, uint32(width*height*3/2))
+	_ = mfAttrSetUINT32(inType, &mfMTFixedSizeSamples, 1)
+	_ = mfAttrSetUINT32(inType, &mfMTAllSamplesIndependent, 1)
 
 	if hr := comVtblCall(mft, 15, 0, inType, 0); int32(hr) < 0 {
 		comRelease(codecAPI)
 		comRelease(eventGen)
 		return nil, fmt.Errorf("SetInputType(NV12) failed: 0x%08x", uint32(hr))
+	}
+
+	// Apply low-latency zero-B-frame CBR settings AFTER SetOutputType/SetInputType so MFTs don't overwrite them.
+	if codecAPI != 0 {
+		codecAPISetBool(codecAPI, &codecAPILowLatencyMode, true)
+		codecAPISetUI4(codecAPI, &codecAPIRateControlMode, avEncRateControlCBR)
+		codecAPISetUI4(codecAPI, &codecAPIMeanBitRate, uint32(bitrateKbps*1000))
+		codecAPISetUI4(codecAPI, &codecAPIBufferSize, uint32((bitrateKbps*1000/8)/2))
+		codecAPISetUI4(codecAPI, &codecAPIBPictureCount, 0)
+		codecAPISetUI4(codecAPI, &codecAPIGOPSize, uint32(fps*2))
 	}
 
 	var outStreamInfo mftOutputStreamInfo
@@ -519,10 +533,15 @@ func (e *winMFH264Encoder) encodeAsyncLocked(inSample uintptr) ([]byte, bool, er
 		fed = true
 	}
 
-	for attempts := 0; attempts < 16; attempts++ {
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for attempts := 0; attempts < 200 && time.Now().Before(deadline); attempts++ {
 		var evt uintptr
-		// IMFMediaEventGenerator::GetEvent (slot 3), flags=0 (blocking wait)
-		hr := comVtblCall(e.eventGen, 3, 0, uintptr(unsafe.Pointer(&evt)))
+		// IMFMediaEventGenerator::GetEvent (slot 3), flags=MF_EVENT_FLAG_NO_WAIT so stalled drivers cannot deadlock Close().
+		hr := comVtblCall(e.eventGen, 3, mfEventFlagNoWait, uintptr(unsafe.Pointer(&evt)))
+		if uint32(hr) == mfENoEventsAvailable {
+			time.Sleep(time.Millisecond)
+			continue
+		}
 		if int32(hr) < 0 || evt == 0 {
 			return nil, false, fmt.Errorf("GetEvent failed: 0x%08x", uint32(hr))
 		}

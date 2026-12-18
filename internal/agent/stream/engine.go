@@ -140,6 +140,7 @@ type Engine struct {
 	broadcasterPacer  *InterleavedPacer
 	broadcasterCache  *RetransmitCache
 	seqCounter        atomic.Uint32
+	audioSeqCounter   atomic.Uint32
 	broadcasterTarget ABRTarget
 
 	// Viewer + Depth-1 Relay pipeline.
@@ -739,7 +740,11 @@ func (e *Engine) startBroadcasterLocked(detached *detachedPipelines) {
 			audioSrc = e.cfg.AudioFactory(req)
 		}
 	} else {
-		src, audioSrc = NewPlatformSources(req, e.broadcasterTarget)
+		platReq := req
+		if e.cfg.AudioFactory != nil {
+			platReq.AudioEnabled = false
+		}
+		src, audioSrc = NewPlatformSources(platReq, e.broadcasterTarget)
 		if e.cfg.AudioFactory != nil && audioEnabled {
 			audioSrc = e.cfg.AudioFactory(req)
 		}
@@ -847,7 +852,7 @@ func (e *Engine) onBroadcasterAudioFrame(streamHash uint32, af AudioFrame) {
 		SubType:     PacketAudio,
 		Flags:       FlagKeyframe, // preserve game audio even when a lagging viewer is in video keyframe-only mode
 		StreamHash:  streamHash,
-		Seq:         e.seqCounter.Add(1),
+		Seq:         e.audioSeqCounter.Add(1),
 		TimestampUs: af.TimestampUs,
 		FragIdx:     0,
 		FragCnt:     1,

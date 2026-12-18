@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -176,39 +177,129 @@ func comQueryInterface(obj uintptr, iid *windows.GUID) (uintptr, error) {
 	return out, nil
 }
 
-// enumWindowsTargets enumerates physical displays and visible non-cloaked top-level application/game windows.
-func enumWindowsCaptureTargets() []CaptureTarget {
-	var targets []CaptureTarget
+type dxgiOutputDesc struct {
+	DeviceName         [32]uint16
+	DesktopCoordinates winRect
+	AttachedToDesktop  int32
+	Rotation           int32
+	Monitor            uintptr
+}
 
-	// 1. Enumerate physical monitors.
-	var monitors []CaptureTarget
-	monIdx := 0
-	monCB := syscall.NewCallback(func(hMon uintptr, _ uintptr, _ uintptr, _ uintptr) uintptr {
-		var mi monitorInfoExW
-		mi.CbSize = uint32(unsafe.Sizeof(mi))
-		r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi)))
-		if r == 0 {
+var (
+	enumTargetsMu   sync.Mutex
+	enumTargetsOnce sync.Once
+	enumMonCB       uintptr
+	enumWinCB       uintptr
+	enumMonIdx      int
+	enumMonitors    []CaptureTarget
+	enumWindows     []CaptureTarget
+	enumSelfPID     uint32
+)
+
+func initEnumTargetCallbacks() {
+	enumTargetsOnce.Do(func() {
+		enumMonCB = syscall.NewCallback(func(hMon uintptr, _ uintptr, _ uintptr, _ uintptr) uintptr {
+			var mi monitorInfoExW
+			mi.CbSize = uint32(unsafe.Sizeof(mi))
+			r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi)))
+			if r == 0 {
+				return 1
+			}
+			enumMonIdx++
+			w := int(mi.RcMonitor.Right - mi.RcMonitor.Left)
+			h := int(mi.RcMonitor.Bottom - mi.RcMonitor.Top)
+			primary := (mi.DwFlags & monitorInfoPrimary) != 0
+			label := fmt.Sprintf("显示器 %d", enumMonIdx)
+			if primary {
+				label += "（主屏）"
+			}
+			enumMonitors = append(enumMonitors, CaptureTarget{
+				ID:        fmt.Sprintf("monitor:%d:%d:%d:%d:%d", enumMonIdx-1, mi.RcMonitor.Left, mi.RcMonitor.Top, w, h),
+				Kind:      "monitor",
+				Title:     label,
+				Width:     w,
+				Height:    h,
+				IsPrimary: primary,
+			})
 			return 1
-		}
-		monIdx++
-		w := int(mi.RcMonitor.Right - mi.RcMonitor.Left)
-		h := int(mi.RcMonitor.Bottom - mi.RcMonitor.Top)
-		primary := (mi.DwFlags & monitorInfoPrimary) != 0
-		label := fmt.Sprintf("显示器 %d", monIdx)
-		if primary {
-			label += "（主屏）"
-		}
-		monitors = append(monitors, CaptureTarget{
-			ID:        fmt.Sprintf("monitor:%d:%d:%d:%d:%d", monIdx-1, mi.RcMonitor.Left, mi.RcMonitor.Top, w, h),
-			Kind:      "monitor",
-			Title:     label,
-			Width:     w,
-			Height:    h,
-			IsPrimary: primary,
 		})
-		return 1
+
+		enumWinCB = syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+			vis, _, _ := procIsWindowVisible.Call(hwnd)
+			if vis == 0 {
+				return 1
+			}
+			iconic, _, _ := procIsIconic.Call(hwnd)
+			if iconic != 0 {
+				return 1
+			}
+			exStyle, _, _ := procGetWindowLongW.Call(hwnd, gwlExStyle)
+			if (exStyle & wsExToolWindow) != 0 {
+				return 1
+			}
+			var cloaked uint32
+			hr, _, _ := procDwmGetWindowAttribute.Call(hwnd, dwmwaCloaked, uintptr(unsafe.Pointer(&cloaked)), unsafe.Sizeof(cloaked))
+			if hr == 0 && cloaked != 0 {
+				return 1
+			}
+			titleLen, _, _ := procGetWindowTextLengthW.Call(hwnd)
+			if titleLen == 0 || titleLen > 512 {
+				return 1
+			}
+			var rc winRect
+			r, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
+			if r == 0 {
+				return 1
+			}
+			w := int(rc.Right - rc.Left)
+			h := int(rc.Bottom - rc.Top)
+			if w < 200 || h < 150 {
+				return 1
+			}
+			var pid uint32
+			_, _, _ = procGetWindowThreadProcID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+			if pid == 0 || pid == enumSelfPID {
+				return 1
+			}
+			buf := make([]uint16, titleLen+1)
+			_, _, _ = procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+			title := strings.TrimSpace(syscall.UTF16ToString(buf))
+			if title == "" {
+				return 1
+			}
+			procName := lookupProcessBaseName(pid)
+			enumWindows = append(enumWindows, CaptureTarget{
+				ID:          fmt.Sprintf("window:%d", hwnd),
+				Kind:        "window",
+				Title:       title,
+				ProcessName: procName,
+				PID:         pid,
+				Width:       w,
+				Height:      h,
+			})
+			return 1
+		})
 	})
-	_, _, _ = procEnumDisplayMonitors.Call(0, 0, monCB, 0)
+}
+
+// enumWindowsCaptureTargets enumerates physical displays and visible non-cloaked top-level application/game windows.
+func enumWindowsCaptureTargets() []CaptureTarget {
+	initEnumTargetCallbacks()
+
+	enumTargetsMu.Lock()
+	enumMonIdx = 0
+	enumMonitors = nil
+	enumWindows = nil
+	enumSelfPID = windows.GetCurrentProcessId()
+
+	_, _, _ = procEnumDisplayMonitors.Call(0, 0, enumMonCB, 0)
+	_, _, _ = procEnumWindows.Call(enumWinCB, 0)
+
+	monitors := append([]CaptureTarget(nil), enumMonitors...)
+	winList := append([]CaptureTarget(nil), enumWindows...)
+	enumMonitors = nil
+	enumWindows = nil
+	enumTargetsMu.Unlock()
 
 	sort.Slice(monitors, func(i, j int) bool {
 		if monitors[i].IsPrimary != monitors[j].IsPrimary {
@@ -216,67 +307,9 @@ func enumWindowsCaptureTargets() []CaptureTarget {
 		}
 		return monitors[i].ID < monitors[j].ID
 	})
-	targets = append(targets, monitors...)
 
-	// 2. Enumerate visible top-level windows (filtering out self, minimized, cloaked UWP shell, tool windows).
-	selfPID := windows.GetCurrentProcessId()
-	var winList []CaptureTarget
-	winCB := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
-		vis, _, _ := procIsWindowVisible.Call(hwnd)
-		if vis == 0 {
-			return 1
-		}
-		iconic, _, _ := procIsIconic.Call(hwnd)
-		if iconic != 0 {
-			return 1
-		}
-		exStyle, _, _ := procGetWindowLongW.Call(hwnd, gwlExStyle)
-		if (exStyle & wsExToolWindow) != 0 {
-			return 1
-		}
-		var cloaked uint32
-		hr, _, _ := procDwmGetWindowAttribute.Call(hwnd, dwmwaCloaked, uintptr(unsafe.Pointer(&cloaked)), unsafe.Sizeof(cloaked))
-		if hr == 0 && cloaked != 0 {
-			return 1
-		}
-		titleLen, _, _ := procGetWindowTextLengthW.Call(hwnd)
-		if titleLen == 0 || titleLen > 512 {
-			return 1
-		}
-		var rc winRect
-		r, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
-		if r == 0 {
-			return 1
-		}
-		w := int(rc.Right - rc.Left)
-		h := int(rc.Bottom - rc.Top)
-		if w < 200 || h < 150 {
-			return 1
-		}
-		var pid uint32
-		_, _, _ = procGetWindowThreadProcID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-		if pid == 0 || pid == selfPID {
-			return 1
-		}
-		buf := make([]uint16, titleLen+1)
-		_, _, _ = procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-		title := strings.TrimSpace(syscall.UTF16ToString(buf))
-		if title == "" {
-			return 1
-		}
-		procName := lookupProcessBaseName(pid)
-		winList = append(winList, CaptureTarget{
-			ID:          fmt.Sprintf("window:%d", hwnd),
-			Kind:        "window",
-			Title:       title,
-			ProcessName: procName,
-			PID:         pid,
-			Width:       w,
-			Height:      h,
-		})
-		return 1
-	})
-	_, _, _ = procEnumWindows.Call(winCB, 0)
+	targets := make([]CaptureTarget, 0, len(monitors)+len(winList)+1)
+	targets = append(targets, monitors...)
 	targets = append(targets, winList...)
 	targets = append(targets, SyntheticCaptureTarget())
 	return targets
@@ -395,16 +428,45 @@ func (c *winFrameCapturer) initDXGI() error {
 	}
 	defer comRelease(adapter)
 
+	// Match exact DXGI output by DesktopCoordinates (EnumDisplayMonitors order can differ from DXGI connector order).
 	var output uintptr
-	hr3 := comVtblCall(adapter, 7, uintptr(c.monIdx), uintptr(unsafe.Pointer(&output)))
-	if int32(hr3) < 0 || output == 0 {
-		// Fall back to output 0 if monitor index shifted.
-		hr3 = comVtblCall(adapter, 7, 0, uintptr(unsafe.Pointer(&output)))
-		if int32(hr3) < 0 || output == 0 {
-			comRelease(ctx)
-			comRelease(dev)
-			return fmt.Errorf("IDXGIAdapter::EnumOutputs failed: 0x%08x", uint32(hr3))
+	var fallbackOutput uintptr
+	for i := uintptr(0); i < 16; i++ {
+		var cand uintptr
+		hrOut := comVtblCall(adapter, 7, i, uintptr(unsafe.Pointer(&cand)))
+		if int32(hrOut) < 0 || cand == 0 {
+			break
 		}
+		var desc dxgiOutputDesc
+		// IDXGIOutput::GetDesc = slot 7
+		if int32(comVtblCall(cand, 7, uintptr(unsafe.Pointer(&desc)))) >= 0 && c.monW > 0 && c.monH > 0 {
+			dw := int(desc.DesktopCoordinates.Right - desc.DesktopCoordinates.Left)
+			dh := int(desc.DesktopCoordinates.Bottom - desc.DesktopCoordinates.Top)
+			if int(desc.DesktopCoordinates.Left) == c.monX && int(desc.DesktopCoordinates.Top) == c.monY && dw == c.monW && dh == c.monH {
+				output = cand
+				break
+			}
+		}
+		if i == uintptr(c.monIdx) || (fallbackOutput == 0 && i == 0) {
+			if fallbackOutput != 0 {
+				comRelease(fallbackOutput)
+			}
+			fallbackOutput = cand
+		} else {
+			comRelease(cand)
+		}
+	}
+	if output == 0 {
+		output = fallbackOutput
+		fallbackOutput = 0
+	}
+	if fallbackOutput != 0 {
+		comRelease(fallbackOutput)
+	}
+	if output == 0 {
+		comRelease(ctx)
+		comRelease(dev)
+		return errors.New("IDXGIAdapter::EnumOutputs found no matching display")
 	}
 	defer comRelease(output)
 

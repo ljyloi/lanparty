@@ -65,12 +65,11 @@ type waveFormatEx struct {
 	CbSize          uint16
 }
 
-type waveFormatExtensibleStruct struct {
-	Format        waveFormatEx
-	Samples       uint16
-	DwChannelMask uint32
-	SubFormat     windows.GUID
-}
+const (
+	// In Windows C ABI (#pragma pack(1)), WAVEFORMATEX is 18 bytes, followed by
+	// wValidBitsPerSample (2B at 18..19), dwChannelMask (4B at 20..23), and SubFormat GUID (16B at 24..39).
+	waveFormatExtensibleSubFormatOffset = 24
+)
 
 type audioClientActivationParams struct {
 	ActivationType      uint32
@@ -137,6 +136,9 @@ func audioHandlerRelease(this uintptr) uintptr {
 	h := (*audioActivateHandler)(cPtr(this))
 	n := atomic.AddInt32(&h.refCnt, -1)
 	if n == 0 {
+		if unclaimed := atomic.SwapUintptr(&h.client, 0); unclaimed != 0 {
+			comRelease(unclaimed)
+		}
 		if h.event != 0 {
 			_ = windows.CloseHandle(h.event)
 			h.event = 0
@@ -154,13 +156,15 @@ func audioHandlerCompleted(this, asyncOp uintptr) uintptr {
 		// IActivateAudioInterfaceAsyncOperation::GetActivateResult = slot 3
 		hr := comVtblCall(asyncOp, 3, uintptr(unsafe.Pointer(&actHR)), uintptr(unsafe.Pointer(&unk)))
 		if int32(hr) < 0 {
-			h.hr = int32(hr)
+			atomic.StoreInt32(&h.hr, int32(hr))
 		} else {
-			h.hr = actHR
-			h.client = unk
+			atomic.StoreInt32(&h.hr, actHR)
+			if prev := atomic.SwapUintptr(&h.client, unk); prev != 0 {
+				comRelease(prev)
+			}
 		}
 	} else {
-		h.hr = -1
+		atomic.StoreInt32(&h.hr, -1)
 	}
 	if h.event != 0 {
 		_ = windows.SetEvent(h.event)
@@ -230,13 +234,15 @@ func activateProcessLoopbackAudioClient(targetPID uint32) (uintptr, error) {
 	if err != nil || waitRes != windows.WAIT_OBJECT_0 {
 		return 0, fmt.Errorf("WASAPI process loopback activation timed out (res=%d)", waitRes)
 	}
-	if h.hr < 0 || h.client == 0 {
-		return 0, fmt.Errorf("WASAPI process loopback activate result failed: 0x%08x", uint32(h.hr))
+	actHR := atomic.LoadInt32(&h.hr)
+	unk := atomic.SwapUintptr(&h.client, 0)
+	if actHR < 0 || unk == 0 {
+		comRelease(unk)
+		return 0, fmt.Errorf("WASAPI process loopback activate result failed: 0x%08x", uint32(actHR))
 	}
 
-	audioClient, err := comQueryInterface(h.client, &iidIAudioClient)
-	comRelease(h.client)
-	h.client = 0
+	audioClient, err := comQueryInterface(unk, &iidIAudioClient)
+	comRelease(unk)
 	if err != nil {
 		return 0, err
 	}
@@ -353,7 +359,11 @@ func (s *winWASAPISource) loop(ctx context.Context, onFrame func(AudioFrame)) {
 		}
 		client = c
 	}
-	defer comRelease(client)
+	defer func() {
+		if client != 0 {
+			comRelease(client)
+		}
+	}()
 
 	if processMode {
 		// Process loopback does NOT support GetMixFormat; pass an explicit 48 kHz stereo float32 format.
@@ -373,6 +383,7 @@ func (s *winWASAPISource) loop(ctx context.Context, onFrame func(AudioFrame)) {
 		if int32(hr) < 0 {
 			// Fallback to default render loopback if Process Loopback initialization fails on older Win10 builds.
 			comRelease(client)
+			client = 0
 			c, err := activateDefaultRenderLoopbackAudioClient()
 			if err != nil {
 				return
@@ -395,10 +406,14 @@ func (s *winWASAPISource) loop(ctx context.Context, onFrame func(AudioFrame)) {
 		if wfx.WFormatTag == waveFormatIEEEFloat {
 			isFloat32 = true
 		} else if wfx.WFormatTag == waveFormatExtensible && wfx.CbSize >= 22 {
-			ext := (*waveFormatExtensibleStruct)(cPtr(mixPtr))
-			isFloat32 = (ext.SubFormat == ksSubtypeIEEEFloat)
+			subFmt := *(*windows.GUID)(unsafe.Add(cPtr(mixPtr), waveFormatExtensibleSubFormatOffset))
+			isFloat32 = (subFmt == ksSubtypeIEEEFloat)
 		} else {
 			isFloat32 = false
+		}
+		if srcRate <= 0 || srcChannels <= 0 || srcChannels > 8 {
+			_, _, _ = procCoTaskMemFree.Call(mixPtr)
+			return
 		}
 
 		// IAudioClient::Initialize = slot 3

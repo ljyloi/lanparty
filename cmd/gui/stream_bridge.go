@@ -129,7 +129,7 @@ func (b *streamMediaBridge) ensureStarted() (StreamBridgeInfo, error) {
 		if err != nil {
 			return
 		}
-		ch := make(chan []byte, 16)
+		ch := make(chan []byte, 32)
 		b.mu.Lock()
 		if len(b.clients) >= maxStreamBridgeClients {
 			b.mu.Unlock()
@@ -226,7 +226,7 @@ func (b *streamMediaBridge) pushFrame(frame stream.DecodedFrame) {
 	binary.BigEndian.PutUint32(msg[6:10], frame.TimestampUs)
 	copy(msg[10:], frame.Payload)
 
-	b.broadcastLocked(msg)
+	b.broadcastLocked(msg, true)
 	b.mu.Unlock()
 }
 
@@ -263,15 +263,22 @@ func (b *streamMediaBridge) pushAudio(audio stream.DecodedAudio) {
 	for i, s := range audio.PCM {
 		binary.LittleEndian.PutUint16(msg[8+i*2:10+i*2], uint16(s))
 	}
-	b.broadcastLocked(msg)
+	// Audio never evicts already-queued video IDR keyframes if a consumer briefly stalls.
+	b.broadcastLocked(msg, false)
 	b.mu.Unlock()
 }
 
-func (b *streamMediaBridge) broadcastLocked(msg []byte) {
+func (b *streamMediaBridge) broadcastLocked(msg []byte, allowEvictOldest bool) {
 	for _, ch := range b.clients {
+		if !allowEvictOldest && len(ch) >= (cap(ch)*3)/4 {
+			continue
+		}
 		select {
 		case ch <- msg:
 		default:
+			if !allowEvictOldest {
+				continue
+			}
 			// Drop oldest queued frame so live playback stays at minimum latency.
 			select {
 			case <-ch:
