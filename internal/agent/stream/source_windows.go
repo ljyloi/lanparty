@@ -158,12 +158,14 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	_, _, _ = procCoInitializeEx.Call(0, coinitMultithreaded)
-	defer procCoUninitialize.Call()
+	hrCo, _, _ := procCoInitializeEx.Call(0, coinitMultithreaded)
+	if hrCo == 0 || hrCo == 1 {
+		defer procCoUninitialize.Call()
+	}
 
 	capturer, err := newWinFrameCapturer(s.sourceID, s.sourceKind)
 	if err != nil {
-		s.runFallback(ctx, onFrame)
+		s.runFallback(ctx, onFrame, 0)
 		return
 	}
 	defer capturer.Close()
@@ -176,7 +178,7 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 	encW, encH, encFPS, encBitrate := normalizeEncodeParams(cur)
 	encoder, err := newWinMFVideoEncoder(wantCodec, encW, encH, encFPS, encBitrate)
 	if err != nil {
-		s.runFallback(ctx, onFrame)
+		s.runFallback(ctx, onFrame, 0)
 		return
 	}
 	encCodec := wantCodec
@@ -203,23 +205,28 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 		wantW, wantH, wantFPS, wantBitrate := normalizeEncodeParams(want)
 
 		// Recreate MFT cleanly if codec, resolution, or FPS tier changed; hot-update bitrate otherwise.
-		if wantCodec != encCodec || wantW != encW || wantH != encH || wantFPS != encFPS {
+		// Skip codec-only recreate when the active encoder already fell back to wantCodec (e.g. AV1->H.264).
+		codecMismatch := wantCodec != encCodec && (encoder == nil || wantCodec != encoder.codec)
+		if codecMismatch || wantW != encW || wantH != encH || wantFPS != encFPS {
 			if encoder != nil {
 				encoder.Close()
 			}
 			newEnc, encErr := newWinMFVideoEncoder(wantCodec, wantW, wantH, wantFPS, wantBitrate)
 			if encErr != nil {
 				encoder = nil
-				s.runFallback(ctx, onFrame)
+				s.runFallback(ctx, onFrame, frameIdx)
 				return
 			}
 			encoder = newEnc
 			encCodec = wantCodec
 			encW, encH, encFPS, encBitrate = wantW, wantH, wantFPS, wantBitrate
 			wantKF = true
-		} else if wantBitrate != encBitrate {
-			encoder.SetBitrate(wantBitrate)
-			encBitrate = wantBitrate
+		} else {
+			encCodec = wantCodec
+			if wantBitrate != encBitrate {
+				encoder.SetBitrate(wantBitrate)
+				encBitrate = wantBitrate
+			}
 		}
 
 		if wantKF || frameIdx == 0 {
@@ -236,7 +243,7 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 					encoder.Close()
 					encoder = nil
 				}
-				s.runFallback(ctx, onFrame)
+				s.runFallback(ctx, onFrame, frameIdx)
 				return
 			}
 		} else if len(bgra) > 0 && srcW > 0 && srcH > 0 {
@@ -245,7 +252,7 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 			if len(nv12Buf) > 0 {
 				durHNS := int64(10_000_000 / encFPS)
 				tsHNS := time.Since(startTime).Nanoseconds() / 100
-				bitstream, isIDR, encErr := encoder.EncodeNV12(nv12Buf, tsHNS, durHNS)
+				frames, encErr := encoder.EncodeNV12(nv12Buf, tsHNS, durHNS)
 				if encErr != nil {
 					consecutiveEncErrs++
 					if consecutiveEncErrs >= 15 {
@@ -254,25 +261,31 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 						newEnc, reErr := newWinMFVideoEncoder(encCodec, encW, encH, encFPS, encBitrate)
 						if reErr != nil {
 							encoder = nil
-							s.runFallback(ctx, onFrame)
+							s.runFallback(ctx, onFrame, frameIdx)
 							return
 						}
 						encoder = newEnc
 						consecutiveEncErrs = 0
 						encoder.ForceKeyframe()
 					}
-				} else if len(bitstream) > 0 && onFrame != nil {
+				} else if len(frames) > 0 && onFrame != nil {
 					consecutiveEncErrs = 0
-					frameIdx++
-					onFrame(EncodedFrame{
-						FrameID:     uint32(frameIdx),
-						Codec:       encoder.codec,
-						IsKeyframe:  isIDR,
-						TimestampUs: uint32(time.Since(startTime).Microseconds()),
-						Width:       encW,
-						Height:      encH,
-						Payload:     bitstream,
-					})
+					baseTsUs := uint32(time.Since(startTime).Microseconds())
+					for _, fr := range frames {
+						if len(fr.data) == 0 {
+							continue
+						}
+						frameIdx++
+						onFrame(EncodedFrame{
+							FrameID:     uint32(frameIdx),
+							Codec:       encoder.codec,
+							IsKeyframe:  fr.isKey,
+							TimestampUs: baseTsUs,
+							Width:       encW,
+							Height:      encH,
+							Payload:     fr.data,
+						})
+					}
 				}
 			}
 		}
@@ -297,7 +310,7 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 	}
 }
 
-func (s *winH264Source) runFallback(ctx context.Context, onFrame func(EncodedFrame)) {
+func (s *winH264Source) runFallback(ctx context.Context, onFrame func(EncodedFrame), baseFrameID uint64) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -307,7 +320,16 @@ func (s *winH264Source) runFallback(ctx context.Context, onFrame func(EncodedFra
 	s.fallback = fb
 	s.mu.Unlock()
 
-	_ = fb.Start(ctx, onFrame)
+	wrapped := onFrame
+	if onFrame != nil && baseFrameID > 0 {
+		offset := uint32(baseFrameID)
+		wrapped = func(f EncodedFrame) {
+			f.FrameID += offset
+			onFrame(f)
+		}
+	}
+
+	_ = fb.Start(ctx, wrapped)
 	<-ctx.Done()
 	fb.Close()
 }

@@ -318,3 +318,181 @@ func TestEngineDynamicCodecHotSwitch(t *testing.T) {
 		}
 	}
 }
+
+func TestAV1ParamCacheInjectsSeqHeaderOnBareKeyframe(t *testing.T) {
+	makeOBU := func(obuType byte, payload []byte) []byte {
+		hdr := (obuType << 3) | 0x02 // obu_has_size_field = 1
+		out := []byte{hdr}
+		n := uint64(len(payload))
+		for {
+			b := byte(n & 0x7F)
+			n >>= 7
+			if n != 0 {
+				b |= 0x80
+			}
+			out = append(out, b)
+			if n == 0 {
+				break
+			}
+		}
+		return append(out, payload...)
+	}
+
+	var cache AV1ParamCache
+	td := makeOBU(2, nil)                                // OBU_TEMPORAL_DELIMITER
+	seqHdr := makeOBU(1, []byte{0x00, 0x00, 0x00, 0x42}) // seq_profile=0, reduced_still_picture_header=0
+	keyFrame := makeOBU(6, []byte{0x00, 0xAA, 0xBB})     // show_existing_frame=0, frame_type=0 (KEY_FRAME)
+	interFrame := makeOBU(6, []byte{0x20, 0xCC, 0xDD})   // show_existing_frame=0, frame_type=1 (INTER_FRAME)
+
+	// Frame 0 carries Sequence Header -> cached and returned unchanged.
+	frame0 := bytes.Join([][]byte{td, seqHdr, keyFrame}, nil)
+	norm0, isKey0 := cache.ProcessAccessUnit(frame0, false)
+	if !isKey0 || !bytes.Equal(norm0, frame0) {
+		t.Fatalf("expected frame 0 to be keyframe and unchanged")
+	}
+
+	// Inter-frame passes through unchanged with isKey=false.
+	pFrame := bytes.Join([][]byte{td, interFrame}, nil)
+	normP, isKeyP := cache.ProcessAccessUnit(pFrame, false)
+	if isKeyP || !bytes.Equal(normP, pFrame) {
+		t.Fatalf("expected inter-frame to be non-keyframe and unchanged")
+	}
+
+	// Bare keyframe without inline Sequence Header -> detected via frame_type==0 and SeqHdr injected after TD!
+	bareKey := bytes.Join([][]byte{td, keyFrame}, nil)
+	normKey, isKey1 := cache.ProcessAccessUnit(bareKey, false)
+	if !isKey1 {
+		t.Fatalf("expected bare AV1 KEY_FRAME OBU to be detected as keyframe")
+	}
+	wantInjected := bytes.Join([][]byte{td, seqHdr, keyFrame}, nil)
+	if !bytes.Equal(normKey, wantInjected) {
+		t.Fatalf("expected cached Sequence Header injected after TD:\ngot:  %x\nwant: %x", normKey, wantInjected)
+	}
+
+	// CleanPoint hint also forces Sequence Header injection even if OBU payload is opaque.
+	opaqueClean := bytes.Join([][]byte{td, interFrame}, nil)
+	normCP, isKeyCP := cache.ProcessAccessUnit(opaqueClean, true)
+	if !isKeyCP || !bytes.HasPrefix(normCP, append(append([]byte(nil), td...), seqHdr...)) {
+		t.Fatalf("expected cleanPointHint=true to mark keyframe and inject cached Sequence Header")
+	}
+}
+
+func TestHEVCParamCacheCanonicalOrderWhenPartialParams(t *testing.T) {
+	var cache HEVCParamCache
+	sc4 := []byte{0, 0, 0, 1}
+	vps := []byte{32 << 1, 0x01, 0xAA}
+	sps := []byte{33 << 1, 0x01, 0xBB}
+	pps := []byte{34 << 1, 0x01, 0xCC}
+	idr := []byte{19 << 1, 0x01, 0xDD}
+
+	// Prime cache with full VPS+SPS+PPS+IDR.
+	_, _ = cache.ProcessAccessUnit(bytes.Join([][]byte{sc4, vps, sc4, sps, sc4, pps, sc4, idr}, nil))
+
+	// Partial IRAP containing SPS + IDR (missing VPS and PPS) must come out strictly VPS -> SPS -> PPS -> IDR.
+	partial := bytes.Join([][]byte{sc4, sps, sc4, idr}, nil)
+	got, isKey := cache.ProcessAccessUnit(partial)
+	if !isKey {
+		t.Fatalf("expected isKey=true")
+	}
+	nalus := splitAnnexBNALUs(got)
+	if len(nalus) != 4 {
+		t.Fatalf("expected 4 NALUs, got %d", len(nalus))
+	}
+	gotTypes := []byte{(nalus[0][0] >> 1) & 0x3F, (nalus[1][0] >> 1) & 0x3F, (nalus[2][0] >> 1) & 0x3F, (nalus[3][0] >> 1) & 0x3F}
+	wantTypes := []byte{32, 33, 34, 19}
+	if !bytes.Equal(gotTypes, wantTypes) {
+		t.Fatalf("canonical order mismatch: got %v, want %v", gotTypes, wantTypes)
+	}
+}
+
+type syncCallbackSource struct {
+	mu      sync.Mutex
+	codec   protocol.StreamCodec
+	onFrame func(EncodedFrame)
+}
+
+func (s *syncCallbackSource) Start(_ context.Context, onFrame func(EncodedFrame)) error {
+	s.mu.Lock()
+	s.onFrame = onFrame
+	c := s.codec
+	s.mu.Unlock()
+	// Synchronously invoke onFrame inside Start to prove Engine.mu is NOT held during Start.
+	if onFrame != nil {
+		onFrame(EncodedFrame{FrameID: 1, Codec: c, IsKeyframe: true, Payload: []byte{0, 0, 0, 1, 0x65}})
+	}
+	return nil
+}
+
+func (s *syncCallbackSource) SetTarget(_ ABRTarget) {
+	s.mu.Lock()
+	cb := s.onFrame
+	c := s.codec
+	s.mu.Unlock()
+	// Synchronously invoke onFrame inside SetTarget (models VTCompressionSessionInvalidate waiting on callback).
+	if cb != nil {
+		cb(EncodedFrame{FrameID: 2, Codec: c, IsKeyframe: true, Payload: []byte{0, 0, 0, 1, 0x65}})
+	}
+}
+
+func (s *syncCallbackSource) SetCodec(codec protocol.StreamCodec) {
+	s.mu.Lock()
+	s.codec = codec
+	cb := s.onFrame
+	s.mu.Unlock()
+	if cb != nil {
+		cb(EncodedFrame{FrameID: 3, Codec: codec, IsKeyframe: true, Payload: []byte{0, 0, 0, 1, 0x65}})
+	}
+}
+
+func (s *syncCallbackSource) RequestKeyframe() {}
+func (s *syncCallbackSource) Close()           {}
+
+func TestEngineNoDeadlockOnReEntrantSourceCallback(t *testing.T) {
+	syncSrc := &syncCallbackSource{codec: protocol.StreamCodecHEVC}
+	eng, err := NewEngine(EngineConfig{
+		LocalPeerID:      1,
+		LocalVirtualIP:   "127.0.0.1",
+		ListenPort:       0,
+		AllowRelay:       true,
+		UploadBudgetMbps: 12,
+		SourceFactory: func(req protocol.StreamStartRequest, _ ABRTarget) FrameSource {
+			syncSrc.codec = req.Codec
+			return syncSrc
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		info := &protocol.StreamInfo{
+			StreamID: "reentrant-1", StreamerPeerID: 1, StreamerIP: "127.0.0.1",
+			StreamPort: eng.LocalPort(), Codec: protocol.StreamCodecHEVC, Width: 1280, Height: 720, FPS: 30, BitrateKbps: 2500,
+		}
+		makeSync := func(ver uint64, c protocol.StreamCodec) protocol.StreamSyncEvent {
+			return protocol.StreamSyncEvent{
+				RoomCode: "DEAD", Active: true, Stream: info,
+				Topology: &protocol.StreamTopologyEvent{
+					RoomCode: "DEAD", StreamID: info.StreamID, Version: ver, Active: true, NegotiatedCodec: c,
+					Nodes: []protocol.StreamTreeEdge{{PeerID: 1, VirtualIP: "127.0.0.1", StreamPort: eng.LocalPort(), Depth: 0}},
+				},
+			}
+		}
+		eng.ApplyStreamSync(makeSync(1, protocol.StreamCodecHEVC))
+		eng.ApplyStreamSync(makeSync(2, protocol.StreamCodecH264))
+		eng.SetPreferences(true, 8)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadlock detected when FrameSource synchronously invokes onFrame during Start/SetCodec/SetTarget")
+	}
+
+	if got := eng.Snapshot().Codec; got != protocol.StreamCodecH264 {
+		t.Fatalf("expected actual codec H.264 after re-entrant hot-switch, got %q", got)
+	}
+}

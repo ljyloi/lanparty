@@ -134,14 +134,15 @@ type Engine struct {
 	relayBlockReason string
 
 	// Broadcaster pipeline.
-	source            FrameSource
-	audioSource       AudioSource
-	abr               *ABRController
-	broadcasterPacer  *InterleavedPacer
-	broadcasterCache  *RetransmitCache
-	seqCounter        atomic.Uint32
-	audioSeqCounter   atomic.Uint32
-	broadcasterTarget ABRTarget
+	source                 FrameSource
+	audioSource            AudioSource
+	abr                    *ABRController
+	broadcasterPacer       *InterleavedPacer
+	broadcasterCache       *RetransmitCache
+	seqCounter             atomic.Uint32
+	audioSeqCounter        atomic.Uint32
+	broadcasterTarget      ABRTarget
+	broadcasterActualCodec protocol.StreamCodec
 
 	// Viewer + Depth-1 Relay pipeline.
 	receiver   *FrameReceiver
@@ -237,12 +238,15 @@ func (e *Engine) SetPreferences(allowRelay bool, uploadBudgetMbps int) {
 	if e.relay != nil {
 		e.relay.SetAllowRelay(allowRelay)
 	}
+	var targetSrc FrameSource
+	var newTarget ABRTarget
+	var hasNewTarget bool
 	if e.abr != nil {
 		target := e.abr.SetUploadBudgetAndFanout(uploadBudgetMbps, max(1, len(e.children)))
 		e.broadcasterTarget = target
-		if e.source != nil {
-			e.source.SetTarget(target)
-		}
+		targetSrc = e.source
+		newTarget = target
+		hasNewTarget = targetSrc != nil
 		if e.broadcasterPacer != nil {
 			e.broadcasterPacer.SetTargetKbps(target.BitrateKbps)
 		}
@@ -253,6 +257,10 @@ func (e *Engine) SetPreferences(allowRelay bool, uploadBudgetMbps int) {
 	hw := append([]protocol.StreamCodec(nil), e.hwDecoders...)
 	sw := append([]protocol.StreamCodec(nil), e.swDecoders...)
 	e.mu.Unlock()
+
+	if hasNewTarget {
+		targetSrc.SetTarget(newTarget)
+	}
 
 	// If currently subscribed, push updated relay preference & upload budget to the tree scheduler.
 	if changed && watching && sendSig != nil && streamID != "" {
@@ -521,20 +529,23 @@ func (e *Engine) ApplyStreamSync(evt protocol.StreamSyncEvent) {
 		return
 	}
 
+	var ops pendingSourceOps
 	cpInfo := *evt.Stream
 	e.roomStream = &cpInfo
 	if evt.Topology != nil {
-		e.applyTopologyLocked(*evt.Topology, &detached)
+		e.applyTopologyLocked(*evt.Topology, &detached, &ops)
 	}
 	e.mu.Unlock()
 
 	stopDetached(detached.src, detached.audioSrc, detached.pacers...)
+	e.runPendingSourceOps(ops)
 	e.notifyState()
 }
 
 // ApplyTopology applies a standalone StreamTopologyEvent update.
 func (e *Engine) ApplyTopology(topo protocol.StreamTopologyEvent) {
 	var detached detachedPipelines
+	var ops pendingSourceOps
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
@@ -553,19 +564,75 @@ func (e *Engine) ApplyTopology(topo protocol.StreamTopologyEvent) {
 		e.notifyState()
 		return
 	}
-	e.applyTopologyLocked(topo, &detached)
+	e.applyTopologyLocked(topo, &detached, &ops)
 	e.mu.Unlock()
 
 	stopDetached(detached.src, detached.audioSrc, detached.pacers...)
+	e.runPendingSourceOps(ops)
 	e.notifyState()
 }
 
-func (e *Engine) applyTopologyLocked(topo protocol.StreamTopologyEvent, detached *detachedPipelines) {
+type pendingSourceOps struct {
+	startSrc        FrameSource
+	startAudio      AudioSource
+	startStreamID   string
+	startStreamHash uint32
+
+	setCodecSrc FrameSource
+	setCodec    protocol.StreamCodec
+
+	setTargetSrc FrameSource
+	setTarget    ABRTarget
+	hasTarget    bool
+}
+
+func (e *Engine) runPendingSourceOps(ops pendingSourceOps) {
+	if ops.startSrc != nil {
+		e.mu.Lock()
+		stillCurrent := !e.closed && e.source == ops.startSrc
+		e.mu.Unlock()
+		if stillCurrent {
+			streamID := ops.startStreamID
+			streamHash := ops.startStreamHash
+			_ = ops.startSrc.Start(e.ctx, func(frame EncodedFrame) {
+				e.onBroadcasterEncodedFrame(streamID, streamHash, frame)
+			})
+		}
+	}
+	if ops.startAudio != nil {
+		e.mu.Lock()
+		stillCurrent := !e.closed && e.audioSource == ops.startAudio
+		e.mu.Unlock()
+		if stillCurrent {
+			streamHash := ops.startStreamHash
+			_ = ops.startAudio.Start(e.ctx, func(af AudioFrame) {
+				e.onBroadcasterAudioFrame(streamHash, af)
+			})
+		}
+	}
+	if ops.setCodecSrc != nil && ops.setCodec != "" {
+		if cs, ok := ops.setCodecSrc.(CodecSwitchableSource); ok {
+			cs.SetCodec(ops.setCodec)
+		}
+	}
+	if ops.setTargetSrc != nil && ops.hasTarget {
+		ops.setTargetSrc.SetTarget(ops.setTarget)
+	}
+}
+
+func (e *Engine) applyTopologyLocked(topo protocol.StreamTopologyEvent, detached *detachedPipelines, ops *pendingSourceOps) {
+	prevNegotiatedCodec := protocol.StreamCodec("")
+	if e.topology != nil {
+		prevNegotiatedCodec = e.topology.NegotiatedCodec
+	}
 	cpTopo := topo
 	cpTopo.Nodes = append([]protocol.StreamTreeEdge(nil), topo.Nodes...)
 	e.topology = &cpTopo
 
 	streamChanged := e.activeStreamID != topo.StreamID
+	if topo.NegotiatedCodec != "" && topo.NegotiatedCodec != prevNegotiatedCodec {
+		e.broadcasterActualCodec = ""
+	}
 	e.activeStreamID = topo.StreamID
 	e.activeStreamHash = HashStreamID(topo.StreamID)
 
@@ -624,19 +691,19 @@ func (e *Engine) applyTopologyLocked(topo protocol.StreamTopologyEvent, detached
 		e.parentAddr = nil
 
 		if streamChanged || e.broadcasterPacer == nil {
-			e.startBroadcasterLocked(detached)
-		}
-		if topo.NegotiatedCodec != "" {
-			if cs, ok := e.source.(CodecSwitchableSource); ok {
-				cs.SetCodec(topo.NegotiatedCodec)
-			}
+			e.startBroadcasterLocked(detached, ops)
+		} else if topo.NegotiatedCodec != "" && e.source != nil {
+			ops.setCodecSrc = e.source
+			ops.setCodec = topo.NegotiatedCodec
 		}
 		if e.abr != nil {
 			e.abr.SyncChildren(childIDs)
 			target := e.abr.SetUploadBudgetAndFanout(e.uploadBudgetMbps, max(1, len(pacerChildren)))
 			e.broadcasterTarget = target
 			if e.source != nil {
-				e.source.SetTarget(target)
+				ops.setTargetSrc = e.source
+				ops.setTarget = target
+				ops.hasTarget = true
 			}
 			if e.broadcasterPacer != nil {
 				e.broadcasterPacer.SetTargetKbps(target.BitrateKbps)
@@ -695,7 +762,7 @@ func (e *Engine) maybeEnsureDirectEdgeLocked(remotePeerID uint64) {
 	}()
 }
 
-func (e *Engine) startBroadcasterLocked(detached *detachedPipelines) {
+func (e *Engine) startBroadcasterLocked(detached *detachedPipelines, ops *pendingSourceOps) {
 	oldS, oldA, oldP := e.detachBroadcasterLocked()
 	detached.add(oldS, oldP)
 	detached.addAudio(oldA)
@@ -734,6 +801,7 @@ func (e *Engine) startBroadcasterLocked(detached *detachedPipelines) {
 		UploadBudgetMbps: e.uploadBudgetMbps,
 	})
 	e.broadcasterTarget = e.abr.Target()
+	e.broadcasterActualCodec = ""
 	e.broadcasterCache = NewRetransmitCache(defaultCacheSize, defaultCacheTTL)
 	e.broadcasterPacer = NewInterleavedPacer(e.sendUDPToPeer, e.cfg.PacerInterval, e.broadcasterTarget.BitrateKbps)
 	e.broadcasterPacer.Start()
@@ -763,16 +831,10 @@ func (e *Engine) startBroadcasterLocked(detached *detachedPipelines) {
 	e.source = src
 	e.audioSource = audioSrc
 
-	streamID := e.activeStreamID
-	streamHash := e.activeStreamHash
-	_ = src.Start(e.ctx, func(frame EncodedFrame) {
-		e.onBroadcasterEncodedFrame(streamID, streamHash, frame)
-	})
-	if audioSrc != nil {
-		_ = audioSrc.Start(e.ctx, func(af AudioFrame) {
-			e.onBroadcasterAudioFrame(streamHash, af)
-		})
-	}
+	ops.startSrc = src
+	ops.startAudio = audioSrc
+	ops.startStreamID = e.activeStreamID
+	ops.startStreamHash = e.activeStreamHash
 }
 
 func (e *Engine) detachBroadcasterLocked() (FrameSource, AudioSource, *InterleavedPacer) {
@@ -784,6 +846,7 @@ func (e *Engine) detachBroadcasterLocked() (FrameSource, AudioSource, *Interleav
 	e.broadcasterPacer = nil
 	e.broadcasterCache = nil
 	e.abr = nil
+	e.broadcasterActualCodec = ""
 	return src, audioSrc, pacer
 }
 
@@ -890,6 +953,9 @@ func (e *Engine) onBroadcasterEncodedFrame(streamID string, streamHash uint32, f
 	pacer := e.broadcasterPacer
 	cache := e.broadcasterCache
 	activeHash := e.activeStreamHash
+	if activeHash == streamHash && frame.Codec != "" {
+		e.broadcasterActualCodec = frame.Codec
+	}
 	e.mu.Unlock()
 	if pacer == nil || cache == nil || activeHash != streamHash {
 		return
@@ -1367,6 +1433,9 @@ func (e *Engine) Snapshot() TelemetrySnapshot {
 		snap.Height = e.broadcasterTarget.Height
 		snap.FPS = e.broadcasterTarget.FPS
 		snap.TargetBitrateKbps = e.broadcasterTarget.BitrateKbps
+	}
+	if e.mode == "broadcasting" && e.broadcasterActualCodec != "" {
+		snap.Codec = e.broadcasterActualCodec
 	}
 	if e.broadcasterPacer != nil {
 		pkts, _, _ := e.broadcasterPacer.Stats()

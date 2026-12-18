@@ -210,7 +210,8 @@ struct lp_darwin_session {
     atomic_int cur_width;
     atomic_int cur_height;
 
-    int codec_id; // 1 = H.264, 2 = HEVC
+    int requested_codec_id; // last codec requested by Go (prevents 1Hz HEVC fallback thrashing)
+    int codec_id;           // actual active codec: 1 = H.264, 2 = HEVC
     int width;
     int height;
     int fps;
@@ -325,11 +326,12 @@ static void lp_vt_output_callback(
         return;
     }
 
+    size_t lengthAtOffset = 0;
     size_t totalLength = 0;
     char *dataPtr = NULL;
-    OSStatus bbErr = CMBlockBufferGetDataPointer(blockBuf, 0, NULL, &totalLength, &dataPtr);
+    OSStatus bbErr = CMBlockBufferGetDataPointer(blockBuf, 0, &lengthAtOffset, &totalLength, &dataPtr);
     uint8_t *contig = NULL;
-    if (bbErr != kCMBlockBufferNoErr || !dataPtr) {
+    if (bbErr != kCMBlockBufferNoErr || !dataPtr || lengthAtOffset < totalLength) {
         totalLength = CMBlockBufferGetDataLength(blockBuf);
         if (totalLength == 0) {
             free(outBuf);
@@ -464,20 +466,41 @@ static VTCompressionSessionRef lp_vt_create_session(lp_darwin_session_t *s, int 
 }
 
 API_AVAILABLE(macos(12.3))
-@interface LPDarwinStreamDelegate : NSObject <SCStreamOutput, SCStreamDelegate>
-@property (nonatomic, assign) lp_darwin_session_t *session;
+@interface LPDarwinStreamDelegate : NSObject <SCStreamOutput, SCStreamDelegate> {
+    _Atomic(lp_darwin_session_t *) _session;
+}
+- (void)setSessionPtr:(lp_darwin_session_t *)session;
+- (lp_darwin_session_t *)sessionPtr;
 @end
 
 @implementation LPDarwinStreamDelegate
 
+- (void)setSessionPtr:(lp_darwin_session_t *)session {
+    atomic_store_explicit(&_session, session, memory_order_release);
+}
+
+- (lp_darwin_session_t *)sessionPtr {
+    return atomic_load_explicit(&_session, memory_order_acquire);
+}
+
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
     (void)stream;
-    lp_darwin_session_t *s = self.session;
+    lp_darwin_session_t *s = [self sessionPtr];
     if (!s || atomic_load(&s->stopped) != 0 || !sampleBuffer || !CMSampleBufferIsValid(sampleBuffer)) {
         return;
     }
 
     if (type == SCStreamOutputTypeScreen) {
+        // Only encode complete frames; skip idle/blank/suspended ScreenCaptureKit notifications.
+        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+        if (attachments && CFArrayGetCount(attachments) > 0) {
+            NSDictionary *att = (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
+            NSNumber *statusNum = att ? att[SCStreamFrameInfoStatus] : nil;
+            if (statusNum && (SCFrameStatus)[statusNum integerValue] != SCFrameStatusComplete) {
+                return;
+            }
+        }
+
         CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
         if (!imgBuf) return;
 
@@ -486,10 +509,20 @@ API_AVAILABLE(macos(12.3))
             pts = CMTimeMake((int64_t)(lp_now_us() - s->start_us), 1000000);
         }
 
+        // Retain vt and snapshot fps under s->mu, then unlock BEFORE VTCompressionSessionEncodeFrame
+        // so synchronous VT callbacks can never invert lock ordering with Engine.mu / s->mu.
+        VTCompressionSessionRef vt = NULL;
+        int fps = 30;
         pthread_mutex_lock(&s->mu);
-        VTCompressionSessionRef vt = s->vt;
-        if (vt && atomic_load(&s->stopped) == 0) {
-            CMTime dur = CMTimeMake(1, s->fps > 0 ? s->fps : 30);
+        if (s->vt && atomic_load(&s->stopped) == 0) {
+            vt = s->vt;
+            CFRetain(vt);
+            fps = s->fps > 0 ? s->fps : 30;
+        }
+        pthread_mutex_unlock(&s->mu);
+
+        if (vt) {
+            CMTime dur = CMTimeMake(1, fps);
             CFDictionaryRef frameProps = NULL;
             if (atomic_exchange(&s->force_keyframe, 0) != 0) {
                 const void *keys[1] = {kVTEncodeFrameOptionKey_ForceKeyFrame};
@@ -501,8 +534,8 @@ API_AVAILABLE(macos(12.3))
             }
             VTCompressionSessionEncodeFrame(vt, imgBuf, pts, dur, frameProps, NULL, NULL);
             if (frameProps) CFRelease(frameProps);
+            CFRelease(vt);
         }
-        pthread_mutex_unlock(&s->mu);
         return;
     }
 
@@ -623,13 +656,19 @@ lp_darwin_session_t *lp_darwin_session_start(
             SCContentFilter *filter = nil;
             BOOL isWindow = (source_kind && strcmp(source_kind, "window") == 0) ||
                             (source_id && strncmp(source_id, "window:", 7) == 0);
-            if (isWindow && source_id && strncmp(source_id, "window:", 7) == 0) {
-                uint32_t targetWinID = (uint32_t)strtoul(source_id + 7, NULL, 10);
-                for (SCWindow *w in shareContent.windows) {
-                    if (w.windowID == targetWinID) {
-                        filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:w];
-                        break;
+            if (isWindow) {
+                if (source_id && strncmp(source_id, "window:", 7) == 0) {
+                    uint32_t targetWinID = (uint32_t)strtoul(source_id + 7, NULL, 10);
+                    for (SCWindow *w in shareContent.windows) {
+                        if (w.windowID == targetWinID) {
+                            filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:w];
+                            break;
+                        }
                     }
+                }
+                // Never silently fall back to capturing the entire primary display when a specific window was requested.
+                if (!filter) {
+                    return NULL;
                 }
             }
             if (!filter) {
@@ -660,7 +699,8 @@ lp_darwin_session_t *lp_darwin_session_start(
             atomic_init(&s->cur_height, height);
             s->session_id = session_id;
             s->start_us = lp_now_us();
-            s->codec_id = (codec_id == 2) ? 2 : 1;
+            s->requested_codec_id = (codec_id == 2) ? 2 : 1;
+            s->codec_id = s->requested_codec_id;
             s->width = width;
             s->height = height;
             s->fps = fps;
@@ -691,7 +731,7 @@ lp_darwin_session_t *lp_darwin_session_start(
             }
 
             LPDarwinStreamDelegate *delegate = [[LPDarwinStreamDelegate alloc] init];
-            delegate.session = s;
+            [delegate setSessionPtr:s];
 
             SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:delegate];
             dispatch_queue_t vq = dispatch_queue_create("lanparty.stream.video", DISPATCH_QUEUE_SERIAL);
@@ -699,7 +739,7 @@ lp_darwin_session_t *lp_darwin_session_start(
             NSError *addErr = nil;
             if (![stream addStreamOutput:delegate type:SCStreamOutputTypeScreen sampleHandlerQueue:vq error:&addErr]) {
                 atomic_store(&s->stopped, 1);
-                delegate.session = NULL;
+                [delegate setSessionPtr:NULL];
                 VTCompressionSessionInvalidate(s->vt);
                 CFRelease(s->vt);
                 pthread_mutex_destroy(&s->mu);
@@ -723,8 +763,13 @@ lp_darwin_session_t *lp_darwin_session_start(
             }];
             if (dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0 || !startedOK) {
                 atomic_store(&s->stopped, 1);
-                delegate.session = NULL;
-                [stream stopCaptureWithCompletionHandler:^(NSError *err) { (void)err; }];
+                [delegate setSessionPtr:NULL];
+                dispatch_semaphore_t stopSem = dispatch_semaphore_create(0);
+                [stream stopCaptureWithCompletionHandler:^(NSError *err) {
+                    (void)err;
+                    dispatch_semaphore_signal(stopSem);
+                }];
+                dispatch_semaphore_wait(stopSem, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC));
                 if (vq) dispatch_sync(vq, ^{});
                 if (aq) dispatch_sync(aq, ^{});
                 VTCompressionSessionInvalidate(s->vt);
@@ -766,23 +811,33 @@ void lp_darwin_session_update(
         return;
     }
 
-    BOOL needRebuild = (normCodec != s->codec_id || width != s->width || height != s->height || fps != s->fps);
-    if (needRebuild) {
-        VTCompressionSessionRef oldVT = s->vt;
+    BOOL sizeOrFpsChanged = (width != s->width || height != s->height || fps != s->fps);
+    BOOL codecChanged = (normCodec != s->requested_codec_id);
+    if (codecChanged || sizeOrFpsChanged) {
+        // Create new VT session before swapping so a transient VT init failure never blacks out the working encoder.
+        int prevCodec = s->codec_id;
         s->codec_id = normCodec;
+        VTCompressionSessionRef newVT = lp_vt_create_session(s, normCodec, width, height, fps, bitrate_kbps);
+        if (!newVT) {
+            s->codec_id = prevCodec;
+            pthread_mutex_unlock(&s->mu);
+            return;
+        }
+        VTCompressionSessionRef oldVT = s->vt;
+        s->requested_codec_id = normCodec;
         s->width = width;
         s->height = height;
         s->fps = fps;
         s->bitrate_kbps = bitrate_kbps;
         atomic_store(&s->cur_width, width);
         atomic_store(&s->cur_height, height);
-        s->vt = lp_vt_create_session(s, normCodec, width, height, fps, bitrate_kbps);
+        s->vt = newVT;
         atomic_store(&s->force_keyframe, 1);
 
         int capAudio = s->capture_audio;
         id streamObj = nil;
         if (@available(macOS 12.3, *)) {
-            if (s->sc_stream) {
+            if (sizeOrFpsChanged && s->sc_stream) {
                 streamObj = (__bridge SCStream *)s->sc_stream;
             }
         }
@@ -854,6 +909,13 @@ void lp_darwin_session_stop(lp_darwin_session_t *s) {
     pthread_mutex_unlock(&s->mu);
 
     if (@available(macOS 12.3, *)) {
+        // Detach delegate session pointer atomically BEFORE stopping stream and draining queues.
+        if (rawDelegate) {
+            @autoreleasepool {
+                LPDarwinStreamDelegate *del = (__bridge_transfer LPDarwinStreamDelegate *)rawDelegate;
+                [del setSessionPtr:NULL];
+            }
+        }
         if (rawStream) {
             @autoreleasepool {
                 SCStream *stream = (__bridge_transfer SCStream *)rawStream;
@@ -863,12 +925,6 @@ void lp_darwin_session_stop(lp_darwin_session_t *s) {
                     dispatch_semaphore_signal(stopSem);
                 }];
                 dispatch_semaphore_wait(stopSem, dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC));
-            }
-        }
-        if (rawDelegate) {
-            @autoreleasepool {
-                LPDarwinStreamDelegate *del = (__bridge_transfer LPDarwinStreamDelegate *)rawDelegate;
-                del.session = NULL;
             }
         }
     }

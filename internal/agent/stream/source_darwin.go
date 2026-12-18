@@ -128,8 +128,8 @@ type darwinVideoSource struct {
 	title        string
 	audioEnabled bool
 
-	// cOpMu prevents lp_darwin_session_stop from freeing cSession while update/keyframe calls are in flight.
-	cOpMu    sync.RWMutex
+	// cOpMu serializes C session update/keyframe calls and prevents lp_darwin_session_stop from freeing cSession while in flight.
+	cOpMu    sync.Mutex
 	mu       sync.Mutex
 	codec    protocol.StreamCodec
 	target   ABRTarget
@@ -139,6 +139,7 @@ type darwinVideoSource struct {
 	frameSeq atomic.Uint32
 	closed   bool
 	fallback *SyntheticSource
+	fbCancel context.CancelFunc
 	audioMu  sync.Mutex
 	adpcm    *StereoADPCMCodec
 	audioBuf []int16
@@ -200,20 +201,23 @@ func (s *darwinVideoSource) Start(ctx context.Context, onFrame func(EncodedFrame
 		capAudio,
 	)
 	if cs == nil {
-		// Fall back cleanly to SyntheticSource (e.g. macOS < 12.3 or Screen Recording permission denied).
+		// Fall back cleanly to SyntheticSource (e.g. Screen Recording permission denied or target window closed).
 		darwinSessionMu.Lock()
 		delete(darwinSessions, s.sessionID)
 		darwinSessionMu.Unlock()
 
 		s.mu.Lock()
-		if !s.closed {
-			fb := NewSyntheticSource(s.title, s.target)
-			s.fallback = fb
+		if s.closed {
 			s.mu.Unlock()
-			return fb.Start(ctx, onFrame)
+			return nil
 		}
+		fbCtx, fbCancel := context.WithCancel(ctx)
+		fb := NewSyntheticSource(s.title, s.target)
+		s.fallback = fb
+		s.fbCancel = fbCancel
+		err := fb.Start(fbCtx, onFrame)
 		s.mu.Unlock()
-		return nil
+		return err
 	}
 
 	s.cOpMu.Lock()
@@ -239,8 +243,8 @@ func (s *darwinVideoSource) Start(ctx context.Context, onFrame func(EncodedFrame
 }
 
 func (s *darwinVideoSource) SetTarget(t ABRTarget) {
-	s.cOpMu.RLock()
-	defer s.cOpMu.RUnlock()
+	s.cOpMu.Lock()
+	defer s.cOpMu.Unlock()
 
 	s.mu.Lock()
 	s.target = t
@@ -267,8 +271,8 @@ func (s *darwinVideoSource) SetCodec(codec protocol.StreamCodec) {
 	if codec != protocol.StreamCodecHEVC {
 		codec = protocol.StreamCodecH264
 	}
-	s.cOpMu.RLock()
-	defer s.cOpMu.RUnlock()
+	s.cOpMu.Lock()
+	defer s.cOpMu.Unlock()
 
 	s.mu.Lock()
 	if s.codec == codec {
@@ -287,8 +291,8 @@ func (s *darwinVideoSource) SetCodec(codec protocol.StreamCodec) {
 }
 
 func (s *darwinVideoSource) RequestKeyframe() {
-	s.cOpMu.RLock()
-	defer s.cOpMu.RUnlock()
+	s.cOpMu.Lock()
+	defer s.cOpMu.Unlock()
 
 	s.mu.Lock()
 	cs := s.cSession
@@ -318,6 +322,8 @@ func (s *darwinVideoSource) Close() {
 	s.cSession = nil
 	fb := s.fallback
 	s.fallback = nil
+	fbCancel := s.fbCancel
+	s.fbCancel = nil
 	s.onFrame = nil
 	s.onAudio = nil
 	s.mu.Unlock()
@@ -327,6 +333,9 @@ func (s *darwinVideoSource) Close() {
 	delete(darwinSessions, s.sessionID)
 	darwinSessionMu.Unlock()
 
+	if fbCancel != nil {
+		fbCancel()
+	}
 	if fb != nil {
 		fb.Close()
 	}
@@ -436,14 +445,16 @@ func lpDarwinOnAudioPCM(
 	}
 
 	frameSamples := StreamAudioFrameSamplesPerCh * StreamAudioChannels
+	const frameDurUs = uint32(StreamAudioFrameSamplesPerCh * 1_000_000 / StreamAudioSampleRate)
 	s.audioMu.Lock()
 	s.audioBuf = append(s.audioBuf, pcm16...)
 	var outFrames []AudioFrame
+	baseTs := uint32(tsUs)
 	for len(s.audioBuf) >= frameSamples {
 		encoded := s.adpcm.Encode(s.audioBuf[:frameSamples])
 		if len(encoded) > 0 {
 			outFrames = append(outFrames, AudioFrame{
-				TimestampUs: uint32(tsUs),
+				TimestampUs: baseTs + uint32(len(outFrames))*frameDurUs,
 				SampleRate:  StreamAudioSampleRate,
 				Channels:    StreamAudioChannels,
 				Payload:     encoded,
