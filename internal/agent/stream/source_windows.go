@@ -16,10 +16,10 @@ func ListCaptureTargets() []CaptureTarget {
 	return enumWindowsCaptureTargets()
 }
 
-// DetectPlatformCapabilities probes Windows native capture and Media Foundation H.264 encoder availability.
+// DetectPlatformCapabilities probes Windows native capture and Media Foundation AV1/HEVC/H.264 encoder availability.
 func DetectPlatformCapabilities() PlatformCapabilities {
-	name, isHW := probeWindowsH264EncoderName()
-	label := name
+	codecs, primaryName, isHW := probeWindowsVideoEncoders()
+	label := primaryName
 	if label == "" {
 		label = "Windows Media Foundation H.264"
 	} else if isHW {
@@ -31,18 +31,19 @@ func DetectPlatformCapabilities() PlatformCapabilities {
 		OS:                   runtime.GOOS,
 		NativeCapture:        true,
 		ProcessAudioLoopback: true,
-		HardwareEncoders:     []protocol.StreamCodec{protocol.StreamCodecH264, protocol.StreamCodecSynthetic},
+		HardwareEncoders:     codecs,
 		EncoderLabel:         label,
 	}
 }
 
-// NewPlatformSources instantiates Windows native screen/window H.264 capture and optional WASAPI game-audio capture.
+// NewPlatformSources instantiates Windows native screen/window video capture (AV1/HEVC/H.264)
+// and optional WASAPI game-audio capture.
 func NewPlatformSources(req protocol.StreamStartRequest, target ABRTarget) (FrameSource, AudioSource) {
 	if req.SourceID == "" || req.SourceID == "synthetic" || req.Codec == protocol.StreamCodecSynthetic {
 		return NewSyntheticSource(req.Title, target), nil
 	}
 
-	videoSrc := newWinH264Source(req.SourceID, req.SourceKind, req.Title, target)
+	videoSrc := newWinH264Source(req.SourceID, req.SourceKind, req.Title, req.Codec, target)
 	var audioSrc AudioSource
 	if req.AudioEnabled {
 		audioSrc = newWinWASAPISource(req.SourcePID)
@@ -50,14 +51,16 @@ func NewPlatformSources(req protocol.StreamStartRequest, target ABRTarget) (Fram
 	return videoSrc, audioSrc
 }
 
-// winH264Source implements FrameSource on Windows using DXGI Output Duplication / PrintWindow +
-// Media Foundation hardware H.264 IMFTransform encoding, with transparent ABR bitrate/resolution adaptation.
+// winH264Source implements FrameSource and CodecSwitchableSource on Windows using DXGI Output
+// Duplication / PrintWindow + Media Foundation hardware AV1/HEVC/H.264 encoding, with transparent
+// ABR bitrate/resolution adaptation and live codec hot-switching.
 type winH264Source struct {
 	sourceID   string
 	sourceKind string
 	title      string
 
 	mu            sync.Mutex
+	codec         protocol.StreamCodec
 	target        ABRTarget
 	forceKeyframe bool
 	cancel        context.CancelFunc
@@ -66,13 +69,30 @@ type winH264Source struct {
 	fallback      *SyntheticSource
 }
 
-func newWinH264Source(sourceID, sourceKind, title string, initial ABRTarget) *winH264Source {
+func newWinH264Source(sourceID, sourceKind, title string, initialCodec protocol.StreamCodec, initial ABRTarget) *winH264Source {
+	if initialCodec == "" || initialCodec == protocol.StreamCodecSynthetic {
+		initialCodec = protocol.StreamCodecH264
+	}
 	return &winH264Source{
 		sourceID:   sourceID,
 		sourceKind: sourceKind,
 		title:      title,
+		codec:      initialCodec,
 		target:     initial,
 	}
+}
+
+// SetCodec dynamically updates the target hardware video codec (AV1/HEVC/H.264) when server negotiation changes.
+func (s *winH264Source) SetCodec(codec protocol.StreamCodec) {
+	if codec == "" || codec == protocol.StreamCodecSynthetic {
+		return
+	}
+	s.mu.Lock()
+	if s.codec != codec {
+		s.codec = codec
+		s.forceKeyframe = true
+	}
+	s.mu.Unlock()
 }
 
 func (s *winH264Source) Start(ctx context.Context, onFrame func(EncodedFrame)) error {
@@ -138,26 +158,30 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	_, _, _ = procCoInitializeEx.Call(0, coinitMultithreaded)
-	defer procCoUninitialize.Call()
+	hrCo, _, _ := procCoInitializeEx.Call(0, coinitMultithreaded)
+	if hrCo == 0 || hrCo == 1 {
+		defer procCoUninitialize.Call()
+	}
 
 	capturer, err := newWinFrameCapturer(s.sourceID, s.sourceKind)
 	if err != nil {
-		s.runFallback(ctx, onFrame)
+		s.runFallback(ctx, onFrame, 0)
 		return
 	}
 	defer capturer.Close()
 
 	s.mu.Lock()
 	cur := s.target
+	wantCodec := s.codec
 	s.mu.Unlock()
 
 	encW, encH, encFPS, encBitrate := normalizeEncodeParams(cur)
-	encoder, err := newWinMFH264Encoder(encW, encH, encFPS, encBitrate)
+	encoder, err := newWinMFVideoEncoder(wantCodec, encW, encH, encFPS, encBitrate)
 	if err != nil {
-		s.runFallback(ctx, onFrame)
+		s.runFallback(ctx, onFrame, 0)
 		return
 	}
+	encCodec := wantCodec
 	defer func() {
 		if encoder != nil {
 			encoder.Close()
@@ -173,29 +197,36 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 	for {
 		s.mu.Lock()
 		want := s.target
+		wantCodec = s.codec
 		wantKF := s.forceKeyframe
 		s.forceKeyframe = false
 		s.mu.Unlock()
 
 		wantW, wantH, wantFPS, wantBitrate := normalizeEncodeParams(want)
 
-		// Recreate MFT cleanly if ABR resolution or FPS tier changed; hot-update bitrate otherwise.
-		if wantW != encW || wantH != encH || wantFPS != encFPS {
+		// Recreate MFT cleanly if codec, resolution, or FPS tier changed; hot-update bitrate otherwise.
+		// Skip codec-only recreate when the active encoder already fell back to wantCodec (e.g. AV1->H.264).
+		codecMismatch := wantCodec != encCodec && (encoder == nil || wantCodec != encoder.codec)
+		if codecMismatch || wantW != encW || wantH != encH || wantFPS != encFPS {
 			if encoder != nil {
 				encoder.Close()
 			}
-			newEnc, encErr := newWinMFH264Encoder(wantW, wantH, wantFPS, wantBitrate)
+			newEnc, encErr := newWinMFVideoEncoder(wantCodec, wantW, wantH, wantFPS, wantBitrate)
 			if encErr != nil {
 				encoder = nil
-				s.runFallback(ctx, onFrame)
+				s.runFallback(ctx, onFrame, frameIdx)
 				return
 			}
 			encoder = newEnc
+			encCodec = wantCodec
 			encW, encH, encFPS, encBitrate = wantW, wantH, wantFPS, wantBitrate
 			wantKF = true
-		} else if wantBitrate != encBitrate {
-			encoder.SetBitrate(wantBitrate)
-			encBitrate = wantBitrate
+		} else {
+			encCodec = wantCodec
+			if wantBitrate != encBitrate {
+				encoder.SetBitrate(wantBitrate)
+				encBitrate = wantBitrate
+			}
 		}
 
 		if wantKF || frameIdx == 0 {
@@ -212,7 +243,7 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 					encoder.Close()
 					encoder = nil
 				}
-				s.runFallback(ctx, onFrame)
+				s.runFallback(ctx, onFrame, frameIdx)
 				return
 			}
 		} else if len(bgra) > 0 && srcW > 0 && srcH > 0 {
@@ -221,32 +252,40 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 			if len(nv12Buf) > 0 {
 				durHNS := int64(10_000_000 / encFPS)
 				tsHNS := time.Since(startTime).Nanoseconds() / 100
-				annexB, isIDR, encErr := encoder.EncodeNV12(nv12Buf, tsHNS, durHNS)
+				frames, encErr := encoder.EncodeNV12(nv12Buf, tsHNS, durHNS)
 				if encErr != nil {
 					consecutiveEncErrs++
 					if consecutiveEncErrs >= 15 {
 						// Attempt one clean MFT recreate (e.g. after GPU driver TDR); fall back if still broken.
 						encoder.Close()
-						newEnc, reErr := newWinMFH264Encoder(encW, encH, encFPS, encBitrate)
+						newEnc, reErr := newWinMFVideoEncoder(encCodec, encW, encH, encFPS, encBitrate)
 						if reErr != nil {
 							encoder = nil
-							s.runFallback(ctx, onFrame)
+							s.runFallback(ctx, onFrame, frameIdx)
 							return
 						}
 						encoder = newEnc
 						consecutiveEncErrs = 0
 						encoder.ForceKeyframe()
 					}
-				} else if len(annexB) > 0 && onFrame != nil {
+				} else if len(frames) > 0 && onFrame != nil {
 					consecutiveEncErrs = 0
-					frameIdx++
-					onFrame(EncodedFrame{
-						FrameID:     uint32(frameIdx),
-						Codec:       protocol.StreamCodecH264,
-						IsKeyframe:  isIDR,
-						TimestampUs: uint32(time.Since(startTime).Microseconds()),
-						Payload:     annexB,
-					})
+					baseTsUs := uint32(time.Since(startTime).Microseconds())
+					for _, fr := range frames {
+						if len(fr.data) == 0 {
+							continue
+						}
+						frameIdx++
+						onFrame(EncodedFrame{
+							FrameID:     uint32(frameIdx),
+							Codec:       encoder.codec,
+							IsKeyframe:  fr.isKey,
+							TimestampUs: baseTsUs,
+							Width:       encW,
+							Height:      encH,
+							Payload:     fr.data,
+						})
+					}
 				}
 			}
 		}
@@ -271,7 +310,7 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 	}
 }
 
-func (s *winH264Source) runFallback(ctx context.Context, onFrame func(EncodedFrame)) {
+func (s *winH264Source) runFallback(ctx context.Context, onFrame func(EncodedFrame), baseFrameID uint64) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -281,7 +320,16 @@ func (s *winH264Source) runFallback(ctx context.Context, onFrame func(EncodedFra
 	s.fallback = fb
 	s.mu.Unlock()
 
-	_ = fb.Start(ctx, onFrame)
+	wrapped := onFrame
+	if onFrame != nil && baseFrameID > 0 {
+		offset := uint32(baseFrameID)
+		wrapped = func(f EncodedFrame) {
+			f.FrameID += offset
+			onFrame(f)
+		}
+	}
+
+	_ = fb.Start(ctx, wrapped)
 	<-ctx.Done()
 	fb.Close()
 }

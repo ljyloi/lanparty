@@ -21,11 +21,15 @@
   let waitingForKeyframe = true;
   let preferSoftwareDecode = false;
   let canvasCtx = null;
+  let lastRawTsUs = -1;
+  let tsWrapEpoch = 0;
 
-  // Stage 2 capture source & platform capabilities state.
+  // Stage 2/3 capture source & platform capabilities state.
   let platformCaps = null;
   let captureSources = [];
   let selectedSource = null;
+  let preferredNativeCodec = 'auto';
+  let refreshReqSeq = 0;
 
   // Stage 2 low-latency WebAudio stereo game-audio playback state.
   let audioCtx = null;
@@ -61,29 +65,70 @@
       .replace(/"/g, '&quot;');
   }
 
+  function hasExpectedBitstreamFormat(item, res) {
+    if (!res || !res.supported) return false;
+    if (item.hevc && (!res.config || !res.config.hevc || res.config.hevc.format !== 'annexb')) {
+      return false;
+    }
+    if (item.avc && (!res.config || !res.config.avc || res.config.avc.format !== 'annexb')) {
+      return false;
+    }
+    return true;
+  }
+
+  async function probePowerEfficientHW(codecStr, mime) {
+    if (!navigator.mediaCapabilities || typeof navigator.mediaCapabilities.decodingInfo !== 'function') {
+      return null;
+    }
+    try {
+      const info = await navigator.mediaCapabilities.decodingInfo({
+        type: 'file',
+        video: {
+          contentType: `${mime}; codecs="${codecStr}"`,
+          width: 1920,
+          height: 1080,
+          bitrate: 6000000,
+          framerate: 60,
+        },
+      });
+      if (info && info.supported) {
+        return !!info.powerEfficient;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   async function probeWebCodecsSupport() {
     const hw = [];
     const sw = [];
+    // Use 1080p60-capable level strings matching Windows MF & Apple VideoToolbox output profiles.
     const tests = [
-      { id: 'av1', codec: 'av01.0.04M.08' },
-      { id: 'hevc', codec: 'hvc1.1.6.L93.B0' },
-      { id: 'h264', codec: 'avc1.4D0029', avc: { format: 'annexb' } },
+      { id: 'av1', codec: 'av01.0.09M.08', mime: 'video/mp4' },
+      { id: 'hevc', codec: 'hev1.1.6.L123.B0', mime: 'video/mp4', hevc: { format: 'annexb' } },
+      { id: 'h264', codec: 'avc1.4D002A', mime: 'video/mp4', avc: { format: 'annexb' } },
     ];
     if (typeof window.VideoDecoder === 'function' && typeof window.VideoDecoder.isConfigSupported === 'function') {
       for (const item of tests) {
         const base = { codec: item.codec, optimizeForLatency: true };
         if (item.avc) base.avc = item.avc;
+        if (item.hevc) base.hevc = item.hevc;
+        let hwSupported = false;
         try {
           const hwRes = await window.VideoDecoder.isConfigSupported(
             Object.assign({}, base, { hardwareAcceleration: 'prefer-hardware' })
           );
-          if (hwRes && hwRes.supported) hw.push(item.id);
+          if (hasExpectedBitstreamFormat(item, hwRes)) {
+            const powerEff = await probePowerEfficientHW(item.codec, item.mime);
+            // If MediaCapabilities explicitly says powerEfficient=false (e.g. SW dav1d), treat as SW instead of HW.
+            hwSupported = powerEff !== false;
+          }
         } catch (_) {}
+        if (hwSupported) hw.push(item.id);
         try {
           const swRes = await window.VideoDecoder.isConfigSupported(
             Object.assign({}, base, { hardwareAcceleration: 'prefer-software' })
           );
-          if (swRes && swRes.supported) sw.push(item.id);
+          if (hasExpectedBitstreamFormat(item, swRes)) sw.push(item.id);
         } catch (_) {}
       }
     }
@@ -212,59 +257,82 @@
     );
   }
 
+  function unwrapTimestampUs(rawTsUs) {
+    if (lastRawTsUs >= 0 && lastRawTsUs - rawTsUs > 0x80000000) {
+      tsWrapEpoch += 0x100000000;
+    }
+    lastRawTsUs = rawTsUs;
+    return tsWrapEpoch + rawTsUs;
+  }
+
   function decodeWebCodecsFrame(codecId, isKey, tsUs, payload) {
     if (typeof window.VideoDecoder !== 'function') return;
-    const codecMap = { 1: 'avc1.4D0029', 2: 'hvc1.1.6.L93.B0', 3: 'av01.0.04M.08' };
+    const codecMap = { 1: 'avc1.4D002A', 2: 'hev1.1.6.L123.B0', 3: 'av01.0.09M.08' };
     const codecStr = codecMap[codecId];
     if (!codecStr) return;
 
-    if (!webDecoder || webDecoderCodec !== codecStr) {
+    if (!webDecoder || webDecoder.state === 'closed' || webDecoderCodec !== codecStr) {
       if (webDecoder) {
         try { webDecoder.close(); } catch (_) {}
       }
       if (webDecoderCodec !== codecStr) {
         preferSoftwareDecode = false;
+        lastRawTsUs = -1;
+        tsWrapEpoch = 0;
       }
       webDecoderCodec = codecStr;
       waitingForKeyframe = true;
       const tryingHardware = !preferSoftwareDecode;
-      webDecoder = new window.VideoDecoder({
+      const dec = new window.VideoDecoder({
         output: (videoFrame) => {
-          const canvas = $('streamCanvas');
-          const ctx = ensureCanvasCtx();
-          if (canvas && ctx) {
-            if (canvas.width !== videoFrame.displayWidth || canvas.height !== videoFrame.displayHeight) {
-              canvas.width = videoFrame.displayWidth || 1280;
-              canvas.height = videoFrame.displayHeight || 720;
+          try {
+            if (webDecoder === dec) {
+              const canvas = $('streamCanvas');
+              const ctx = ensureCanvasCtx();
+              if (canvas && ctx) {
+                if (canvas.width !== videoFrame.displayWidth || canvas.height !== videoFrame.displayHeight) {
+                  canvas.width = videoFrame.displayWidth || 1280;
+                  canvas.height = videoFrame.displayHeight || 720;
+                }
+                ctx.drawImage(videoFrame, 0, 0, canvas.width, canvas.height);
+              }
             }
-            ctx.drawImage(videoFrame, 0, 0, canvas.width, canvas.height);
+          } finally {
+            videoFrame.close();
           }
-          videoFrame.close();
         },
         error: () => {
+          if (webDecoder !== dec) return;
           // If hardware acceleration failed asynchronously, latch software decode fallback for the next IDR.
           if (tryingHardware) {
             preferSoftwareDecode = true;
+            const ovDecode = $('streamOverlayDecode');
+            if (ovDecode) ovDecode.textContent = '软件解码兜底 (CPU)';
           }
+          try { dec.close(); } catch (_) {}
           webDecoder = null;
           waitingForKeyframe = true;
         },
       });
+      webDecoder = dec;
       const baseCfg = {
         codec: codecStr,
         optimizeForLatency: true,
       };
       if (codecId === 1) {
         baseCfg.avc = { format: 'annexb' };
+      } else if (codecId === 2) {
+        baseCfg.hevc = { format: 'annexb' };
       }
       const primaryAccel = preferSoftwareDecode ? 'prefer-software' : 'prefer-hardware';
       try {
-        webDecoder.configure(Object.assign({}, baseCfg, { hardwareAcceleration: primaryAccel }));
+        dec.configure(Object.assign({}, baseCfg, { hardwareAcceleration: primaryAccel }));
       } catch (_) {
         preferSoftwareDecode = true;
         try {
-          webDecoder.configure(Object.assign({}, baseCfg, { hardwareAcceleration: 'prefer-software' }));
+          dec.configure(Object.assign({}, baseCfg, { hardwareAcceleration: 'prefer-software' }));
         } catch (_) {
+          try { dec.close(); } catch (__) {}
           webDecoder = null;
           return;
         }
@@ -276,15 +344,25 @@
       waitingForKeyframe = false;
     }
 
+    // Backpressure: if decoder lags >8 frames (e.g. heavy SW decode), drop deltas until the next keyframe.
+    if (!isKey && typeof webDecoder.decodeQueueSize === 'number' && webDecoder.decodeQueueSize > 8) {
+      waitingForKeyframe = true;
+      return;
+    }
+
     try {
       webDecoder.decode(
         new window.EncodedVideoChunk({
           type: isKey ? 'key' : 'delta',
-          timestamp: tsUs,
+          timestamp: unwrapTimestampUs(tsUs),
           data: payload,
         })
       );
     } catch (_) {
+      if (webDecoder) {
+        try { webDecoder.close(); } catch (__) {}
+        webDecoder = null;
+      }
       waitingForKeyframe = true;
     }
   }
@@ -406,6 +484,9 @@
       webDecoderCodec = '';
       waitingForKeyframe = true;
     }
+    preferSoftwareDecode = false;
+    lastRawTsUs = -1;
+    tsWrapEpoch = 0;
     if (audioCtx) {
       try { audioCtx.close(); } catch (_) {}
       audioCtx = null;
@@ -612,7 +693,13 @@
       }
       if (ovDecode) {
         const dh = snap.decode_hint || (snap.codec === 'synthetic' ? 'synthetic' : 'hw');
-        ovDecode.textContent = dh === 'synthetic' ? 'Stage-1 测试画面' : dh === 'hw' ? '硬件解码 (GPU)' : '软件解码兜底 (CPU)';
+        if (dh === 'synthetic') {
+          ovDecode.textContent = 'Stage-1 测试画面';
+        } else if (preferSoftwareDecode || dh !== 'hw') {
+          ovDecode.textContent = '软件解码兜底 (CPU)';
+        } else {
+          ovDecode.textContent = '硬件解码 (GPU)';
+        }
       }
       if (blockedBanner) {
         blockedBanner.hidden = !snap.relay_blocked;
@@ -656,6 +743,53 @@
     }
   }
 
+  function getNativeHardwareEncoders() {
+    const raw = (platformCaps && Array.isArray(platformCaps.hardware_encoders) && platformCaps.hardware_encoders) || [];
+    const allowed = ['av1', 'hevc', 'h264'];
+    const filtered = raw.filter((c) => allowed.includes(c));
+    if (filtered.length > 0) return filtered;
+    return platformCaps && platformCaps.native_capture ? ['h264'] : [];
+  }
+
+  function renderCodecSelectOptions() {
+    const sel = $('streamCodecSelect');
+    if (!sel) return;
+    const src = selectedSource;
+    const isNative = !!(src && src.kind !== 'synthetic' && platformCaps && platformCaps.native_capture);
+    const nativeEncs = getNativeHardwareEncoders();
+    if (!sel.disabled && sel.value && sel.value !== 'synthetic') {
+      preferredNativeCodec = sel.value;
+    }
+
+    if (!isNative || nativeEncs.length === 0) {
+      sel.innerHTML = '<option value="synthetic">Stage-1 联调合成流（无显卡编码）</option>';
+      sel.value = 'synthetic';
+      sel.disabled = true;
+      return;
+    }
+
+    const shortLabel = { av1: 'AV1', hevc: 'HEVC', h264: 'H.264' };
+    const optionDesc = {
+      av1: '优先 AV1 硬件编码（高压缩率，支持回退）',
+      hevc: '优先 HEVC / H.265 硬件编码（省带宽）',
+      h264: '仅 H.264（最高兼容）',
+    };
+    const opts = [
+      `<option value="auto">自动协商（${nativeEncs.map((c) => shortLabel[c] || c.toUpperCase()).join(' / ')}）</option>`,
+    ];
+    nativeEncs.forEach((c) => {
+      opts.push(`<option value="${esc(c)}">${esc(optionDesc[c] || codecLabel(c))}</option>`);
+    });
+    sel.innerHTML = opts.join('');
+    sel.disabled = false;
+    if (preferredNativeCodec === 'auto' || nativeEncs.includes(preferredNativeCodec)) {
+      sel.value = preferredNativeCodec;
+    } else {
+      sel.value = 'auto';
+      preferredNativeCodec = 'auto';
+    }
+  }
+
   function updateAudioOptionHint() {
     const check = $('streamAudioEnableCheck');
     const hint = $('streamAudioHint');
@@ -667,6 +801,18 @@
       check.checked = false;
       check.disabled = true;
       hint.textContent = '当前选中测试画面源（或当前系统尚未接入原生抓音），不会采集本地游戏声音。';
+      return;
+    }
+
+    if (platformCaps && platformCaps.os === 'darwin') {
+      if (!platformCaps.process_audio_loopback) {
+        check.checked = false;
+        check.disabled = true;
+        hint.textContent = 'macOS 13.0+ 才支持 ScreenCaptureKit 原生防回声抓音（当前系统版本仅推送画面）。';
+        return;
+      }
+      check.disabled = false;
+      hint.textContent = 'macOS ScreenCaptureKit 原生防回声抓音：48 kHz 立体声采集，自动剔除 LANParty 房内队友语音回声。';
       return;
     }
 
@@ -685,16 +831,28 @@
     if (!Array.isArray(captureSources) || captureSources.length === 0) {
       grid.innerHTML = '<div class="muted" style="font-size:12px;">未检测到可用画面源，点击「刷新列表」重试。</div>';
       updateAudioOptionHint();
+      renderCodecSelectOptions();
       return;
     }
 
-    if (!selectedSource || !captureSources.some((s) => s.id === selectedSource.id)) {
+    const audioCheck = $('streamAudioEnableCheck');
+    const prevWasDisabled = !!(audioCheck && audioCheck.disabled);
+    const refreshedMatch = selectedSource && captureSources.find((s) => s.id === selectedSource.id);
+    if (refreshedMatch) {
+      // Refresh object metadata (PID/title/resolution) in place.
+      selectedSource = refreshedMatch;
+    } else {
       selectedSource =
         captureSources.find((s) => s.kind === 'window') ||
         captureSources.find((s) => s.kind === 'monitor' && s.is_primary) ||
         captureSources[0];
     }
+    const canAudioNow = !!(platformCaps && platformCaps.native_capture && (platformCaps.os !== 'darwin' || platformCaps.process_audio_loopback));
+    if (audioCheck && prevWasDisabled && selectedSource && selectedSource.kind !== 'synthetic' && canAudioNow) {
+      audioCheck.checked = true;
+    }
 
+    const isDarwin = !!(platformCaps && platformCaps.os === 'darwin');
     grid.innerHTML = captureSources
       .map((src) => {
         const active = selectedSource && selectedSource.id === src.id ? ' active' : '';
@@ -702,7 +860,9 @@
         const res = src.width && src.height ? `${src.width}×${src.height}` : '';
         const metaParts = [];
         if (src.process_name) metaParts.push(src.process_name);
-        if (src.kind === 'window' && src.pid) metaParts.push('单进程抓音');
+        if (src.kind === 'window' && src.pid) {
+          metaParts.push(isDarwin ? '防回声抓音' : '单进程抓音');
+        }
         if (src.kind === 'monitor' && src.is_primary) metaParts.push('主显示器');
         if (src.kind === 'synthetic') metaParts.push('纯 P2P 压测流');
         return `<button class="stream-source-card${active}" type="button" role="option" aria-selected="${active ? 'true' : 'false'}" data-source-id="${esc(src.id)}">
@@ -722,46 +882,69 @@
         const found = captureSources.find((s) => s.id === id);
         if (!found) return;
         selectedSource = found;
-        const audioCheck = $('streamAudioEnableCheck');
-        const wasDisabled = !!(audioCheck && audioCheck.disabled);
-        if (audioCheck && wasDisabled && found.kind !== 'synthetic' && platformCaps && platformCaps.native_capture) {
-          audioCheck.checked = true;
+        const chk = $('streamAudioEnableCheck');
+        const wasDisabled = !!(chk && chk.disabled);
+        const canAudio = !!(platformCaps && platformCaps.native_capture && (platformCaps.os !== 'darwin' || platformCaps.process_audio_loopback));
+        if (chk && wasDisabled && found.kind !== 'synthetic' && canAudio) {
+          chk.checked = true;
         }
         renderCaptureSources();
       });
     });
 
     updateAudioOptionHint();
+    renderCodecSelectOptions();
   }
 
   async function refreshCaptureSources() {
+    const reqToken = ++refreshReqSeq;
     const api = appApi();
     const banner = $('streamPlatformBanner');
+    const confirmBtn = $('confirmStreamStartBtn');
+    const codecSel = $('streamCodecSelect');
+    const initialLoad = !platformCaps;
+    if (initialLoad) {
+      if (confirmBtn) confirmBtn.disabled = true;
+      if (codecSel) codecSel.disabled = true;
+    }
+
+    let nextCaps = platformCaps;
     if (api && typeof api.StreamCapabilities === 'function') {
       try {
-        platformCaps = await api.StreamCapabilities();
+        nextCaps = await api.StreamCapabilities();
       } catch (_) {}
     }
+    if (reqToken !== refreshReqSeq) return;
+    platformCaps = nextCaps;
+
     if (banner && platformCaps) {
       if (platformCaps.native_capture) {
-        banner.innerHTML = `<strong>${esc(platformCaps.encoder_label || '原生硬件编码就绪')}</strong> · 支持 DXGI 桌面采集、游戏窗口捕获与 48 kHz WASAPI 单进程防回声抓音（零 VPS 视频流量）。`;
+        if (platformCaps.os === 'darwin') {
+          banner.innerHTML = `<strong>${esc(platformCaps.encoder_label || 'Apple VideoToolbox 硬件编码就绪')}</strong> · 支持 ScreenCaptureKit 桌面/窗口零拷贝采集、HEVC/H.264 硬件编码与防回声抓音（零 VPS 视频流量）。`;
+        } else {
+          banner.innerHTML = `<strong>${esc(platformCaps.encoder_label || '原生硬件编码就绪')}</strong> · 支持 DXGI 桌面采集、AV1/HEVC/H.264 硬件编码与 48 kHz WASAPI 单进程防回声抓音（零 VPS 视频流量）。`;
+        }
       } else {
-        banner.innerHTML = `<strong>${esc(platformCaps.encoder_label || 'Stage-1 联调源')}</strong> · 当前系统可使用测试画面验证 2 层 P2P 接力树、2ms 平滑发包与 ABR；Windows 已支持原生硬件 H.264 直播。`;
+        banner.innerHTML = `<strong>${esc(platformCaps.encoder_label || 'Stage-1 联调源')}</strong> · 当前系统可使用测试画面验证 2 层 P2P 接力树、2ms 平滑发包与 ABR；Windows 与 macOS 12.3+ 已支持原生硬件多编码直播。`;
       }
     }
 
+    let nextSources = captureSources;
     if (api && typeof api.ListStreamSources === 'function') {
       try {
         const list = await api.ListStreamSources();
         if (Array.isArray(list) && list.length > 0) {
-          captureSources = list;
+          nextSources = list;
         }
       } catch (_) {}
     }
+    if (reqToken !== refreshReqSeq) return;
+    captureSources = nextSources;
     if (captureSources.length === 0) {
       captureSources = [{ id: 'synthetic', kind: 'synthetic', title: 'Stage-1 联调测试画面（无显卡依赖）', width: 1280, height: 720 }];
     }
     renderCaptureSources();
+    if (confirmBtn) confirmBtn.disabled = false;
   }
 
   function openStartModal() {
@@ -800,6 +983,15 @@
 
     const cancelBtn = $('cancelStreamStartBtn');
     if (cancelBtn) cancelBtn.addEventListener('click', closeStartModal);
+
+    const codecSel = $('streamCodecSelect');
+    if (codecSel) {
+      codecSel.addEventListener('change', () => {
+        if (!codecSel.disabled && codecSel.value && codecSel.value !== 'synthetic') {
+          preferredNativeCodec = codecSel.value;
+        }
+      });
+    }
 
     const refreshBtn = $('refreshStreamSourcesBtn');
     if (refreshBtn) {
@@ -861,8 +1053,29 @@
         const budget = rawBudget === '' || Number.isNaN(Number(rawBudget)) ? 12 : Number(rawBudget);
         const forceTakeover = !!($('streamForceTakeoverCheck') && $('streamForceTakeoverCheck').checked);
         const src = selectedSource || { id: 'synthetic', kind: 'synthetic', pid: 0 };
-        const useNativeH264 = src.kind !== 'synthetic' && !!(platformCaps && platformCaps.native_capture);
-        const audioEnabled = useNativeH264 && !!($('streamAudioEnableCheck') && $('streamAudioEnableCheck').checked);
+        const useNative = src.kind !== 'synthetic' && !!(platformCaps && platformCaps.native_capture);
+        const audioEnabled = useNative && !!($('streamAudioEnableCheck') && $('streamAudioEnableCheck').checked);
+
+        let encoders = ['synthetic'];
+        let primaryCodec = 'synthetic';
+        if (useNative) {
+          const nativeEncs = getNativeHardwareEncoders();
+          const pref = ($('streamCodecSelect') && $('streamCodecSelect').value) || 'auto';
+          let chosen = nativeEncs.slice();
+          if (pref === 'h264') {
+            chosen = ['h264'];
+          } else if (pref === 'hevc') {
+            chosen = nativeEncs.filter((c) => c === 'hevc' || c === 'h264');
+            if (!chosen.includes('hevc')) chosen.unshift('hevc');
+          } else if (pref === 'av1') {
+            chosen = nativeEncs.slice();
+            if (!chosen.includes('av1')) chosen.unshift('av1');
+          }
+          if (chosen.length === 0) chosen = ['h264'];
+          primaryCodec = chosen[0];
+          encoders = chosen.concat(['synthetic']);
+        }
+
         try {
           confirmBtn.disabled = true;
           await api.StartLiveStream({
@@ -870,8 +1083,8 @@
             source_id: src.id,
             source_kind: src.kind,
             source_pid: Number(src.pid) || 0,
-            codec: useNativeH264 ? 'h264' : 'synthetic',
-            encoders: useNativeH264 ? ['h264', 'synthetic'] : ['synthetic'],
+            codec: primaryCodec,
+            encoders: encoders,
             width: selectedPreset.width,
             height: selectedPreset.height,
             fps: selectedPreset.fps,
@@ -881,7 +1094,11 @@
             force_takeover: forceTakeover,
           });
           closeStartModal();
-          showToastMsg(useNativeH264 ? '已开启原生硬件编码游戏直播（P2P 2 层接力树）' : '已开启房间游戏直播（P2P 2 层接力树）');
+          showToastMsg(
+            useNative
+              ? `已开启原生硬件编码直播（${codecLabel(primaryCodec)} · P2P 2 层接力树）`
+              : '已开启房间游戏直播（P2P 2 层接力树）',
+          );
         } catch (err) {
           showToastMsg('开启直播失败：' + (err && err.message ? err.message : String(err)));
         } finally {

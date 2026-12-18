@@ -46,13 +46,15 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <key>CFBundleVersion</key>
   <string>${BUNDLE_VERSION}</string>
   <key>LSMinimumSystemVersion</key>
-  <string>12.0</string>
+  <string>12.3</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSLocalNetworkUsageDescription</key>
   <string>LANParty 需要访问本地局域网，以发现同网段联机玩家并建立 P2P 虚拟局域网直连。</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>LANParty 需要访问麦克风，用于在开黑语音频道中与队友进行端到端加密语音通话与本地试麦。</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>LANParty 需要录屏与系统音频权限，用于通过 P2P 虚拟局域网向房间内队友实时共享游戏画面与游戏声音。</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>

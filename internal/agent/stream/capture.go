@@ -1,6 +1,17 @@
 package stream
 
-import "github.com/ljyloi/lanparty/pkg/protocol"
+import (
+	"encoding/binary"
+
+	"github.com/ljyloi/lanparty/pkg/protocol"
+)
+
+// CodecSwitchableSource is an optional interface implemented by native multi-codec FrameSources
+// (Windows Media Foundation and macOS VideoToolbox) to hot-switch between AV1, HEVC, and H.264
+// when the server's NegotiatedCodec changes as viewers join or leave.
+type CodecSwitchableSource interface {
+	SetCodec(codec protocol.StreamCodec)
+}
 
 // CaptureTarget describes a capturable display, game window, or synthetic test source.
 type CaptureTarget struct {
@@ -61,7 +72,7 @@ func ConvertBGRAToNV12(bgra []byte, srcW, srcH, srcStride int, dst []byte, dstW,
 	yPlane := dst[:ySize]
 	uvPlane := dst[ySize:]
 
-	// BT.601 studio-swing integer coefficients (matches Windows Media Foundation NV12 default).
+	// BT.601 studio-swing integer coefficients (matches Windows Media Foundation / VideoToolbox NV12 default).
 	// Y  = (( 66*R + 129*G +  25*B + 128) >> 8) + 16
 	// U  = ((-38*R -  74*G + 112*B + 128) >> 8) + 128
 	// V  = ((112*R -  94*G -  18*B + 128) >> 8) + 128
@@ -150,17 +161,237 @@ func (c *H264ParamCache) ProcessAccessUnit(annexB []byte) (normalized []byte, is
 	}
 
 	if isIDR && (!hasSPS || !hasPPS) && len(c.sps) > 0 && len(c.pps) > 0 {
+		// Rebuild in canonical SPS -> PPS -> remaining NALUs order so PPS never precedes SPS.
 		out := make([]byte, 0, len(c.sps)+len(c.pps)+len(annexB))
-		if !hasSPS {
-			out = append(out, c.sps...)
+		out = append(out, c.sps...)
+		out = append(out, c.pps...)
+		for _, nalu := range nalus {
+			if len(nalu) == 0 {
+				continue
+			}
+			t := nalu[0] & 0x1F
+			if t == 7 || t == 8 {
+				continue
+			}
+			out = append(out, 0, 0, 0, 1)
+			out = append(out, nalu...)
 		}
-		if !hasPPS {
-			out = append(out, c.pps...)
-		}
-		out = append(out, annexB...)
 		return out, true
 	}
 	return annexB, isIDR
+}
+
+// HEVCParamCache extracts VPS/SPS/PPS from Annex-B HEVC (H.265) access units and guarantees every
+// IRAP keyframe (IDR_W_RADL=19, IDR_N_LP=20, CRA_NUT=21) carries inline VPS+SPS+PPS.
+type HEVCParamCache struct {
+	vps []byte // includes 0x00 0x00 0x00 0x01 start code
+	sps []byte
+	pps []byte
+}
+
+// ProcessAccessUnit inspects an HEVC Annex-B byte stream, updates cached VPS/SPS/PPS, detects IRAP
+// keyframes, and prepends missing VPS/SPS/PPS onto IRAP keyframes in canonical VPS->SPS->PPS order.
+func (c *HEVCParamCache) ProcessAccessUnit(annexB []byte) (normalized []byte, isKey bool) {
+	if len(annexB) < 5 {
+		return annexB, false
+	}
+	var hasVPS, hasSPS, hasPPS bool
+	nalus := splitAnnexBNALUs(annexB)
+	for _, nalu := range nalus {
+		if len(nalu) < 2 {
+			continue
+		}
+		nalType := (nalu[0] >> 1) & 0x3F
+		switch nalType {
+		case 32: // VPS
+			hasVPS = true
+			c.vps = prependStartCode(nalu)
+		case 33: // SPS
+			hasSPS = true
+			c.sps = prependStartCode(nalu)
+		case 34: // PPS
+			hasPPS = true
+			c.pps = prependStartCode(nalu)
+		case 19, 20, 21: // IDR_W_RADL, IDR_N_LP, CRA_NUT
+			isKey = true
+		}
+	}
+
+	if isKey && (!hasVPS || !hasSPS || !hasPPS) && len(c.vps) > 0 && len(c.sps) > 0 && len(c.pps) > 0 {
+		out := make([]byte, 0, len(c.vps)+len(c.sps)+len(c.pps)+len(annexB))
+		out = append(out, c.vps...)
+		out = append(out, c.sps...)
+		out = append(out, c.pps...)
+		for _, nalu := range nalus {
+			if len(nalu) < 2 {
+				continue
+			}
+			t := (nalu[0] >> 1) & 0x3F
+			if t == 32 || t == 33 || t == 34 {
+				continue
+			}
+			out = append(out, 0, 0, 0, 1)
+			out = append(out, nalu...)
+		}
+		return out, true
+	}
+	return annexB, isKey
+}
+
+// ConvertLengthPrefixedToAnnexB converts AVCC/HVCC length-prefixed NALU buffers (as output by Apple
+// VideoToolbox CMSampleBuffers) into a 4-byte Annex-B start-code stream, optionally prepending
+// parameter sets (SPS/PPS or VPS/SPS/PPS) on keyframes.
+func ConvertLengthPrefixedToAnnexB(data []byte, nalLenSize int, paramSets [][]byte) []byte {
+	if nalLenSize <= 0 || nalLenSize > 4 {
+		nalLenSize = 4
+	}
+	total := len(data)
+	for _, ps := range paramSets {
+		total += 4 + len(ps)
+	}
+	out := make([]byte, 0, total+16)
+	for _, ps := range paramSets {
+		if len(ps) == 0 {
+			continue
+		}
+		out = append(out, 0, 0, 0, 1)
+		out = append(out, ps...)
+	}
+	pos := 0
+	for pos+nalLenSize <= len(data) {
+		var naluLen int
+		switch nalLenSize {
+		case 4:
+			raw := binary.BigEndian.Uint32(data[pos : pos+4])
+			if raw > uint32(len(data)-pos-4) {
+				return out
+			}
+			naluLen = int(raw)
+		case 3:
+			naluLen = int(data[pos])<<16 | int(data[pos+1])<<8 | int(data[pos+2])
+		case 2:
+			naluLen = int(binary.BigEndian.Uint16(data[pos : pos+2]))
+		case 1:
+			naluLen = int(data[pos])
+		}
+		pos += nalLenSize
+		if naluLen <= 0 || naluLen > len(data)-pos {
+			break
+		}
+		out = append(out, 0, 0, 0, 1)
+		out = append(out, data[pos:pos+naluLen]...)
+		pos += naluLen
+	}
+	return out
+}
+
+// AV1ParamCache caches the most recent AV1 OBU_SEQUENCE_HEADER (type 1) and guarantees every
+// AV1 keyframe carries an inline Sequence Header OBU even if the hardware MFT omits it after frame 0.
+type AV1ParamCache struct {
+	seqHdr       []byte // full OBU bytes (header + optional ext + LEB128 size + payload)
+	reducedStill bool
+}
+
+// ProcessAccessUnit scans an AV1 low-overhead OBU temporal unit, caches any OBU_SEQUENCE_HEADER,
+// detects keyframes (via Sequence Header, MFSampleExtension_CleanPoint hint, or OBU frame_type==KEY_FRAME),
+// and injects the cached Sequence Header into keyframes that omit it.
+func (c *AV1ParamCache) ProcessAccessUnit(obu []byte, cleanPointHint bool) (normalized []byte, isKey bool) {
+	pos := 0
+	hasSeqHdr := false
+	hasKeyFrameOBU := false
+	insertOffset := 0
+	sawLeadingTD := false
+
+	for pos < len(obu) {
+		obuStart := pos
+		hdr := obu[pos]
+		pos++
+		if (hdr & 0x80) != 0 {
+			return obu, cleanPointHint
+		}
+		obuType := (hdr >> 3) & 0x0F
+		hasExt := (hdr & 0x04) != 0
+		hasSize := (hdr & 0x02) != 0
+		if hasExt {
+			if pos >= len(obu) {
+				break
+			}
+			pos++
+		}
+
+		payloadStart := pos
+		var payloadEnd int
+		if hasSize {
+			var size uint64
+			var shift uint
+			valid := false
+			for i := 0; i < 8 && pos < len(obu); i++ {
+				b := obu[pos]
+				pos++
+				size |= uint64(b&0x7F) << shift
+				if (b & 0x80) == 0 {
+					valid = true
+					break
+				}
+				shift += 7
+			}
+			if !valid || size > uint64(len(obu)-pos) {
+				break
+			}
+			payloadStart = pos
+			payloadEnd = pos + int(size)
+			pos = payloadEnd
+		} else {
+			payloadEnd = len(obu)
+			pos = payloadEnd
+		}
+
+		switch obuType {
+		case 2: // OBU_TEMPORAL_DELIMITER
+			if obuStart == 0 {
+				sawLeadingTD = true
+				insertOffset = payloadEnd
+			}
+		case 1: // OBU_SEQUENCE_HEADER
+			hasSeqHdr = true
+			c.seqHdr = append(c.seqHdr[:0], obu[obuStart:payloadEnd]...)
+			if payloadEnd > payloadStart {
+				// AV1 spec 5.5.1: seq_profile(3), still_picture(1), reduced_still_picture_header(1)
+				c.reducedStill = (obu[payloadStart] & 0x08) != 0
+			}
+		case 3, 6: // OBU_FRAME_HEADER, OBU_FRAME
+			if len(c.seqHdr) > 0 && !c.reducedStill && payloadEnd > payloadStart {
+				// AV1 spec 5.9.2: show_existing_frame(1)=0 and frame_type(2)=0 (KEY_FRAME)
+				if (obu[payloadStart] & 0xE0) == 0 {
+					hasKeyFrameOBU = true
+				}
+			}
+		}
+		if !hasSize {
+			break
+		}
+	}
+
+	isKey = hasSeqHdr || hasKeyFrameOBU || cleanPointHint
+	if isKey && !hasSeqHdr && len(c.seqHdr) > 0 {
+		if !sawLeadingTD {
+			insertOffset = 0
+		}
+		out := make([]byte, 0, len(c.seqHdr)+len(obu))
+		out = append(out, obu[:insertOffset]...)
+		out = append(out, c.seqHdr...)
+		out = append(out, obu[insertOffset:]...)
+		return out, true
+	}
+	return obu, isKey
+}
+
+// IsAV1Keyframe scans an AV1 low-overhead OBU temporal unit and returns true if it carries a
+// Sequence Header OBU (type 1), which hardware AV1 encoders prepend to every keyframe / random access point.
+func IsAV1Keyframe(obu []byte) bool {
+	var cache AV1ParamCache
+	_, isKey := cache.ProcessAccessUnit(obu, false)
+	return isKey
 }
 
 func prependStartCode(nalu []byte) []byte {
