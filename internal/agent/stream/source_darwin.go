@@ -4,7 +4,7 @@ package stream
 
 /*
 #cgo darwin CFLAGS: -fobjc-arc
-#cgo darwin LDFLAGS: -framework Foundation -framework CoreGraphics -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework CoreAudio -weak_framework ScreenCaptureKit
+#cgo darwin LDFLAGS: -framework Foundation -framework CoreGraphics -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework CoreAudio -framework ScreenCaptureKit
 #include "capture_darwin.h"
 #include <stdlib.h>
 */
