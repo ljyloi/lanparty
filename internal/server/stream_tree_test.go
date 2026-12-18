@@ -371,8 +371,22 @@ func TestStreamReportParentAuthUnlimitedBudgetAndGhostPruning(t *testing.T) {
 		t.Fatalf("unsubscribed bystander must not be allowed to demote Depth-1 parent")
 	}
 
-	// G2 (subscribed under Host, NOT under G1) MUST NOT be able to demote G1.
-	if _, changed := l.ReportStreamParent("AUTH1", guests[1].PeerID, protocol.StreamParentReport{
+	// Find whichever non-relay guest is placed at Depth-1 directly under Host (not under G1).
+	// On Windows where consecutive SubscribeStream calls can share the same clock tick,
+	// PeerID tie-breaking determines which of G2/G3 is Depth-1 vs Depth-2 under G1.
+	var siblingUnderHost uint64
+	for _, n := range syncEvt.Topology.Nodes {
+		if n.Depth == 1 && n.PeerID != guests[0].PeerID && n.ParentPeerID == host.PeerID {
+			siblingUnderHost = n.PeerID
+			break
+		}
+	}
+	if siblingUnderHost == 0 {
+		t.Fatalf("expected another Depth-1 sibling under host in topology: %+v", syncEvt.Topology.Nodes)
+	}
+
+	// Sibling subscribed under Host (NOT under G1) MUST NOT be able to demote G1.
+	if _, changed := l.ReportStreamParent("AUTH1", siblingUnderHost, protocol.StreamParentReport{
 		StreamID:      evt.Stream.StreamID,
 		ParentPeerID:  guests[0].PeerID,
 		LatencyBreach: true,
