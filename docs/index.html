@@ -277,14 +277,14 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=your_secret docker compose up 
             <p>支持 1v1 定向发送与房间共享架（原生拖入窗口即可上架、文件零上传 VPS），支持 SHA-256 增量同步与断点续传；大文件自动协商 <code>/32</code> 临时直连，默认开启游戏保护限速与 P0 语音优先。</p>
           </article>
           <article class="feature-card">
-            <div class="feature-meta">05 · DEEPLINK &amp; AUTO UPDATE</div>
-            <h3>一键分享链接、单实例锁与 SHA-256 自动更新</h3>
-            <p>支持 <code>LPN1-</code> 好友一键配置节点、<code>LP1-</code> 房间口令与微信/QQ 可点击静态中转链接（锚点本地解析不上传服务器）；内置单实例锁与应用内 SHA-256 校验一键更新（支持自建 VPS 镜像加速）。</p>
+            <div class="feature-meta">05 · P2P LIVE STREAM</div>
+            <h3>多端硬件编码直播、接力树与零 VPS 流量</h3>
+            <p>支持 Windows（DXGI + MF AV1/HEVC/H.264 + WASAPI 防回声抓音）、macOS（ScreenCaptureKit + VideoToolbox）、Linux（NVENC/VA-API）开播与 Android <code>MediaCodec</code> 硬件解码观看；2 层 Cut-Through 接力树 + 2ms 平滑发包 + P2 QoS 护游戏，严格零 VPS 视频流量。</p>
           </article>
           <article class="feature-card">
-            <div class="feature-meta">06 · TRAY &amp; PLUGIN API</div>
-            <h3>三端原生托盘、游戏插件本地 API 与零残留</h3>
-            <p>Windows / macOS / Linux 原生系统托盘后台挂机；内置带 Bearer 鉴权的本机 HTTP/SSE 控制 API（<code>ipc.json</code> + <code>owner_pid</code> 游戏退出自动关房），供 Mod/启动器一键拉起建房。</p>
+            <div class="feature-meta">06 · TRAY, UPDATE &amp; PLUGIN API</div>
+            <h3>一键分享、SHA-256 更新、三端托盘与插件 API</h3>
+            <p>支持 <code>LPN1-</code>/<code>LP1-</code> 微信可点击链接、单实例锁与应用内 SHA-256 一键更新（含自建 VPS 镜像加速）；Windows / macOS / Linux 原生系统托盘，内置鉴权本机 HTTP/SSE 插件控制 API。</p>
           </article>
         </div>
       </div>
@@ -296,7 +296,7 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=your_secret docker compose up 
         <div class="section-head">
           <span class="section-kicker">GAME PRESETS</span>
           <h2>开箱即用的热门局域网游戏预设</h2>
-          <p>所有走标准 TCP/UDP 的局域网联机游戏均可直接互通，GUI 内置以下 6 款高频游戏的一键预设。</p>
+          <p>所有走标准 TCP/UDP 的局域网联机游戏均可直接互通，GUI 内置以下 9 款高频游戏的一键预设。</p>
         </div>
 
         <div class="table-wrap">
@@ -351,6 +351,18 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=your_secret docker compose up 
                 <td class="mono">16261</td>
                 <td><span class="tag v4">UDP 16261+16262</span></td>
                 <td>独立服开服，加入填 <code>10.10.0.1:16261</code> 并关 Steam 中继（若卡查询改用 <code>-nosteam</code>）</td>
+              </tr>
+              <tr>
+                <td><strong>CS2 (Counter-Strike 2)</strong></td>
+                <td class="mono">27015</td>
+                <td><span class="tag v4">UDP 27015 · sv_lan 1</span></td>
+                <td>房主 <code>sv_lan 1</code> 建图，朋友控制台输入 <code>connect 10.10.0.1:27015</code></td>
+              </tr>
+              <tr>
+                <td><strong>求生之路 2 (Left 4 Dead 2)</strong></td>
+                <td class="mono">27015</td>
+                <td><span class="tag v4">UDP 27015 · sv_lan 1</span></td>
+                <td>房主 <code>sv_lan 1</code> 选本地服务器建图，朋友控制台 <code>connect 10.10.0.1:27015</code></td>
               </tr>
             </tbody>
           </table>

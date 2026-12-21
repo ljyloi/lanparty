@@ -793,7 +793,18 @@
   function updateAudioOptionHint() {
     const check = $('streamAudioEnableCheck');
     const hint = $('streamAudioHint');
+    const label = $('streamAudioCheckLabel');
     if (!check || !hint) return;
+
+    if (label) {
+      if (platformCaps && platformCaps.os === 'darwin') {
+        label.textContent = '共享游戏声音（48 kHz 立体声 · 原生防回声抓音）';
+      } else if (platformCaps && platformCaps.os === 'linux') {
+        label.textContent = '共享游戏声音（48 kHz 立体声 · 系统监听流抓音）';
+      } else {
+        label.textContent = '共享游戏声音（48 kHz 立体声 · 单进程抓音防回声）';
+      }
+    }
 
     const src = selectedSource;
     const isNative = !!(src && src.kind !== 'synthetic' && platformCaps && platformCaps.native_capture);
@@ -813,6 +824,18 @@
       }
       check.disabled = false;
       hint.textContent = 'macOS ScreenCaptureKit 原生防回声抓音：48 kHz 立体声采集，自动剔除 LANParty 房内队友语音回声。';
+      return;
+    }
+
+    if (platformCaps && platformCaps.os === 'linux') {
+      if (!platformCaps.process_audio_loopback) {
+        check.checked = false;
+        check.disabled = true;
+        hint.textContent = '未检测到可用 PipeWire / PulseAudio 监听工具（需 pw-record，或 parec + pactl），当前仅推送画面。';
+        return;
+      }
+      check.disabled = false;
+      hint.textContent = 'Linux PipeWire / PulseAudio 48 kHz 立体声抓音：仅采集系统输出监听流（绝不录麦克风，建议佩戴耳机防回声）。';
       return;
     }
 
@@ -847,12 +870,17 @@
         captureSources.find((s) => s.kind === 'monitor' && s.is_primary) ||
         captureSources[0];
     }
-    const canAudioNow = !!(platformCaps && platformCaps.native_capture && (platformCaps.os !== 'darwin' || platformCaps.process_audio_loopback));
+    const canAudioNow = !!(
+      platformCaps &&
+      platformCaps.native_capture &&
+      ((platformCaps.os !== 'darwin' && platformCaps.os !== 'linux') || platformCaps.process_audio_loopback)
+    );
     if (audioCheck && prevWasDisabled && selectedSource && selectedSource.kind !== 'synthetic' && canAudioNow) {
       audioCheck.checked = true;
     }
 
     const isDarwin = !!(platformCaps && platformCaps.os === 'darwin');
+    const isLinux = !!(platformCaps && platformCaps.os === 'linux');
     grid.innerHTML = captureSources
       .map((src) => {
         const active = selectedSource && selectedSource.id === src.id ? ' active' : '';
@@ -861,7 +889,7 @@
         const metaParts = [];
         if (src.process_name) metaParts.push(src.process_name);
         if (src.kind === 'window' && src.pid) {
-          metaParts.push(isDarwin ? '防回声抓音' : '单进程抓音');
+          metaParts.push(isDarwin ? '防回声抓音' : isLinux ? '窗口采集' : '单进程抓音');
         }
         if (src.kind === 'monitor' && src.is_primary) metaParts.push('主显示器');
         if (src.kind === 'synthetic') metaParts.push('纯 P2P 压测流');
@@ -884,7 +912,11 @@
         selectedSource = found;
         const chk = $('streamAudioEnableCheck');
         const wasDisabled = !!(chk && chk.disabled);
-        const canAudio = !!(platformCaps && platformCaps.native_capture && (platformCaps.os !== 'darwin' || platformCaps.process_audio_loopback));
+        const canAudio = !!(
+          platformCaps &&
+          platformCaps.native_capture &&
+          ((platformCaps.os !== 'darwin' && platformCaps.os !== 'linux') || platformCaps.process_audio_loopback)
+        );
         if (chk && wasDisabled && found.kind !== 'synthetic' && canAudio) {
           chk.checked = true;
         }
@@ -921,11 +953,13 @@
       if (platformCaps.native_capture) {
         if (platformCaps.os === 'darwin') {
           banner.innerHTML = `<strong>${esc(platformCaps.encoder_label || 'Apple VideoToolbox 硬件编码就绪')}</strong> · 支持 ScreenCaptureKit 桌面/窗口零拷贝采集、HEVC/H.264 硬件编码与防回声抓音（零 VPS 视频流量）。`;
+        } else if (platformCaps.os === 'linux') {
+          banner.innerHTML = `<strong>${esc(platformCaps.encoder_label || 'Linux 原生推流就绪')}</strong> · 支持 X11/XWayland 桌面与窗口采集、VA-API / NVENC / QSV 硬件编码（自动兜底 libx264）与 PipeWire/PulseAudio 48 kHz 抓音（零 VPS 视频流量）。`;
         } else {
           banner.innerHTML = `<strong>${esc(platformCaps.encoder_label || '原生硬件编码就绪')}</strong> · 支持 DXGI 桌面采集、AV1/HEVC/H.264 硬件编码与 48 kHz WASAPI 单进程防回声抓音（零 VPS 视频流量）。`;
         }
       } else {
-        banner.innerHTML = `<strong>${esc(platformCaps.encoder_label || 'Stage-1 联调源')}</strong> · 当前系统可使用测试画面验证 2 层 P2P 接力树、2ms 平滑发包与 ABR；Windows 与 macOS 12.3+ 已支持原生硬件多编码直播。`;
+        banner.innerHTML = `<strong>${esc(platformCaps.encoder_label || 'Stage-1 联调源')}</strong> · 当前环境可使用测试画面验证 2 层 P2P 接力树、2ms 平滑发包与 ABR；Windows、macOS 12.3+ 与 Linux 桌面端均已支持原生推流。`;
       }
     }
 
@@ -1094,9 +1128,14 @@
             force_takeover: forceTakeover,
           });
           closeStartModal();
+          const isSoftwareFallback = !!(
+            platformCaps &&
+            typeof platformCaps.encoder_label === 'string' &&
+            platformCaps.encoder_label.includes('软件')
+          );
           showToastMsg(
             useNative
-              ? `已开启原生硬件编码直播（${codecLabel(primaryCodec)} · P2P 2 层接力树）`
+              ? `已开启原生${isSoftwareFallback ? '低延迟' : '硬件编码'}直播（${codecLabel(primaryCodec)} · P2P 2 层接力树）`
               : '已开启房间游戏直播（P2P 2 层接力树）',
           );
         } catch (err) {

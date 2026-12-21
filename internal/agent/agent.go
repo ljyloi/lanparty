@@ -804,7 +804,10 @@ func (a *Agent) Run(ctx context.Context) error {
 		streamMu  sync.RWMutex
 		streamEng *stream.Engine
 	)
-	if a.customTUN == nil && joined.AssignedIP != "" {
+	enableStream := joined.AssignedIP != "" &&
+		(a.customTUN == nil || a.onStreamReady != nil || a.onStreamFrame != nil || a.onStreamState != nil)
+	useVirtualUDP := a.customTUN != nil || a.tunFactory != nil
+	if enableStream {
 		var hostPeerID uint64
 		for _, m := range joined.Members {
 			if m.Role == protocol.RoleHost {
@@ -831,7 +834,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			LocalRole:        joined.Role,
 			HostPeerID:       hostPeerID,
 			ListenPort:       protocol.DefaultStreamUDPPort,
-			AllowRelay:       true,
+			AllowRelay:       !useVirtualUDP, // mobile/Android defaults to non-relay to save battery unless opted in
 			UploadBudgetMbps: 12,
 			SendSignaling:    sendActiveSig,
 			PathCheck:        streamPathCheck,
@@ -845,18 +848,34 @@ func (a *Agent) Run(ctx context.Context) error {
 			se    *stream.Engine
 			seErr error
 		)
-		for attempt := 0; attempt < 6; attempt++ {
-			if attempt >= 2 {
-				seCfg.ListenPort = 0
+		if useVirtualUDP {
+			vconn, vErr := engine.OpenVirtualUDP(protocol.DefaultStreamUDPPort)
+			if vErr != nil {
+				vconn, vErr = engine.OpenVirtualUDP(0)
 			}
-			se, seErr = stream.NewEngine(seCfg)
-			if seErr == nil {
-				break
+			if vErr != nil {
+				seErr = vErr
+			} else {
+				seCfg.PacketConn = vconn
+				se, seErr = stream.NewEngine(seCfg)
+				if seErr != nil {
+					_ = vconn.Close()
+				}
 			}
-			select {
-			case <-runCtx.Done():
-				break
-			case <-time.After(150 * time.Millisecond):
+		} else {
+			for attempt := 0; attempt < 6; attempt++ {
+				if attempt >= 2 {
+					seCfg.ListenPort = 0
+				}
+				se, seErr = stream.NewEngine(seCfg)
+				if seErr == nil {
+					break
+				}
+				select {
+				case <-runCtx.Done():
+					break
+				case <-time.After(150 * time.Millisecond):
+				}
 			}
 		}
 		if seErr == nil && se != nil {
@@ -870,7 +889,11 @@ func (a *Agent) Run(ctx context.Context) error {
 				streamMu.Unlock()
 				se.Close()
 			}()
-			log.Printf("[stream] live stream UDP engine listening on %s:%d (P2 QoS)", joined.AssignedIP, se.LocalPort())
+			transportMode := "OS UDP"
+			if useVirtualUDP {
+				transportMode = "VirtualUDP/InterceptTUN"
+			}
+			log.Printf("[stream] live stream UDP engine listening on %s:%d (%s, P2 QoS)", joined.AssignedIP, se.LocalPort(), transportMode)
 			if a.onStreamReady != nil {
 				a.onStreamReady(se)
 			}

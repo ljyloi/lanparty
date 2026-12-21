@@ -182,6 +182,66 @@ func TestMobileSessionHostAndGuestWithListRoomsAndPing(t *testing.T) {
 		t.Fatalf("expected at least 1 ping reply, got %s", pingJSON)
 	}
 
+	// Verify end-to-end live stream over WireGuard + InterceptTUN VirtualUDPConn.
+	guestStreamCB := newTestStreamCallback()
+	guestSess.SetStreamDecoders("av1,hevc,h264", "h264")
+	guestSess.SetStreamCallback(guestStreamCB)
+
+	// Wait briefly until both sessions have their stream.Engine attached.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		hostSess.mu.Lock()
+		hReady := hostSess.streamEng != nil
+		hostSess.mu.Unlock()
+		guestSess.mu.Lock()
+		gReady := guestSess.streamEng != nil
+		guestSess.mu.Unlock()
+		if hReady && gReady {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	hostSess.mu.Lock()
+	hostStreamEng := hostSess.streamEng
+	hostSess.mu.Unlock()
+	if hostStreamEng == nil {
+		t.Fatal("host stream engine did not initialize")
+	}
+	if err := hostStreamEng.StartBroadcast(protocol.StreamStartRequest{
+		Title:        "Android Stage4 E2E",
+		Codec:        protocol.StreamCodecSynthetic,
+		SourceID:     "synthetic",
+		Width:        1280,
+		Height:       720,
+		FPS:          30,
+		BitrateKbps:  2500,
+		AudioEnabled: false,
+	}); err != nil {
+		t.Fatalf("host StartBroadcast failed: %v", err)
+	}
+
+	// Wait for guest to see room_active=true via signaling before calling WatchStream.
+	select {
+	case <-guestStreamCB.activeCh:
+	case <-time.After(4 * time.Second):
+		t.Fatalf("timed out waiting for room_active stream announcement; state=%s", guestSess.StreamStateJSON())
+	}
+	if err := guestSess.WatchStream(); err != nil {
+		t.Fatalf("guest WatchStream failed: %v", err)
+	}
+	select {
+	case codec := <-guestStreamCB.frameCh:
+		if codec != string(protocol.StreamCodecSynthetic) {
+			t.Fatalf("unexpected received frame codec %q", codec)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for live stream video frame over VirtualUDPConn; state=%s", guestSess.StreamStateJSON())
+	}
+	if err := guestSess.LeaveStream(); err != nil {
+		t.Fatalf("guest LeaveStream failed: %v", err)
+	}
+	_ = hostStreamEng.StopBroadcast("test_done")
+
 	guestSess.Stop()
 	guestSess.WaitStopped()
 
@@ -194,3 +254,33 @@ func TestMobileSessionHostAndGuestWithListRoomsAndPing(t *testing.T) {
 		t.Fatal("timed out waiting for guest stopped event")
 	}
 }
+
+type testStreamCallback struct {
+	activeCh chan struct{}
+	frameCh  chan string
+}
+
+func newTestStreamCallback() *testStreamCallback {
+	return &testStreamCallback{
+		activeCh: make(chan struct{}, 1),
+		frameCh:  make(chan string, 8),
+	}
+}
+
+func (c *testStreamCallback) OnStreamState(stateJSON string) {
+	if strings.Contains(stateJSON, `"room_active":true`) {
+		select {
+		case c.activeCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (c *testStreamCallback) OnVideoFrame(codec string, _ bool, _ int64, _ int64, _ []byte) {
+	select {
+	case c.frameCh <- codec:
+	default:
+	}
+}
+
+func (c *testStreamCallback) OnAudioPCM(_ int32, _ int32, _ int64, _ []byte) {}

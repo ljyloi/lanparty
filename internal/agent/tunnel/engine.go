@@ -185,6 +185,17 @@ func (e *WireGuardEngine) BulkDropped() uint64 {
 	return it.BulkDropped()
 }
 
+// OpenVirtualUDP binds an in-process IPv4/UDP socket directly on InterceptTUN's local virtual IP.
+func (e *WireGuardEngine) OpenVirtualUDP(port uint16) (*VirtualUDPConn, error) {
+	e.mu.Lock()
+	it := e.intercept
+	e.mu.Unlock()
+	if it == nil {
+		return nil, fmt.Errorf("wireguard engine not started")
+	}
+	return it.OpenLocalUDP(port)
+}
+
 // PingVirtualIP sends encrypted in-tunnel ICMP Echo probes to targetIP.
 func (e *WireGuardEngine) PingVirtualIP(ctx context.Context, targetIP string, count int, timeout time.Duration) (PingResult, error) {
 	e.mu.Lock()

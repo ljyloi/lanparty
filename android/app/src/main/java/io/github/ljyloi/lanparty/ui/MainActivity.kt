@@ -5,9 +5,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.SurfaceTexture
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.view.TextureView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -56,6 +59,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -74,6 +78,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import io.github.ljyloi.lanparty.core.mobile.Mobile
 import io.github.ljyloi.lanparty.model.ConnectionConfig
@@ -81,7 +86,9 @@ import io.github.ljyloi.lanparty.model.JsonParsers
 import io.github.ljyloi.lanparty.model.MemberUi
 import io.github.ljyloi.lanparty.model.PingResultUi
 import io.github.ljyloi.lanparty.model.RoomSummaryUi
+import io.github.ljyloi.lanparty.model.StreamStateUi
 import io.github.ljyloi.lanparty.model.VpnUiState
+import io.github.ljyloi.lanparty.stream.SyntheticFrameUi
 import io.github.ljyloi.lanparty.ui.theme.AccentAmber
 import io.github.ljyloi.lanparty.ui.theme.AccentCyan
 import io.github.ljyloi.lanparty.ui.theme.AccentEmerald
@@ -115,6 +122,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        VpnStateStore.setStreamVisible(true)
+    }
+
+    override fun onStop() {
+        VpnStateStore.setStreamVisible(false)
+        super.onStop()
     }
 }
 
@@ -187,6 +204,11 @@ private fun LanPartyScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val vpnState by VpnStateStore.state.collectAsState()
+    val streamState by VpnStateStore.streamState.collectAsState()
+    val syntheticFrame by VpnStateStore.streamPlayer.syntheticFrame.collectAsState()
+    val decodeStatus by VpnStateStore.streamPlayer.decodeStatus.collectAsState()
+    val streamMuted by VpnStateStore.streamPlayer.muted.collectAsState()
+    val decoderSummary = remember { VpnStateStore.decoderCaps.summary }
 
     var config by remember { mutableStateOf(loadSavedConfig(context)) }
     var rooms by remember { mutableStateOf<List<RoomSummaryUi>>(emptyList()) }
@@ -195,6 +217,7 @@ private fun LanPartyScreen() {
     var pingLoading by remember { mutableStateOf(false) }
     var pingResult by remember { mutableStateOf<PingResultUi?>(null) }
     var pingError by remember { mutableStateOf("") }
+    var streamBusy by remember { mutableStateOf(false) }
     var showLogs by remember { mutableStateOf(false) }
     var pendingStart by remember { mutableStateOf(false) }
 
@@ -345,6 +368,31 @@ private fun LanPartyScreen() {
         }
     }
 
+    fun watchRoomStream() {
+        if (streamBusy) return
+        streamBusy = true
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { VpnStateStore.watchStream() }
+            }
+            streamBusy = false
+            res.onFailure { err ->
+                Toast.makeText(context, err.message ?: "进入观看失败", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun leaveRoomStream() {
+        if (streamBusy) return
+        streamBusy = true
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching { VpnStateStore.leaveStream() }
+            }
+            streamBusy = false
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -405,6 +453,26 @@ private fun LanPartyScreen() {
                             onOpenMoonlight = { launchMoonlightOrCopy(context, it) },
                             onPingHost = { runHostPing(it) },
                         )
+                        if (vpnState.running && vpnState.virtualIp.isNotBlank()) {
+                            LiveStreamViewerCard(
+                                stream = streamState,
+                                syntheticFrame = syntheticFrame,
+                                decodeStatus = decodeStatus,
+                                decoderSummary = decoderSummary,
+                                muted = streamMuted,
+                                busy = streamBusy,
+                                onWatch = { watchRoomStream() },
+                                onLeave = { leaveRoomStream() },
+                                onToggleMute = {
+                                    VpnStateStore.streamPlayer.setMuted(!streamMuted)
+                                },
+                                onToggleRelay = { allow ->
+                                    scope.launch(Dispatchers.IO) {
+                                        runCatching { VpnStateStore.setStreamRelayAllowed(allow) }
+                                    }
+                                },
+                            )
+                        }
                         MembersCard(members = vpnState.members)
                         LogsCard(
                             state = vpnState,
@@ -429,6 +497,26 @@ private fun LanPartyScreen() {
                         onOpenMoonlight = { launchMoonlightOrCopy(context, it) },
                         onPingHost = { runHostPing(it) },
                     )
+                    if (vpnState.running && vpnState.virtualIp.isNotBlank()) {
+                        LiveStreamViewerCard(
+                            stream = streamState,
+                            syntheticFrame = syntheticFrame,
+                            decodeStatus = decodeStatus,
+                            decoderSummary = decoderSummary,
+                            muted = streamMuted,
+                            busy = streamBusy,
+                            onWatch = { watchRoomStream() },
+                            onLeave = { leaveRoomStream() },
+                            onToggleMute = {
+                                VpnStateStore.streamPlayer.setMuted(!streamMuted)
+                            },
+                            onToggleRelay = { allow ->
+                                scope.launch(Dispatchers.IO) {
+                                    runCatching { VpnStateStore.setStreamRelayAllowed(allow) }
+                                }
+                            },
+                        )
+                    }
                     ConnectionFormCard(
                         config = config,
                         running = vpnState.running,
@@ -1070,6 +1158,324 @@ private fun LogsCard(state: VpnUiState, expanded: Boolean, onToggle: () -> Unit)
                                 fontFamily = FontFamily.Monospace,
                             )
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveStreamViewerCard(
+    stream: StreamStateUi,
+    syntheticFrame: SyntheticFrameUi?,
+    decodeStatus: String,
+    decoderSummary: String,
+    muted: Boolean,
+    busy: Boolean,
+    onWatch: () -> Unit,
+    onLeave: () -> Unit,
+    onToggleMute: () -> Unit,
+    onToggleRelay: (Boolean) -> Unit,
+) {
+    val isWatching = stream.mode == "watching" || stream.mode == "relaying"
+    val borderColor = when {
+        stream.relayBlocked -> AccentRose.copy(alpha = 0.65f)
+        isWatching -> AccentEmerald.copy(alpha = 0.55f)
+        stream.roomActive -> AccentCyan.copy(alpha = 0.5f)
+        else -> BorderSubtle
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = BgSurface),
+        border = BorderStroke(1.dp, borderColor),
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    stream.relayBlocked -> AccentRose
+                                    isWatching -> AccentEmerald
+                                    stream.roomActive -> AccentCyan
+                                    else -> TextMuted
+                                }
+                            ),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "房间游戏直播",
+                        color = TextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                val badgeText = when {
+                    stream.relayBlocked -> "VPS 中继已拦截"
+                    stream.mode == "relaying" -> "观看+接力 · Depth-${stream.depth}"
+                    stream.mode == "watching" -> "P2P 观看中 · Depth-${stream.depth}"
+                    stream.roomActive -> "直播中 · ${stream.viewerCount} 人观看"
+                    else -> "空闲"
+                }
+                val badgeColor = when {
+                    stream.relayBlocked -> AccentRose
+                    isWatching -> AccentEmerald
+                    stream.roomActive -> AccentCyan
+                    else -> TextMuted
+                }
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = badgeColor.copy(alpha = 0.16f),
+                ) {
+                    Text(
+                        text = badgeText,
+                        color = badgeColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+            }
+
+            if (!stream.roomActive) {
+                Text(
+                    text = "当前房间暂未开播。桌面端（Windows / macOS / Linux）开播后，可在此直接硬解观看，全程 P2P 零 VPS 流量。",
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                )
+                Text(
+                    text = decoderSummary,
+                    color = TextMuted,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            } else {
+                val resText = if (stream.width > 0 && stream.height > 0) {
+                    "${stream.width}x${stream.height}@${if (stream.fps > 0) stream.fps else 30}fps"
+                } else {
+                    "自适应画质"
+                }
+                val codecText = stream.codec.ifBlank { "h264" }.uppercase(Locale.US)
+                Text(
+                    text = "${stream.streamerName.ifBlank { "队友" }} 正在直播：${stream.title.ifBlank { "游戏画面" }}",
+                    color = TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "$codecText · $resText · ${if (stream.audioEnabled) "含 48kHz 游戏声音" else "仅画面"}",
+                    color = AccentCyan,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+
+                if (stream.relayBlocked && stream.relayBlockedReason.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = AccentRose.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, AccentRose.copy(alpha = 0.4f)),
+                    ) {
+                        Text(
+                            text = stream.relayBlockedReason,
+                            color = AccentRose,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+
+                if (isWatching) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(16f / 9f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF060A13)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        val isSynthetic = stream.codec.equals("synthetic", ignoreCase = true) || syntheticFrame != null
+                        if (!isSynthetic) {
+                            var currentSurface by remember { mutableStateOf<android.view.Surface?>(null) }
+                            DisposableEffect(Unit) {
+                                onDispose {
+                                    // Detach decoder from this Surface without releasing it; onSurfaceTextureDestroyed
+                                    // owns releasing both Surface and SurfaceTexture once TextureView detaches.
+                                    currentSurface?.let {
+                                        VpnStateStore.streamPlayer.detachSurfaceAsync(it, null, releaseSurface = false)
+                                    }
+                                    currentSurface = null
+                                }
+                            }
+                            AndroidView(
+                                modifier = Modifier.fillMaxSize(),
+                                factory = { ctx ->
+                                    TextureView(ctx).apply {
+                                        isOpaque = true
+                                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                            private var ownedSurface: android.view.Surface? = null
+                                            private var ownedTexture: SurfaceTexture? = null
+
+                                            override fun onSurfaceTextureAvailable(
+                                                st: SurfaceTexture,
+                                                width: Int,
+                                                height: Int,
+                                            ) {
+                                                val s = android.view.Surface(st)
+                                                ownedSurface = s
+                                                ownedTexture = st
+                                                currentSurface = s
+                                                VpnStateStore.streamPlayer.attachSurface(s)
+                                            }
+
+                                            override fun onSurfaceTextureSizeChanged(
+                                                st: SurfaceTexture,
+                                                width: Int,
+                                                height: Int,
+                                            ) {
+                                                // TextureView resizes seamlessly without recreating MediaCodec.
+                                            }
+
+                                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                                val s = if (ownedTexture === st) ownedSurface else null
+                                                if (ownedTexture === st) {
+                                                    if (currentSurface === ownedSurface) {
+                                                        currentSurface = null
+                                                    }
+                                                    ownedSurface = null
+                                                    ownedTexture = null
+                                                }
+                                                // Return false so videoExecutor releases MediaCodec, Surface,
+                                                // and SurfaceTexture asynchronously off the Android UI thread.
+                                                VpnStateStore.streamPlayer.detachSurfaceAsync(s, st, releaseSurface = true)
+                                                return false
+                                            }
+
+                                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                                        }
+                                    }
+                                },
+                            )
+                        } else {
+                            val sf = syntheticFrame
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = sf?.label ?: "Stage-1 联调测试流",
+                                    color = TextPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text(
+                                    text = if (sf != null) {
+                                        "FRAME #${sf.frameId} · ${sf.width}x${sf.height} @ ${sf.fps}fps · ${String.format(Locale.US, "%.1f", sf.bitrateKbps / 1000.0)} Mbps"
+                                    } else {
+                                        "等待 P2P 关键帧..."
+                                    },
+                                    color = AccentCyan,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                                Text(
+                                    text = "P2 QoS (UDP 48200) · VirtualUDP/InterceptTUN · 零 VPS 视频流量",
+                                    color = AccentEmerald,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                            }
+                        }
+                    }
+
+                    val recvMbps = String.format(Locale.US, "%.1f", stream.recvKbps / 1000.0)
+                    val lossStr = String.format(Locale.US, "%.1f", stream.lossPercent)
+                    val parentInfo = if (stream.parentName.isNotBlank()) "上级：${stream.parentName}" else "直连源端"
+                    Text(
+                        text = listOfNotNull(
+                            decodeStatus.takeIf { it.isNotBlank() } ?: codecText,
+                            "$recvMbps Mbps",
+                            "${stream.rttMs}ms",
+                            "丢包 $lossStr%",
+                            parentInfo,
+                        ).joinToString(" · "),
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = onToggleMute,
+                            border = BorderStroke(1.dp, BorderSubtle),
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Text(
+                                text = if (muted) "取消静音" else "静音游戏音",
+                                color = if (muted) AccentAmber else TextPrimary,
+                                fontSize = 12.sp,
+                            )
+                        }
+                        Button(
+                            onClick = onLeave,
+                            enabled = !busy,
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AccentRose,
+                                contentColor = Color.White,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("退出观看", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("允许协助队友接力转发", color = TextPrimary, fontSize = 12.sp)
+                            Text("移动端默认关闭以省电，Wi-Fi 充裕时可开启", color = TextMuted, fontSize = 10.sp)
+                        }
+                        Switch(
+                            checked = stream.allowRelay,
+                            onCheckedChange = onToggleRelay,
+                        )
+                    }
+                } else {
+                    Button(
+                        onClick = onWatch,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AccentCyan,
+                            contentColor = Color(0xFF04141D),
+                        ),
+                        contentPadding = PaddingValues(vertical = 10.dp),
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("进入观看（MediaCodec 硬件解码）", fontSize = 13.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
