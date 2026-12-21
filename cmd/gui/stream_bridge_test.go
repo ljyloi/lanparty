@@ -211,3 +211,25 @@ func TestStreamMediaBridgePushAudio(t *testing.T) {
 		}
 	}
 }
+
+func TestLiveStreamNotReadyErrorDistinguishesRoomState(t *testing.T) {
+	app := NewApp()
+
+	if err := app.StartLiveStream(StreamStartRequestGUI{}); err == nil || !strings.Contains(err.Error(), "请先加入房间") {
+		t.Fatalf("expected not-in-room error for StartLiveStream, got %v", err)
+	}
+	if err := app.WatchLiveStream(); err == nil || !strings.Contains(err.Error(), "当前未在房间内") {
+		t.Fatalf("expected not-in-room error for WatchLiveStream, got %v", err)
+	}
+
+	app.mu.Lock()
+	app.status.Running = true
+	app.mu.Unlock()
+
+	if err := app.StartLiveStream(StreamStartRequestGUI{}); err == nil || !strings.Contains(err.Error(), "直播引擎尚未就绪") {
+		t.Fatalf("expected engine-not-ready error for StartLiveStream when running, got %v", err)
+	}
+	if err := app.WatchLiveStream(); err == nil || !strings.Contains(err.Error(), "直播引擎尚未就绪") {
+		t.Fatalf("expected engine-not-ready error for WatchLiveStream when running, got %v", err)
+	}
+}

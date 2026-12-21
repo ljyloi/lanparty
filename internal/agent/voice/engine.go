@@ -54,6 +54,11 @@ type Config struct {
 	// Optional local UDP bind address for the Host SFU client socket (defaults to ":0").
 	HostBindAddr string
 
+	// Optional injected virtual-LAN PacketConn (e.g. InterceptTUN VirtualUDPConn) for Host SFU
+	// traffic. When provided, VoiceEngine uses it directly instead of opening an OS UDP socket
+	// and takes ownership of closing it on Close().
+	HostPacketConn PacketConn
+
 	// Dual-mode SFU health & failover tuning (sane production defaults if zero).
 	PingInterval         time.Duration
 	HostTimeout          time.Duration
@@ -216,7 +221,7 @@ type VoiceEngine struct {
 	localVoiceAt  time.Time
 
 	// Transport sockets.
-	hostConn      *net.UDPConn
+	hostConn      PacketConn
 	hostUDPAddr   *net.UDPAddr
 	standaloneMux *netstack.DualStackMux
 	vpsUDPAddr    *net.UDPAddr
@@ -472,6 +477,10 @@ func (e *VoiceEngine) Close() error {
 	cancel := e.cancel
 	hostConn := e.hostConn
 	e.hostConn = nil
+	if hostConn == nil && e.cfg.HostPacketConn != nil {
+		hostConn = e.cfg.HostPacketConn
+	}
+	e.cfg.HostPacketConn = nil
 	mux := e.standaloneMux
 	e.standaloneMux = nil
 	hotkey := e.hotkey
@@ -1789,7 +1798,19 @@ func (e *VoiceEngine) computeBadgeLocked(tunnelPath netstack.PathKind, toast str
 }
 
 func (e *VoiceEngine) ensureHostSocketLocked() error {
-	if e.hostConn != nil || e.hostUDPAddr == nil || !e.running {
+	if e.hostConn != nil || !e.running {
+		return nil
+	}
+	if e.cfg.HostPacketConn != nil {
+		conn := e.cfg.HostPacketConn
+		e.cfg.HostPacketConn = nil
+		e.hostConn = conn
+		ctx := e.runCtx
+		e.wg.Add(1)
+		go e.hostReadLoop(ctx, conn)
+		return nil
+	}
+	if e.hostUDPAddr == nil {
 		return nil
 	}
 	wildcardAddr := "0.0.0.0:0"
@@ -1829,7 +1850,7 @@ func (e *VoiceEngine) ensureHostSocketLocked() error {
 	return nil
 }
 
-func (e *VoiceEngine) hostReadLoop(ctx context.Context, conn *net.UDPConn) {
+func (e *VoiceEngine) hostReadLoop(ctx context.Context, conn PacketConn) {
 	defer e.wg.Done()
 	buf := make([]byte, 4096)
 	for {

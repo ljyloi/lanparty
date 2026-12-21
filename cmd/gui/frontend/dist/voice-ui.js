@@ -1372,7 +1372,8 @@
       const card = document.createElement('div');
       const isCurrent = voiceState.connected && voiceState.channel_id === ch.channel_id;
       const inMatchingGameRoom = !!(st && st.running && ch.room_code && st.room_code === ch.room_code);
-      const lockedOut = !!ch.has_password && !isCurrent && !inMatchingGameRoom;
+      const isRoomChannel = !ch.is_lobby && !!ch.room_code;
+      const lockedOut = isRoomChannel && !isCurrent && !inMatchingGameRoom;
 
       card.className = 'voice-channel-card' + (isCurrent ? ' active' : '');
 
@@ -1380,7 +1381,7 @@
       head.className = 'voice-channel-head';
       const title = document.createElement('strong');
       if (window.LPIcons) {
-        title.appendChild(window.LPIcons.create(ch.has_password ? 'lock' : 'volume', 13));
+        title.appendChild(window.LPIcons.create((ch.has_password || lockedOut) ? 'lock' : 'volume', 13));
       }
       const titleSpan = document.createElement('span');
       titleSpan.textContent = ch.title || ch.channel_id;
@@ -1407,9 +1408,11 @@
         lockBadge.className = 'voice-lock-badge';
         if (window.LPIcons) lockBadge.appendChild(window.LPIcons.create('lock', 11));
         const lockTxt = document.createElement('span');
-        lockTxt.textContent = '加密房间';
+        lockTxt.textContent = ch.has_password ? '加密房间' : '仅限房内成员';
         lockBadge.appendChild(lockTxt);
-        lockBadge.title = '该语音频道属于加密游戏房间，请先输入房间密码进入房间后再加入语音';
+        lockBadge.title = ch.has_password
+          ? '该语音频道属于加密游戏房间，请先输入房间密码进入房间后再加入语音'
+          : '该语音频道属于游戏房间，请先加入对应游戏房间后再进入房间语音（大厅聊天请使用开黑大厅频道）';
         actions.appendChild(lockBadge);
       } else {
         const btn = document.createElement('button');

@@ -14,9 +14,9 @@ type virtualUDPPacket struct {
 }
 
 // VirtualUDPConn is an in-process IPv4/UDP socket bound directly to InterceptTUN's local virtual IP.
-// It enables Android (where VpnService excludes LANParty itself via addDisallowedApplication) and
-// in-memory tests to send/receive live-stream UDP packets through the WireGuard tunnel with full
-// 3-tier P2 QoS enforcement and zero OS routing conflicts.
+// It lets all platforms (Windows/macOS/Linux/Android) and in-memory tests send/receive live-stream
+// UDP packets through the WireGuard tunnel with 0 ms bind readiness, zero OS firewall/routing
+// conflicts, and full 3-tier P2 QoS enforcement.
 type VirtualUDPConn struct {
 	it        *InterceptTUN
 	localAddr *net.UDPAddr
@@ -119,7 +119,7 @@ func (it *InterceptTUN) OpenLocalUDP(port uint16) (*VirtualUDPConn, error) {
 		it:        it,
 		localAddr: &net.UDPAddr{IP: ipCopy, Port: int(port)},
 		port:      port,
-		rxCh:      make(chan virtualUDPPacket, 512),
+		rxCh:      make(chan virtualUDPPacket, 1024),
 		closed:    make(chan struct{}),
 	}
 	it.udpConns[port] = vc

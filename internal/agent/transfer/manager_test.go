@@ -1279,3 +1279,107 @@ func TestRouteFromPathKindEnforcesRelayAheadOfHostForwardAndTargetConflictGuard(
 		t.Fatalf("expected second concurrent DownloadFromShelf to same destDir to be rejected")
 	}
 }
+
+func TestDirectRouteBadgeRefreshForSenderAndActiveShortcut(t *testing.T) {
+	// 1. Host<->Guest with temporary PathUnknown must NOT be mislabeled as RouteHostForward ("经房主转发").
+	if got := RouteFromPathKind(netstack.PathUnknown, false, false); got != RouteDirectP2P {
+		t.Fatalf("RouteFromPathKind(PathUnknown, false, viaHost=false) = %s, want %s", got, RouteDirectP2P)
+	}
+
+	// 2. Guest<->Guest with an already-active /32 shortcut must report RouteShortcutDirect even for
+	//    small (<50MB) files in both initialRoutePolicy and negotiateRoute.
+	sc := &mockShortcut{
+		allowDirect: true,
+		pathKind:    netstack.PathIPv4Direct,
+		active:      map[uint64]bool{3: true},
+	}
+	guestMgr := NewManager(ManagerConfig{
+		LocalPeerID:       2,
+		LocalRole:         protocol.RoleGuest,
+		BindIP:            "127.0.0.1",
+		Shortcut:          sc,
+		ShortcutThreshold: 50 << 20,
+		Send:              func(mt protocol.MessageType, p any) error { return nil },
+		PeerLookup: func(peerID uint64) (protocol.Role, netstack.PathKind, bool) {
+			return protocol.RoleGuest, netstack.PathRelay, true
+		},
+	})
+	defer guestMgr.Close()
+
+	initRoute, initPolicy := guestMgr.initialRoutePolicy(3, false)
+	if initRoute != RouteShortcutDirect || !strings.Contains(initPolicy.FullBadge, "临时直连") {
+		t.Fatalf("expected initialRoutePolicy to detect active shortcut, got route=%s badge=%q", initRoute, initPolicy.FullBadge)
+	}
+	negRoute, negPolicy := guestMgr.negotiateRoute(context.Background(), "tr_small", 3, 1024)
+	if negRoute != RouteShortcutDirect || !strings.Contains(negPolicy.FullBadge, "临时直连") {
+		t.Fatalf("expected negotiateRoute to reuse active shortcut for small file, got route=%s badge=%q", negRoute, negPolicy.FullBadge)
+	}
+	if len(sc.ensureCalls) != 0 {
+		t.Fatalf("expected zero EnsureDirect punch calls when shortcut is already active, got %d", len(sc.ensureCalls))
+	}
+
+	// 3. Sender DirectionSend badge must upgrade live during upload when a direct shortcut or P2P path
+	//    becomes active after SendToPeer initially saw HostForward/VPSRelay.
+	var (
+		pathState atomic.Int32
+		scActive  atomic.Bool
+		lastView  TransferView
+		viewMu    sync.Mutex
+	)
+	pathState.Store(int32(netstack.PathRelay))
+	senderSC := &mockShortcut{
+		allowDirect: true,
+		pathKind:    netstack.PathIPv4Direct,
+		active:      map[uint64]bool{},
+	}
+	senderMgr := NewManager(ManagerConfig{
+		LocalPeerID: 2,
+		LocalRole:   protocol.RoleGuest,
+		BindIP:      "127.0.0.1",
+		Shortcut:    senderSC,
+		Send:        func(mt protocol.MessageType, p any) error { return nil },
+		PeerLookup: func(peerID uint64) (protocol.Role, netstack.PathKind, bool) {
+			return protocol.RoleGuest, netstack.PathKind(pathState.Load()), true
+		},
+		OnProgress: func(v TransferView) {
+			viewMu.Lock()
+			lastView = v
+			viewMu.Unlock()
+		},
+	})
+	defer senderMgr.Close()
+
+	srcFile := filepath.Join(t.TempDir(), "save.dat")
+	writeDeterministicFile(t, srcFile, 64<<10, 77, false)
+	trID, err := senderMgr.SendToPeer(context.Background(), 3, srcFile)
+	if err != nil {
+		t.Fatalf("SendToPeer: %v", err)
+	}
+	viewMu.Lock()
+	initialBadge := lastView.PathBadge
+	initialRoute := lastView.Route
+	viewMu.Unlock()
+	if initialRoute != RouteVPSRelay {
+		t.Fatalf("expected initial sender route RouteVPSRelay before shortcut, got %s (%q)", initialRoute, initialBadge)
+	}
+
+	// Simulate receiver accepting and bringing up a direct /32 shortcut mid-upload.
+	senderMgr.HandleAccept(protocol.TransferAccept{TransferID: trID, FromPeerID: 3, TargetID: 2})
+	senderSC.mu.Lock()
+	senderSC.active[3] = true
+	senderSC.mu.Unlock()
+	scActive.Store(true)
+	_ = scActive.Load()
+
+	senderMgr.handleServerActivity(Grant{TransferID: trID, PeerID: 3}, 32<<10)
+
+	viewMu.Lock()
+	upgradedRoute := lastView.Route
+	upgradedBadge := lastView.PathBadge
+	upgradedWarn := lastView.Warning
+	viewMu.Unlock()
+	if upgradedRoute != RouteShortcutDirect || !strings.Contains(upgradedBadge, "临时直连") || upgradedWarn != "" {
+		t.Fatalf("expected sender DirectionSend route to upgrade live to RouteShortcutDirect with empty warning, got route=%s badge=%q warn=%q",
+			upgradedRoute, upgradedBadge, upgradedWarn)
+	}
+}

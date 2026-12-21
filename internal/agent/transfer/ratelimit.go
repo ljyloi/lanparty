@@ -319,6 +319,6 @@ func RouteFromPathKind(kind netstack.PathKind, isShortcut bool, viaHostForward b
 	case netstack.PathIPv6Direct, netstack.PathIPv4Direct:
 		return RouteDirectP2P
 	default:
-		return RouteHostForward
+		return RouteDirectP2P
 	}
 }

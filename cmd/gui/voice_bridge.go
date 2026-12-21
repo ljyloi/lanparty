@@ -18,6 +18,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/ljyloi/lanparty/internal/agent/netstack"
 	"github.com/ljyloi/lanparty/internal/agent/signaling"
+	"github.com/ljyloi/lanparty/internal/agent/tunnel"
 	"github.com/ljyloi/lanparty/internal/agent/voice"
 	"github.com/ljyloi/lanparty/pkg/protocol"
 	"github.com/ljyloi/lanparty/pkg/roomcrypto"
@@ -512,6 +513,7 @@ func (a *App) JoinVoiceChannel(req VoiceJoinRequestGUI) (voice.TelemetrySnapshot
 	inRoomMatch := a.status.Running && a.status.RoomCode == channelID
 	roomSig := a.agentSig
 	roomBind := a.bind
+	roomEngine := a.engine
 	roomPeerID := a.localPeerID
 	roomRole := a.localRole
 	roomVirtIP := strings.TrimSpace(a.status.AssignedIP)
@@ -534,7 +536,7 @@ func (a *App) JoinVoiceChannel(req VoiceJoinRequestGUI) (voice.TelemetrySnapshot
 	a.voice.mu.Unlock()
 
 	if inRoomMatch {
-		return a.joinInRoomVoice(roomSig, roomBind, roomPeerID, roomRole, roomVirtIP, kp, settings, muted, deafened, serverURL, groupSecret, channelID, req.Title, playerName)
+		return a.joinInRoomVoice(roomSig, roomBind, roomEngine, roomPeerID, roomRole, roomVirtIP, kp, settings, muted, deafened, serverURL, groupSecret, channelID, req.Title, playerName)
 	}
 	if serverURL == "" {
 		return voice.TelemetrySnapshot{}, errors.New("请先连接信令服务器")
@@ -545,6 +547,7 @@ func (a *App) JoinVoiceChannel(req VoiceJoinRequestGUI) (voice.TelemetrySnapshot
 func (a *App) joinInRoomVoice(
 	roomSig *signaling.Client,
 	roomBind *netstack.MagicBind,
+	roomEngine tunnel.Engine,
 	localPeerID uint64,
 	localRole protocol.Role,
 	localVirtIP string,
@@ -562,19 +565,34 @@ func (a *App) joinInRoomVoice(
 		engSettings.RoutePreference = "auto"
 	}
 
-	var hostBindAddr string
-	if ip := net.ParseIP(localVirtIP); ip != nil && ip.To4() != nil {
-		hostBindAddr = net.JoinHostPort(ip.To4().String(), "0")
+	var (
+		hostBindAddr string
+		hostVConn    voice.PacketConn
+	)
+	if opener, ok := roomEngine.(interface {
+		OpenVirtualUDP(port uint16) (*tunnel.VirtualUDPConn, error)
+	}); ok {
+		if vc, vErr := opener.OpenVirtualUDP(0); vErr == nil {
+			hostVConn = vc
+		} else {
+			log.Printf("[voice] open virtual UDP socket failed, falling back to OS UDP: %v", vErr)
+		}
+	}
+	if hostVConn == nil {
+		if ip := net.ParseIP(localVirtIP); ip != nil && ip.To4() != nil {
+			hostBindAddr = net.JoinHostPort(ip.To4().String(), "0")
+		}
 	}
 
 	var eng *voice.VoiceEngine
 	var err error
 	eng, err = voice.NewEngine(voice.Config{
-		LocalPeerID:  localPeerID,
-		SessionToken: roomBind.SessionToken(),
-		KeyPair:      kp,
-		Settings:     engSettings,
-		HostBindAddr: hostBindAddr,
+		LocalPeerID:    localPeerID,
+		SessionToken:   roomBind.SessionToken(),
+		KeyPair:        kp,
+		Settings:       engSettings,
+		HostBindAddr:   hostBindAddr,
+		HostPacketConn: hostVConn,
 		TunnelPath: func() netstack.PathKind {
 			a.mu.Lock()
 			role := a.localRole
@@ -628,6 +646,9 @@ func (a *App) joinInRoomVoice(
 		},
 	})
 	if err != nil {
+		if hostVConn != nil {
+			_ = hostVConn.Close()
+		}
 		return voice.TelemetrySnapshot{}, err
 	}
 	eng.SetChannelInfo(channelID, title)

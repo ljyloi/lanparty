@@ -354,6 +354,7 @@ func (a *App) StreamState() stream.TelemetrySnapshot {
 func (a *App) StartLiveStream(req StreamStartRequestGUI) error {
 	a.mu.Lock()
 	eng := a.streamEng
+	running := a.status.Running
 	if req.UploadBudgetMbps >= 0 {
 		a.streamUploadBudgetMbps = req.UploadBudgetMbps
 	}
@@ -361,6 +362,9 @@ func (a *App) StartLiveStream(req StreamStartRequestGUI) error {
 	budget := a.streamUploadBudgetMbps
 	a.mu.Unlock()
 	if eng == nil {
+		if running {
+			return errors.New("直播引擎尚未就绪，请稍候或重新进房后重试")
+		}
 		return errors.New("请先加入房间后再开启画面共享")
 	}
 	eng.SetPreferences(allowRelay, budget)
@@ -402,8 +406,12 @@ func (a *App) StopLiveStream(reason string) error {
 func (a *App) WatchLiveStream() error {
 	a.mu.Lock()
 	eng := a.streamEng
+	running := a.status.Running
 	a.mu.Unlock()
 	if eng == nil {
+		if running {
+			return errors.New("直播引擎尚未就绪，请稍候或重新进房后重试")
+		}
 		return errors.New("当前未在房间内")
 	}
 	if a.streamBridge != nil {

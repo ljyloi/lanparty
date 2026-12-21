@@ -7,7 +7,6 @@ import (
 	"log"
 	"net"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -806,7 +805,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	)
 	enableStream := joined.AssignedIP != "" &&
 		(a.customTUN == nil || a.onStreamReady != nil || a.onStreamFrame != nil || a.onStreamState != nil)
-	useVirtualUDP := a.customTUN != nil || a.tunFactory != nil
+	isMobile := a.tunFactory != nil
 	if enableStream {
 		var hostPeerID uint64
 		for _, m := range joined.Members {
@@ -834,7 +833,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			LocalRole:        joined.Role,
 			HostPeerID:       hostPeerID,
 			ListenPort:       protocol.DefaultStreamUDPPort,
-			AllowRelay:       !useVirtualUDP, // mobile/Android defaults to non-relay to save battery unless opted in
+			AllowRelay:       !isMobile, // desktop defaults to allow relay; mobile/Android defaults off to save battery
 			UploadBudgetMbps: 12,
 			SendSignaling:    sendActiveSig,
 			PathCheck:        streamPathCheck,
@@ -848,34 +847,22 @@ func (a *Agent) Run(ctx context.Context) error {
 			se    *stream.Engine
 			seErr error
 		)
-		if useVirtualUDP {
-			vconn, vErr := engine.OpenVirtualUDP(protocol.DefaultStreamUDPPort)
-			if vErr != nil {
-				vconn, vErr = engine.OpenVirtualUDP(0)
-			}
-			if vErr != nil {
-				seErr = vErr
-			} else {
-				seCfg.PacketConn = vconn
-				se, seErr = stream.NewEngine(seCfg)
-				if seErr != nil {
-					_ = vconn.Close()
-				}
-			}
+		// Bind stream UDP directly inside InterceptTUN (VirtualUDPConn) on all platforms:
+		// 1. Immune to Windows WinTUN / macOS utun tentative-IP WSAEADDRNOTAVAIL bind races (0 ms ready);
+		// 2. Immune to Windows Defender / third-party firewall blocking UDP 48200;
+		// 3. Works identically inside Android VpnService (addDisallowedApplication) and skips extra TUN copies;
+		// 4. Produces standard IPv4/UDP packets inside WireGuard with full P2 QoS enforcement.
+		vconn, vErr := engine.OpenVirtualUDP(protocol.DefaultStreamUDPPort)
+		if vErr != nil {
+			vconn, vErr = engine.OpenVirtualUDP(0)
+		}
+		if vErr != nil {
+			seErr = vErr
 		} else {
-			for attempt := 0; attempt < 6; attempt++ {
-				if attempt >= 2 {
-					seCfg.ListenPort = 0
-				}
-				se, seErr = stream.NewEngine(seCfg)
-				if seErr == nil {
-					break
-				}
-				select {
-				case <-runCtx.Done():
-					break
-				case <-time.After(150 * time.Millisecond):
-				}
+			seCfg.PacketConn = vconn
+			se, seErr = stream.NewEngine(seCfg)
+			if seErr != nil {
+				_ = vconn.Close()
 			}
 		}
 		if seErr == nil && se != nil {
@@ -889,16 +876,14 @@ func (a *Agent) Run(ctx context.Context) error {
 				streamMu.Unlock()
 				se.Close()
 			}()
-			transportMode := "OS UDP"
-			if useVirtualUDP {
-				transportMode = "VirtualUDP/InterceptTUN"
-			}
-			log.Printf("[stream] live stream UDP engine listening on %s:%d (%s, P2 QoS)", joined.AssignedIP, se.LocalPort(), transportMode)
+			log.Printf("[stream] live stream UDP engine listening on %s:%d (VirtualUDP/InterceptTUN, P2 QoS)", joined.AssignedIP, se.LocalPort())
+			a.emitLog("stream", "房间直播引擎已就绪 (%s:%d, P2 QoS)", joined.AssignedIP, se.LocalPort())
 			if a.onStreamReady != nil {
 				a.onStreamReady(se)
 			}
 		} else if seErr != nil {
-			log.Printf("[stream] live stream UDP bind failed on %s: %v", joined.AssignedIP, seErr)
+			log.Printf("[stream] live stream UDP init failed on %s: %v", joined.AssignedIP, seErr)
+			a.emitLog("stream", "房间直播引擎初始化失败 (%s): %v", joined.AssignedIP, seErr)
 		}
 	}
 
@@ -1058,8 +1043,8 @@ func (a *Agent) Run(ctx context.Context) error {
 			sfu.SetMemberIPs(map[uint64]net.IP{})
 		}
 		engine.SetVoicePriorityPort(sfu.Port())
-		log.Printf("[voice] host SFU listening on %s", sfu.Addr())
-		a.emitLog("voice", "房主语音 SFU 已就绪 (%s)", sfu.Addr())
+		log.Printf("[voice] host SFU listening on %s (VirtualUDP/InterceptTUN, P0 QoS)", sfu.Addr())
+		a.emitLog("voice", "房主语音 SFU 已就绪 (%s, VirtualUDP/P0 QoS)", sfu.Addr())
 		return true
 	}
 	defer func() {
@@ -1074,74 +1059,26 @@ func (a *Agent) Run(ctx context.Context) error {
 	}()
 
 	if a.customTUN == nil && joined.Role == protocol.RoleHost && joined.AssignedIP != "" {
-		tryBindHostSFU := func(allowEphemeral bool) (*voice.HostSFU, error) {
-			bindAddr := net.JoinHostPort(joined.AssignedIP, strconv.Itoa(int(voice.DefaultHostVoicePort)))
-			sfu, err := voice.NewHostSFU(bindAddr, 0)
-			if err != nil && allowEphemeral {
-				sfu, err = voice.NewHostSFU(net.JoinHostPort(joined.AssignedIP, "0"), 0)
-			}
-			return sfu, err
+		// Bind HostSFU directly inside InterceptTUN (VirtualUDPConn):
+		// 1. 0 ms ready with zero Windows WinTUN / macOS utun tentative-IP bind races;
+		// 2. Completely immune to Windows Defender / third-party firewall blocking UDP 48100;
+		// 3. 100% wire-compatible standard IPv4/UDP inside WireGuard with strict P0 QoS.
+		vconn, vErr := engine.OpenVirtualUDP(voice.DefaultHostVoicePort)
+		if vErr != nil {
+			vconn, vErr = engine.OpenVirtualUDP(0)
 		}
-
-		// On Windows (WinTUN + netsh) and macOS (utun + ifconfig), the virtual IPv4 address
-		// may stay in tentative/initializing state briefly after ConfigureAdapter returns.
-		// Retry quickly before falling back to background initialization so rooms never get
-		// permanently stuck on VPS voice relay due to a transient bind race.
-		var (
-			sfu    *voice.HostSFU
-			sfuErr error
-		)
-		const syncBindAttempts = 8
-		for attempt := 0; attempt < syncBindAttempts; attempt++ {
-			sfu, sfuErr = tryBindHostSFU(attempt >= 2)
-			if sfuErr == nil {
-				break
+		if vErr != nil {
+			log.Printf("[voice] host SFU virtual UDP open failed on %s: %v", joined.AssignedIP, vErr)
+			a.emitLog("voice", "房主语音 SFU 初始化失败（%s: %v），房间语音将由 VPS 兜底", joined.AssignedIP, vErr)
+		} else {
+			sfu, sfuErr := voice.NewHostSFUWithConn(vconn, 0)
+			if sfuErr != nil {
+				_ = vconn.Close()
+				log.Printf("[voice] host SFU start failed on %s: %v", joined.AssignedIP, sfuErr)
+				a.emitLog("voice", "房主语音 SFU 启动失败（%s: %v），房间语音将由 VPS 兜底", joined.AssignedIP, sfuErr)
+			} else {
+				attachHostSFU(sfu)
 			}
-			if attempt == syncBindAttempts-1 {
-				break
-			}
-			select {
-			case <-runCtx.Done():
-				break
-			case <-time.After(150 * time.Millisecond):
-			}
-			if runCtx.Err() != nil {
-				break
-			}
-		}
-		if sfuErr == nil && sfu != nil {
-			attachHostSFU(sfu)
-		} else if runCtx.Err() == nil {
-			log.Printf("[voice] host SFU initial bind failed on %s (%v); retrying in background", joined.AssignedIP, sfuErr)
-			a.emitLog("voice", "房主语音 SFU 暂未就绪（%s），将在后台自动重试", joined.AssignedIP)
-			go func() {
-				ticker := time.NewTicker(500 * time.Millisecond)
-				defer ticker.Stop()
-				deadline := time.Now().Add(30 * time.Second)
-				for {
-					select {
-					case <-runCtx.Done():
-						return
-					case <-ticker.C:
-						lateSFU, err := tryBindHostSFU(true)
-						if err != nil {
-							if time.Now().After(deadline) {
-								log.Printf("[voice] host SFU unavailable on %s after retries: %v", joined.AssignedIP, err)
-								a.emitLog("voice", "房主语音 SFU 绑定 %s 失败（%v），房间语音将由 VPS 兜底", joined.AssignedIP, err)
-								return
-							}
-							continue
-						}
-						if attachHostSFU(lateSFU) {
-							sigMu.Lock()
-							sig := activeSig
-							sigMu.Unlock()
-							reportHostSFU(sig)
-						}
-						return
-					}
-				}
-			}()
 		}
 	}
 
