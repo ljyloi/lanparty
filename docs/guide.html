@@ -238,6 +238,15 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
             <p><strong>房主：</strong>创建世界时把「隐私」选为「仅限本地局域网 (LAN)」，或启动独立服务端。</p>
             <p><strong>朋友：</strong>在「浏览游戏」勾选局域网查看，或按 <code>~</code> 打开控制台执行 <code>c_connect("10.10.0.1", 10999)</code>。</p>
           </div>
+
+          <div class="game-guide-card">
+            <div class="game-guide-head">
+              <h3>僵尸毁灭工程 (Project Zomboid)</h3>
+              <span class="tag v4">UDP 16261 / 16262</span>
+            </div>
+            <p><strong>房主：</strong>运行独立服务端目录下的 <code>StartServer64.bat</code>（同机游玩避免与 Steam 冲突，推荐在 <code>servertest.ini</code> 设 <code>UPnP=false</code>、<code>PauseEmpty=true</code>，并放行防火墙 UDP 16261/16262）。房主自己加入可填 <code>127.0.0.1</code>。</p>
+            <p><strong>朋友：</strong>点击「加入」→ IP 填 <code>10.10.0.1</code>、端口 <code>16261</code>，并<strong>取消勾选「使用 Steam 中继」</strong>即可直连。</p>
+          </div>
         </div>
       </section>
 
