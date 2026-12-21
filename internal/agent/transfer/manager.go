@@ -243,8 +243,11 @@ func (m *Manager) handleServerActivity(g Grant, bytesServed int64) {
 
 	now := time.Now()
 	var (
-		snap       TransferView
-		shouldEmit bool
+		snap         TransferView
+		shouldEmit   bool
+		remotePeerID uint64
+		gameProtect  bool
+		needRefresh  bool
 	)
 
 	m.mu.Lock()
@@ -262,11 +265,31 @@ func (m *Manager) handleServerActivity(g Grant, bytesServed int64) {
 		if mt.lastSendEmit.IsZero() || now.Sub(mt.lastSendEmit) >= 50*time.Millisecond ||
 			(mt.view.TotalBytes > 0 && mt.view.TransferredBytes >= mt.view.TotalBytes) {
 			mt.lastSendEmit = now
+			remotePeerID = mt.remotePeerID
+			if remotePeerID == 0 {
+				remotePeerID = mt.view.PeerID
+			}
+			gameProtect = m.gameProtect
+			needRefresh = remotePeerID != 0
 			snap = mt.view
 			shouldEmit = true
 		}
 	}
 	m.mu.Unlock()
+
+	if needRefresh {
+		route, policy, _ := m.resolveLiveRoute(remotePeerID, gameProtect)
+		m.mu.Lock()
+		if mt, ok := m.transfers[g.TransferID]; ok && mt.view.Direction == DirectionSend && mt.view.State == StateTransferring {
+			if mt.view.Route != route || mt.view.PathBadge != policy.FullBadge || mt.view.Warning != policy.Warning {
+				mt.view.Route = route
+				mt.view.PathBadge = policy.FullBadge
+				mt.view.Warning = policy.Warning
+			}
+			snap = mt.view
+		}
+		m.mu.Unlock()
+	}
 
 	if shouldEmit {
 		m.emitProgress(snap)
@@ -593,11 +616,15 @@ func (m *Manager) HandleAccept(evt protocol.TransferAccept) {
 	}
 
 	now := time.Now()
+	liveRoute, livePolicy, _ := m.resolveLiveRoute(offer.targetPeerID, m.isGameProtect())
 	m.mu.Lock()
 	offer.grantToken = token
 	var view TransferView
 	if mt, exists := m.transfers[evt.TransferID]; exists {
 		mt.view.State = StateTransferring
+		mt.view.Route = liveRoute
+		mt.view.PathBadge = livePolicy.FullBadge
+		mt.view.Warning = livePolicy.Warning
 		mt.view.UpdatedAt = now
 		mt.speed = newSpeedEstimator(now)
 		view = mt.view
@@ -1326,14 +1353,10 @@ func (m *Manager) runReceiveTransfer(transferID, baseURL, token string) {
 				return
 			}
 
-			// Re-check PeerLookup for ALL non-shortcut routes (including Host<->Guest falling back
-			// from RouteDirectP2P to RouteVPSRelay) and immediately tighten limiter + update PathBadge.
-			remoteRole, pathKind, hasPeer := m.lookupPeer(remotePeerID)
-			if !hasPeer {
-				return
-			}
-			viaHost := m.cfg.LocalRole == protocol.RoleGuest && remoteRole == protocol.RoleGuest
-			nextRoute := RouteFromPathKind(pathKind, false, viaHost)
+			// Re-check both active /32 shortcut and PeerLookup for ALL non-shortcut routes
+			// (including Guest<->Guest upgrading into an active /32 shortcut or Host<->Guest
+			// falling back from RouteDirectP2P to RouteVPSRelay) and immediately adjust limiter + PathBadge.
+			nextRoute, nextPolicy, isShortcutNow := m.resolveLiveRoute(remotePeerID, gp)
 
 			var (
 				changed  bool
@@ -1342,8 +1365,10 @@ func (m *Manager) runReceiveTransfer(transferID, baseURL, token string) {
 				newWarn  string
 			)
 			routeMu.Lock()
+			if isShortcutNow {
+				shortcutActiveFlag = true
+			}
 			if nextRoute != currentRoute {
-				nextPolicy := PolicyForRoute(nextRoute, gp)
 				currentRoute = nextRoute
 				currentBadge = nextPolicy.FullBadge
 				currentWarn = nextPolicy.Warning
@@ -1535,6 +1560,14 @@ func (m *Manager) negotiateRoute(ctx context.Context, transferID string, remoteP
 
 	isGuestToGuest := m.cfg.LocalRole == protocol.RoleGuest && hasPeer && remoteRole == protocol.RoleGuest
 	if isGuestToGuest {
+		// Reuse an already-active /32 direct shortcut regardless of file size so small files
+		// never display as HostForward/VPSRelay or get throttled while traversing direct P2P.
+		if m.cfg.Shortcut != nil {
+			if active, directKind := m.cfg.Shortcut.IsDirectActive(remotePeerID); active && directKind.IsDirect() {
+				m.cfg.Shortcut.Touch(remotePeerID)
+				return RouteShortcutDirect, PolicyForRoute(RouteShortcutDirect, gameProtect)
+			}
+		}
 		if m.cfg.Shortcut != nil && totalBytes >= m.cfg.ShortcutThreshold {
 			m.mu.Lock()
 			if mt, ok := m.transfers[transferID]; ok {
@@ -1565,6 +1598,27 @@ func (m *Manager) negotiateRoute(ctx context.Context, transferID string, remoteP
 	return RouteDirectP2P, PolicyForRoute(RouteDirectP2P, gameProtect)
 }
 
+func (m *Manager) resolveLiveRoute(remotePeerID uint64, gameProtect bool) (RouteKind, PathPolicy, bool) {
+	remoteRole, pathKind, hasPeer := m.lookupPeer(remotePeerID)
+	isGuestToGuest := m.cfg.LocalRole == protocol.RoleGuest && hasPeer && remoteRole == protocol.RoleGuest
+	if isGuestToGuest {
+		if m.cfg.Shortcut != nil {
+			if active, directKind := m.cfg.Shortcut.IsDirectActive(remotePeerID); active && directKind.IsDirect() {
+				return RouteShortcutDirect, PolicyForRoute(RouteShortcutDirect, gameProtect), true
+			}
+		}
+		if pathKind == netstack.PathRelay {
+			return RouteVPSRelay, PolicyForRoute(RouteVPSRelay, gameProtect), false
+		}
+		return RouteHostForward, PolicyForRoute(RouteHostForward, gameProtect), false
+	}
+	if hasPeer {
+		r := RouteFromPathKind(pathKind, false, false)
+		return r, PolicyForRoute(r, gameProtect), false
+	}
+	return RouteDirectP2P, PolicyForRoute(RouteDirectP2P, gameProtect), false
+}
+
 func (m *Manager) initialRoutePolicy(remotePeerID uint64, isShortcut bool) (RouteKind, PathPolicy) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1572,17 +1626,11 @@ func (m *Manager) initialRoutePolicy(remotePeerID uint64, isShortcut bool) (Rout
 }
 
 func (m *Manager) initialRoutePolicyLocked(remotePeerID uint64, isShortcut bool) (RouteKind, PathPolicy) {
-	remoteRole, pathKind, hasPeer := m.lookupPeer(remotePeerID)
-	viaHost := m.cfg.LocalRole == protocol.RoleGuest && hasPeer && remoteRole == protocol.RoleGuest && !isShortcut
-	var route RouteKind
-	if hasPeer {
-		route = RouteFromPathKind(pathKind, isShortcut, viaHost)
-	} else if viaHost {
-		route = RouteHostForward
-	} else {
-		route = RouteDirectP2P
+	if isShortcut {
+		return RouteShortcutDirect, PolicyForRoute(RouteShortcutDirect, m.gameProtect)
 	}
-	return route, PolicyForRoute(route, m.gameProtect)
+	route, policy, _ := m.resolveLiveRoute(remotePeerID, m.gameProtect)
+	return route, policy
 }
 
 func (m *Manager) lookupPeer(peerID uint64) (protocol.Role, netstack.PathKind, bool) {
