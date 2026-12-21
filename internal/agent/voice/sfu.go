@@ -19,12 +19,21 @@ type HostSFUStats struct {
 	ActiveEndpoints  int
 }
 
+// PacketConn is the minimal UDP socket contract used by HostSFU and VoiceEngine's
+// virtual-LAN Host SFU transport. Both *net.UDPConn and *tunnel.VirtualUDPConn satisfy it.
+type PacketConn interface {
+	LocalAddr() net.Addr
+	ReadFromUDP(b []byte) (int, *net.UDPAddr, error)
+	WriteToUDP(b []byte, addr *net.UDPAddr) (int, error)
+	Close() error
+}
+
 // HostSFU is a lightweight, zero-decryption user-space UDP forwarding hub run by a room host
 // inside the virtual LAN (e.g. 10.10.0.1:48100). It learns each member's virtual-LAN UDP
 // endpoint on incoming VoicePing/VoiceData frames, replies immediately to pings, and fans out
 // encrypted VoiceData packets to all other active channel members.
 type HostSFU struct {
-	conn   *net.UDPConn
+	conn   PacketConn
 	bindIP net.IP
 
 	mu            sync.RWMutex
@@ -44,7 +53,7 @@ type HostSFU struct {
 	pingsReply atomic.Uint64
 }
 
-// NewHostSFU binds a UDP socket on bindAddr (e.g. "10.10.0.1:48100" or "127.0.0.1:0")
+// NewHostSFU binds an OS UDP socket on bindAddr (e.g. "10.10.0.1:48100" or "127.0.0.1:0")
 // and starts forwarding voice frames for channelID (0 accepts any channel ID).
 func NewHostSFU(bindAddr string, channelID uint64) (*HostSFU, error) {
 	if bindAddr == "" {
@@ -61,11 +70,26 @@ func NewHostSFU(bindAddr string, channelID uint64) (*HostSFU, error) {
 	_ = conn.SetReadBuffer(2 << 20)
 	_ = conn.SetWriteBuffer(2 << 20)
 
+	s, err := NewHostSFUWithConn(conn, channelID)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if s.bindIP == nil && udpAddr.IP != nil && !udpAddr.IP.IsUnspecified() {
+		s.bindIP = append(net.IP(nil), udpAddr.IP...)
+	}
+	return s, nil
+}
+
+// NewHostSFUWithConn starts a HostSFU on a caller-supplied PacketConn (such as
+// InterceptTUN's VirtualUDPConn), bypassing OS firewall and tentative-IP bind races.
+func NewHostSFUWithConn(conn PacketConn, channelID uint64) (*HostSFU, error) {
+	if conn == nil {
+		return nil, errors.New("host sfu packet conn is nil")
+	}
 	var bindIP net.IP
 	if la, ok := conn.LocalAddr().(*net.UDPAddr); ok && la.IP != nil && !la.IP.IsUnspecified() {
 		bindIP = append(net.IP(nil), la.IP...)
-	} else if udpAddr.IP != nil && !udpAddr.IP.IsUnspecified() {
-		bindIP = append(net.IP(nil), udpAddr.IP...)
 	}
 
 	s := &HostSFU{

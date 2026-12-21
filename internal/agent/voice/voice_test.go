@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ljyloi/lanparty/internal/agent/netstack"
+	"github.com/ljyloi/lanparty/internal/agent/tunnel"
 	"github.com/ljyloi/lanparty/pkg/protocol"
 	"github.com/ljyloi/lanparty/pkg/roomcrypto"
 )
@@ -2292,5 +2293,182 @@ func TestAdaptiveHumNotch50HzAnd60HzSuppression(t *testing.T) {
 	}
 	if humClean.activeGrid != 0 {
 		t.Fatalf("expected clean mic to stay bypassed (activeGrid=0), got %d", humClean.activeGrid)
+	}
+}
+
+func TestHostSFUAndVoiceEngineOverVirtualUDPConn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Create Host (10.10.0.1) and Guest (10.10.0.2) InterceptTUN instances and bridge them
+	// in memory (simulating WireGuard's decrypted IPv4 packet pipe with zero OS UDP sockets).
+	hostIT := tunnel.NewInterceptTUN(tunnel.NewMemoryTUN("host-mem", 1280), "10.10.0.1", "10.10.0.0/24", true)
+	defer hostIT.Close()
+	guestIT := tunnel.NewInterceptTUN(tunnel.NewMemoryTUN("guest-mem", 1280), "10.10.0.2", "10.10.0.0/24", false)
+	defer guestIT.Close()
+
+	bridge := func(src, dst *tunnel.InterceptTUN) {
+		bufs := [][]byte{make([]byte, 2048)}
+		sizes := []int{0}
+		for {
+			n, err := src.Read(bufs, sizes, 16)
+			if err != nil {
+				return
+			}
+			for i := 0; i < n; i++ {
+				if sizes[i] <= 0 {
+					continue
+				}
+				pkt := make([]byte, 16+sizes[i])
+				copy(pkt[16:], bufs[i][16:16+sizes[i]])
+				_, _ = dst.Write([][]byte{pkt}, 16)
+			}
+		}
+	}
+	go bridge(hostIT, guestIT)
+	go bridge(guestIT, hostIT)
+
+	const vpsChanID uint64 = 777
+	sfuVConn, err := hostIT.OpenLocalUDP(DefaultHostVoicePort)
+	if err != nil {
+		t.Fatalf("hostIT.OpenLocalUDP(%d): %v", DefaultHostVoicePort, err)
+	}
+	hostSFU, err := NewHostSFUWithConn(sfuVConn, vpsChanID)
+	if err != nil {
+		_ = sfuVConn.Close()
+		t.Fatalf("NewHostSFUWithConn: %v", err)
+	}
+	defer hostSFU.Close()
+
+	hostSFU.SetMemberIPs(map[uint64]net.IP{
+		1: net.ParseIP("10.10.0.1"),
+		2: net.ParseIP("10.10.0.2"),
+	})
+
+	hostEngVConn, err := hostIT.OpenLocalUDP(0)
+	if err != nil {
+		t.Fatalf("hostIT.OpenLocalUDP(0): %v", err)
+	}
+	guestEngVConn, err := guestIT.OpenLocalUDP(0)
+	if err != nil {
+		t.Fatalf("guestIT.OpenLocalUDP(0): %v", err)
+	}
+
+	var hostEng, guestEng *VoiceEngine
+	sendSig := func(msgType protocol.MessageType, payload any) error {
+		if msgType != protocol.MsgVoiceKeyDistribute {
+			return nil
+		}
+		evt := payload.(protocol.VoiceKeyDistribute)
+		if evt.TargetPeerID == 2 && guestEng != nil {
+			_ = guestEng.HandleKeyDistribute(evt)
+		} else if evt.TargetPeerID == 1 && hostEng != nil {
+			_ = hostEng.HandleKeyDistribute(evt)
+		}
+		return nil
+	}
+
+	hostEng, err = NewEngine(Config{
+		LocalPeerID:    1,
+		SessionToken:   1001,
+		HostPacketConn: hostEngVConn,
+		PingInterval:   40 * time.Millisecond,
+		HostTimeout:    400 * time.Millisecond,
+		SendSignaling:  sendSig,
+		Settings: Settings{
+			InputMode:       "vad",
+			VADThreshold:    0.005,
+			DenoiseEnabled:  false,
+			DenoiseMode:     DenoiseModeOff,
+			AECEnabled:      false,
+			AGCEnabled:      false,
+			RoutePreference: "auto",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine host: %v", err)
+	}
+	defer hostEng.Close()
+
+	guestEng, err = NewEngine(Config{
+		LocalPeerID:    2,
+		SessionToken:   2002,
+		HostPacketConn: guestEngVConn,
+		PingInterval:   40 * time.Millisecond,
+		HostTimeout:    400 * time.Millisecond,
+		SendSignaling:  sendSig,
+		Settings: Settings{
+			InputMode:       "vad",
+			VADThreshold:    0.005,
+			DenoiseEnabled:  false,
+			DenoiseMode:     DenoiseModeOff,
+			AECEnabled:      false,
+			AGCEnabled:      false,
+			RoutePreference: "auto",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine guest: %v", err)
+	}
+	defer guestEng.Close()
+
+	if err := hostEng.Start(ctx); err != nil {
+		t.Fatalf("hostEng.Start: %v", err)
+	}
+	if err := guestEng.Start(ctx); err != nil {
+		t.Fatalf("guestEng.Start: %v", err)
+	}
+
+	roster := []protocol.VoiceMember{
+		{PeerID: 1, PlayerName: "Host", VoicePubKey: hostEng.PublicKeyBase64(), VirtualIP: "10.10.0.1", IsHost: true},
+		{PeerID: 2, PlayerName: "Guest", VoicePubKey: guestEng.PublicKeyBase64(), VirtualIP: "10.10.0.2"},
+	}
+	route := protocol.VoiceRouteUpdate{
+		ChannelID:      "vudp-room",
+		ActiveHub:      protocol.VoiceHubHost,
+		Reason:         protocol.VoiceReasonHostDirect,
+		HostVoiceIP:    "10.10.0.1",
+		HostVoicePort:  hostSFU.Port(),
+		VPSChannelID:   vpsChanID,
+		KeyCoordinator: 1,
+		HostOnline:     true,
+	}
+	guestEng.ApplyJoined(protocol.VoiceJoinedResponse{
+		ChannelID: "vudp-room", PeerID: 2, RelayToken: 2002, Route: route, Members: roster,
+	})
+	hostEng.ApplyJoined(protocol.VoiceJoinedResponse{
+		ChannelID: "vudp-room", PeerID: 1, RelayToken: 1001, Route: route, Members: roster,
+	})
+
+	// Wait for both Host and Guest to complete HostSFU pings over VirtualUDPConn.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if hostSFU.Stats().PingsReplied >= 2 && hostSFU.Stats().ActiveEndpoints == 2 && guestEng.CurrentEpoch() > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if st := hostSFU.Stats(); st.ActiveEndpoints != 2 || st.PingsReplied < 2 {
+		t.Fatalf("expected both peers active on VirtualUDP HostSFU, got %+v", st)
+	}
+
+	// Transmit 440Hz sine frames from Guest -> HostSFU -> Host over VirtualUDPConn.
+	receivedAudio := false
+	for i := 0; i < 30; i++ {
+		sine := generateSine48k(440, 12000, i*FrameSamples, FrameSamples)
+		if err := guestEng.FeedCapturePCM(sine); err != nil {
+			t.Fatalf("guestEng.FeedCapturePCM: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+		if out := hostEng.PullPlaybackPCM(); FrameRMS(out) > 0.02 {
+			receivedAudio = true
+			break
+		}
+	}
+	if !receivedAudio {
+		t.Fatalf("expected Host VoiceEngine to receive decrypted audio from Guest via VirtualUDP HostSFU (stats=%+v)", hostSFU.Stats())
+	}
+	if b := guestEng.RouteBadge(); b.ActiveHub != protocol.VoiceHubHost {
+		t.Fatalf("expected Guest to stay on HostSFU over VirtualUDPConn, got %+v", b)
 	}
 }

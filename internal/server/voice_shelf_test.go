@@ -2444,3 +2444,118 @@ func TestRoomVoiceHostOnlineNotReadyReasonAndLateBindRecovery(t *testing.T) {
 		t.Fatalf("expected clean recovery back to host_direct after Host re-announced port, got %+v", recovered)
 	}
 }
+
+func TestActiveRoomVoiceRejectsNonRoomOutsiderWithoutDowngradingHostSFU(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := DefaultConfig()
+	cfg.HTTPAddr = "127.0.0.1:0"
+	cfg.UDPAddr = "127.0.0.1:0"
+	cfg.GroupSecret = "secret123"
+	cfg.ReconnectGrace = 0
+
+	srv := New(cfg)
+	httpAddr, _, _, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Host creates an UNPASSWORDED active game room and advertises HostSFU ready.
+	hostWS := dialTestWS(t, httpAddr)
+	defer hostWS.Close()
+	sendEnvelope(t, hostWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		GroupSecret: "secret123",
+		RoomCode:    "open-room",
+		Role:        protocol.RoleHost,
+		PlayerName:  "Host",
+		WGPubKey:    "host-wg-open",
+	})
+	_ = readUntilType(t, hostWS, protocol.MsgRoomJoined)
+	sendEnvelope(t, hostWS, protocol.MsgVoiceHostStatus, protocol.VoiceHostStatusReport{
+		ChannelID:     "open-room",
+		HostVoicePort: 48100,
+		Ready:         true,
+	})
+
+	// 2. Guest joins the game room and both Host & Guest join the room's voice channel -> HostDirect.
+	guestWS := dialTestWS(t, httpAddr)
+	defer guestWS.Close()
+	sendEnvelope(t, guestWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		GroupSecret: "secret123",
+		RoomCode:    "open-room",
+		Role:        protocol.RoleGuest,
+		PlayerName:  "Guest1",
+		WGPubKey:    "guest-wg-open",
+	})
+	_ = readUntilType(t, guestWS, protocol.MsgRoomJoined)
+
+	sendEnvelope(t, hostWS, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID:   "open-room",
+		PlayerName:  "Host",
+		VoicePubKey: "host-vpk-open",
+	})
+	hostJoined, err := protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](readUntilType(t, hostWS, protocol.MsgVoiceJoined))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hostJoined.Route.ActiveHub != protocol.VoiceHubHost {
+		t.Fatalf("expected Host in open-room voice to start on HostSFU, got %+v", hostJoined.Route)
+	}
+
+	sendEnvelope(t, guestWS, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID:   "open-room",
+		PlayerName:  "Guest1",
+		VoicePubKey: "guest-vpk-open",
+	})
+	guestJoined, err := protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](readUntilType(t, guestWS, protocol.MsgVoiceJoined))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if guestJoined.Route.ActiveHub != protocol.VoiceHubHost {
+		t.Fatalf("expected Guest1 in open-room voice to use HostSFU, got %+v", guestJoined.Route)
+	}
+
+	// 3. Outsider (authenticated with GroupSecret, NOT in the game room) attempts to join
+	//    the unpassworded active room's voice channel -> MUST be rejected with forbidden so
+	//    they cannot report HostSFU unreachable and force the room onto VPS relay!
+	outsiderWS := dialTestWS(t, httpAddr)
+	defer outsiderWS.Close()
+	sendEnvelope(t, outsiderWS, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID:   "open-room",
+		GroupSecret: "secret123",
+		PlayerName:  "Outsider",
+		VoicePubKey: "outsider-vpk",
+	})
+	errPayload, err := protocol.UnmarshalPayload[protocol.ErrorPayload](readUntilType(t, outsiderWS, protocol.MsgError))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if errPayload.Code != "forbidden" {
+		t.Fatalf("expected forbidden for non-room outsider joining active unpassworded room voice, got %+v", errPayload)
+	}
+
+	// 4. Outsider CAN join a lobby voice channel cleanly, and open-room MUST stay on HostSFU.
+	sendEnvelope(t, outsiderWS, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID:   "lobby:general",
+		GroupSecret: "secret123",
+		PlayerName:  "Outsider",
+		VoicePubKey: "outsider-vpk",
+	})
+	lobbyJoined, err := protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](readUntilType(t, outsiderWS, protocol.MsgVoiceJoined))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lobbyJoined.ChannelID != "lobby:general" || lobbyJoined.Route.ActiveHub != protocol.VoiceHubVPS {
+		t.Fatalf("expected outsider lobby voice join on VPS, got %+v", lobbyJoined)
+	}
+
+	srv.voice.mu.RLock()
+	ch := srv.voice.channels["open-room"]
+	gotHub := ch.ActiveHub
+	gotMembers := len(ch.Members)
+	srv.voice.mu.RUnlock()
+	if gotHub != protocol.VoiceHubHost || gotMembers != 2 {
+		t.Fatalf("expected open-room voice untouched on HostSFU with 2 members, got hub=%s members=%d", gotHub, gotMembers)
+	}
+}

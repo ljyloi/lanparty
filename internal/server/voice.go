@@ -488,8 +488,12 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 	)
 	if !isLobby {
 		roomExists, roomID, roomHasPassword, roomTitle, roomMaxPlayers, roomHostOnline, roomHostVirtIP = s.lobby.RoomSnapshot(req.ChannelID)
-		if roomExists && roomHasPassword && !sameGameRoom {
-			client.sendError(errorCodeFor(ErrInvalidPassword), ErrInvalidPassword.Error())
+		if roomExists && !sameGameRoom {
+			if roomHasPassword {
+				client.sendError(errorCodeFor(ErrInvalidPassword), ErrInvalidPassword.Error())
+			} else {
+				client.sendError(errorCodeFor(ErrForbidden), "请先加入该游戏房间后再进入房间语音")
+			}
 			return
 		}
 	}
