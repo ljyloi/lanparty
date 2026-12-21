@@ -83,6 +83,10 @@ type InterceptTUN struct {
 	pingSeq     atomic.Uint32
 	pingWaiters map[uint16]chan time.Time
 
+	udpMu       sync.RWMutex
+	udpConns    map[uint16]*VirtualUDPConn
+	hasLocalUDP atomic.Bool
+
 	broadcastSent      atomic.Uint64
 	broadcastInjected  atomic.Uint64
 	hostL3ForwardedCnt atomic.Uint64
@@ -640,6 +644,13 @@ func (it *InterceptTUN) Write(bufs [][]byte, offset int) (int, error) {
 			}
 		}
 
+		// 3b. In-process virtual UDP sockets (used by Android live-stream engine when OS TUN excludes app).
+		if it.deliverLocalUDP(pkt) {
+			ensureDeliver(idx)
+			handled++
+			continue
+		}
+
 		// 4. Normal packet destined to local OS.
 		if deliver != nil {
 			deliver = append(deliver, buf)
@@ -672,5 +683,6 @@ func (it *InterceptTUN) Close() error {
 func (it *InterceptTUN) closeInternal() {
 	it.once.Do(func() {
 		close(it.closed)
+		it.closeAllLocalUDP()
 	})
 }

@@ -14,11 +14,15 @@ import io.github.ljyloi.lanparty.R
 import io.github.ljyloi.lanparty.core.mobile.Callback
 import io.github.ljyloi.lanparty.core.mobile.Mobile
 import io.github.ljyloi.lanparty.core.mobile.Session
+import io.github.ljyloi.lanparty.core.mobile.StreamCallback
 import io.github.ljyloi.lanparty.model.ConnectionConfig
 import io.github.ljyloi.lanparty.model.JsonParsers
 import io.github.ljyloi.lanparty.model.LogLineUi
 import io.github.ljyloi.lanparty.model.PingResultUi
+import io.github.ljyloi.lanparty.model.StreamStateUi
 import io.github.ljyloi.lanparty.model.VpnUiState
+import io.github.ljyloi.lanparty.stream.AndroidStreamPlayer
+import io.github.ljyloi.lanparty.stream.DecoderCapabilities
 import io.github.ljyloi.lanparty.ui.MainActivity
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,6 +38,15 @@ import java.util.Locale
 object VpnStateStore {
     private val _state = MutableStateFlow(VpnUiState())
     val state: StateFlow<VpnUiState> = _state.asStateFlow()
+
+    private val _streamState = MutableStateFlow(StreamStateUi())
+    val streamState: StateFlow<StreamStateUi> = _streamState.asStateFlow()
+
+    val streamPlayer: AndroidStreamPlayer = AndroidStreamPlayer()
+    val decoderCaps: DecoderCapabilities by lazy { AndroidStreamPlayer.probeDecoderCapabilities() }
+    private val controlExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "lanparty-stream-ctrl").apply { isDaemon = true }
+    }
 
     @Volatile
     internal var activeSession: Session? = null
@@ -52,10 +65,48 @@ object VpnStateStore {
         _state.update(transform)
     }
 
+    fun updateStreamState(next: StreamStateUi) {
+        if (next.width > 0 && next.height > 0) {
+            streamPlayer.updateExpectedDimensions(next.width, next.height)
+        }
+        if (next.mode == "idle") {
+            streamPlayer.stopPlayback()
+        }
+        _streamState.value = next
+    }
+
+    fun resetStreamState() {
+        streamPlayer.stopPlayback()
+        _streamState.value = StreamStateUi()
+    }
+
     fun pingVirtualIp(targetIp: String, count: Int = 4): PingResultUi {
         val sess = activeSession ?: throw IllegalStateException("隧道尚未就绪")
         val raw = sess.pingVirtualIP(targetIp, count)
         return JsonParsers.parsePingResult(raw)
+    }
+
+    fun watchStream() {
+        val sess = activeSession ?: throw IllegalStateException("隧道尚未就绪")
+        sess.watchStream()
+    }
+
+    fun leaveStream() {
+        streamPlayer.stopPlayback()
+        activeSession?.leaveStream()
+    }
+
+    fun setStreamRelayAllowed(allow: Boolean) {
+        activeSession?.setStreamRelayAllowed(allow)
+    }
+
+    fun setStreamVisible(visible: Boolean) {
+        if (!visible) {
+            streamPlayer.stopPlayback()
+        }
+        controlExecutor.execute {
+            runCatching { activeSession?.setStreamVisible(visible) }
+        }
     }
 }
 
@@ -114,6 +165,7 @@ class LanPartyVpnService : VpnService() {
             VpnStateStore.activeSession = null
         }
         prev?.stop()
+        VpnStateStore.resetStreamState()
 
         VpnStateStore.updateState { cur ->
             cur.copy(
@@ -135,8 +187,30 @@ class LanPartyVpnService : VpnService() {
                 this@LanPartyVpnService.onSessionEvent(myGen, eventJSON)
         }
 
+        val scopedStreamCallback = object : StreamCallback {
+            override fun onStreamState(stateJSON: String) {
+                if (sessionGen != myGen) return
+                runCatching {
+                    VpnStateStore.updateStreamState(JsonParsers.parseStreamState(stateJSON))
+                }
+            }
+
+            override fun onVideoFrame(codec: String, isKey: Boolean, frameID: Long, timestampUs: Long, payload: ByteArray) {
+                if (sessionGen != myGen) return
+                VpnStateStore.streamPlayer.submitVideoFrame(codec, isKey, frameID, timestampUs, payload)
+            }
+
+            override fun onAudioPCM(sampleRate: Int, channels: Int, timestampUs: Long, pcm16LE: ByteArray) {
+                if (sessionGen != myGen) return
+                VpnStateStore.streamPlayer.submitAudioPcm(sampleRate, channels, pcm16LE)
+            }
+        }
+
         try {
             val newSession = Mobile.startSession(configJson, scopedCallback)
+            val caps = VpnStateStore.decoderCaps
+            newSession.setStreamDecoders(caps.hwCsv, caps.swCsv)
+            newSession.setStreamCallback(scopedStreamCallback)
             val stale = synchronized(sessionLock) {
                 if (sessionGen != myGen) {
                     true
@@ -147,6 +221,7 @@ class LanPartyVpnService : VpnService() {
                 }
             }
             if (stale) {
+                newSession.setStreamCallback(null)
                 newSession.stop()
             }
         } catch (e: Exception) {
@@ -176,8 +251,10 @@ class LanPartyVpnService : VpnService() {
             VpnStateStore.activeSession = null
         }
         if (current != null) {
+            runCatching { current.setStreamCallback(null) }
             current.stop()
         }
+        VpnStateStore.resetStreamState()
         VpnStateStore.updateState { cur ->
             cur.copy(
                 running = false,
@@ -260,6 +337,7 @@ class LanPartyVpnService : VpnService() {
                         }
                     }
                     if (shouldStop) {
+                        VpnStateStore.resetStreamState()
                         stopForegroundAndSelf()
                     }
                 }

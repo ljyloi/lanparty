@@ -74,6 +74,33 @@ data class LogLineUi(
     val message: String,
 )
 
+data class StreamStateUi(
+    val roomActive: Boolean = false,
+    val mode: String = "idle", // "idle" | "broadcasting" | "watching" | "relaying"
+    val streamId: String = "",
+    val streamerName: String = "",
+    val title: String = "",
+    val codec: String = "",
+    val decodeHint: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+    val fps: Int = 0,
+    val targetBitrateKbps: Int = 0,
+    val recvKbps: Int = 0,
+    val viewerCount: Int = 0,
+    val depth: Int = 0,
+    val parentName: String = "",
+    val parentPathLabel: String = "",
+    val rttMs: Int = 0,
+    val lossPercent: Double = 0.0,
+    val framesDelivered: Long = 0L,
+    val allowRelay: Boolean = false,
+    val relayBlocked: Boolean = false,
+    val relayBlockedReason: String = "",
+    val pausedByBackground: Boolean = false,
+    val audioEnabled: Boolean = false,
+)
+
 data class VpnUiState(
     val running: Boolean = false,
     val signalingState: String = "disconnected",
@@ -136,6 +163,41 @@ object JsonParsers {
             hostHasRtt = obj.optBoolean("host_has_rtt", false),
             members = members,
             logs = existingLogs,
+        )
+    }
+
+    fun parseStreamState(rawJson: String): StreamStateUi {
+        val o = JSONObject(rawJson)
+        val sObj = o.optJSONObject("stream")
+        val width = o.optInt("width", sObj?.optInt("width", 0) ?: 0)
+        val height = o.optInt("height", sObj?.optInt("height", 0) ?: 0)
+        val fps = o.optInt("fps", sObj?.optInt("fps", 0) ?: 0)
+        val codec = o.optString("codec", "").ifBlank { sObj?.optString("codec", "").orEmpty() }
+        return StreamStateUi(
+            roomActive = o.optBoolean("room_active", false),
+            mode = o.optString("mode", "idle"),
+            streamId = sObj?.optString("stream_id", "").orEmpty(),
+            streamerName = sObj?.optString("streamer_name", "").orEmpty(),
+            title = sObj?.optString("title", "").orEmpty(),
+            codec = codec,
+            decodeHint = o.optString("decode_hint", ""),
+            width = width,
+            height = height,
+            fps = fps,
+            targetBitrateKbps = o.optInt("target_bitrate_kbps", sObj?.optInt("bitrate_kbps", 0) ?: 0),
+            recvKbps = o.optInt("recv_kbps", 0),
+            viewerCount = sObj?.optInt("viewer_count", 0) ?: 0,
+            depth = o.optInt("depth", 0),
+            parentName = o.optString("parent_name", ""),
+            parentPathLabel = o.optString("parent_path_label", ""),
+            rttMs = o.optInt("rtt_ms", 0),
+            lossPercent = o.optDouble("loss_percent", 0.0),
+            framesDelivered = o.optLong("frames_delivered", 0L),
+            allowRelay = o.optBoolean("allow_relay", false),
+            relayBlocked = o.optBoolean("relay_blocked", false),
+            relayBlockedReason = o.optString("relay_blocked_reason", ""),
+            pausedByBackground = o.optBoolean("paused_by_background", false),
+            audioEnabled = sObj?.optBoolean("audio_enabled", false) ?: false,
         )
     }
 

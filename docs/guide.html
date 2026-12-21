@@ -54,17 +54,18 @@
           <li><a href="#games">3. 热门游戏联机实操</a></li>
           <li><a href="#voice">4. 开黑语音与降噪调优</a></li>
           <li><a href="#transfer">5. 文件互传与共享架</a></li>
-          <li><a href="#desktop">6. 托盘、单实例与插件 API</a></li>
-          <li><a href="#telemetry">7. 网络体检与遥测</a></li>
+          <li><a href="#livestream">6. 房间游戏直播（多端硬编）</a></li>
+          <li><a href="#desktop">7. 托盘、单实例与插件 API</a></li>
+          <li><a href="#telemetry">8. 网络体检与遥测</a></li>
         </ul>
       </div>
 
       <div class="toc-group">
         <div class="toc-title">部署与进阶</div>
         <ul class="toc-list">
-          <li><a href="#vps">8. 自托管 VPS 与镜像加速</a></li>
-          <li><a href="#cli">9. 命令行参数速查</a></li>
-          <li><a href="#faq">10. 常见问题排障 FAQ</a></li>
+          <li><a href="#vps">9. 自托管 VPS 与镜像加速</a></li>
+          <li><a href="#cli">10. 命令行参数速查</a></li>
+          <li><a href="#faq">11. 常见问题排障 FAQ</a></li>
         </ul>
       </div>
     </aside>
@@ -72,12 +73,12 @@
     <article class="docs-article">
       <h1>LANParty 使用手册</h1>
       <p class="lead">
-        从零上手多端客户端与应用内一键更新、使用可点击链接 30 秒开黑、调优 4 档 RNNoise AI 降噪与抗电流麦语音、通过共享架直连互传 Mod、接入游戏插件本地控制 API，以及部署带加速镜像的自托管 VPS 服务器。
+        从零上手多端客户端与应用内一键更新、使用可点击链接 30 秒开黑、调优 4 档 RNNoise AI 降噪与抗电流麦语音、通过共享架直连互传 Mod、开启零 VPS 流量的多端硬件编码房间游戏直播、接入游戏插件本地控制 API，以及部署带加速镜像的自托管 VPS 服务器。
       </p>
 
       <div id="guideSearchEmpty" class="callout warn" hidden>
         <strong>没有找到匹配的章节</strong>
-        <p>请尝试更换关键字（例如：wintun、更新、镜像、降噪、电流麦、LPN1、lanparty://、共享架、托盘、插件、对称 NAT、Docker）。</p>
+        <p>请尝试更换关键字（例如：wintun、更新、镜像、直播、AV1、HEVC、MediaCodec、降噪、电流麦、LPN1、共享架、僵尸毁灭工程、CS2、对称 NAT、Docker）。</p>
       </div>
 
       <!-- 1. Install -->
@@ -247,6 +248,24 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
             <p><strong>房主：</strong>运行独立服务端目录下的 <code>StartServer64.bat</code>（不要从 Steam 界面点启动，以免与游戏本体冲突；<code>servertest.ini</code> 建议 <code>UPnP=false</code>、<code>PauseEmpty=true</code>；Build 42 服务端吃内存较大，同机双开建议 32 GB 内存并调整 <code>-Xmx</code>）。LANParty 会自动放行 <code>10.10.0.0/24</code> 虚拟网段入站（第三方防火墙仍需放行 UDP 16261/16262）。</p>
             <p><strong>朋友：</strong>点「加入」→ IP 填 <code>10.10.0.1</code>、端口 <code>16261</code>，并<strong>取消勾选「使用 Steam 中继」</strong>。若 Steam 模式下出现卡 <code>Getting Server Info</code>（或腐竹同机连 <code>127.0.0.1</code> 卡住），可将 IP 填在 <code>Local IP</code> 栏，或全员加启动项 <code>-nosteam</code> 配合 <code>StartServer64_nosteam.bat</code> 走纯局域网直连。</p>
           </div>
+
+          <div class="game-guide-card">
+            <div class="game-guide-head">
+              <h3>CS2 (Counter-Strike 2)</h3>
+              <span class="tag v4">UDP 27015</span>
+            </div>
+            <p><strong>房主：</strong>在练习模式或控制台启动地图（如 <code>map de_dust2</code>），并执行 <code>sv_lan 1</code> 开放局域网监听（默认端口 <code>27015</code>）。</p>
+            <p><strong>朋友：</strong>在设置中启用开发者控制台，按 <code>~</code> 输入 <code>connect 10.10.0.1:27015</code> 即可直接进入对战。</p>
+          </div>
+
+          <div class="game-guide-card">
+            <div class="game-guide-head">
+              <h3>求生之路 2 (Left 4 Dead 2)</h3>
+              <span class="tag v4">UDP 27015</span>
+            </div>
+            <p><strong>房主：</strong>开启开发者控制台输入 <code>sv_lan 1</code> 后用 <code>map c1m1_hotel</code>（或大厅选「本地服务器」）建图；若开启自定义地图请确保全员通过共享架同步相同 VPK。</p>
+            <p><strong>朋友：</strong>在主界面按 <code>~</code> 打开控制台执行 <code>connect 10.10.0.1:27015</code> 直连房主服务器。</p>
+          </div>
         </div>
       </section>
 
@@ -366,9 +385,64 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
         </ul>
       </section>
 
-      <!-- 6. Desktop Tray, Single Instance, Shortcuts & Plugin API -->
+      <!-- 6. Live Stream -->
+      <section id="livestream" class="docs-section">
+        <h2>6. 房间游戏直播（多端硬编 · 零 VPS 流量）</h2>
+        <p>
+          想在开黑房间里顺手把自己的游戏画面共享给队友围观、教学或云通关？LANParty 内置<strong>单人开播、全员 P2P 接力树观看</strong>的原生低延迟直播引擎，<strong>严格执行 VPS 零视频流量红线</strong>（检测到链路降级为 VPS 中继时 1 秒内硬阻断视频发包，绝不消耗自建 VPS 带宽）。
+        </p>
+
+        <h3>四端采集与硬件编解码支持矩阵</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>平台</th>
+                <th>角色</th>
+                <th>画面采集与编码管线</th>
+                <th>游戏声音（48 kHz 立体声）</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Windows</strong></td>
+                <td><span class="tag ok">推流 + 观看</span></td>
+                <td>纯 Go DXGI / PrintWindow + Media Foundation <strong>AV1 / HEVC / H.264</strong> 硬件编码</td>
+                <td><strong>WASAPI 单进程防回声抓音</strong>（仅抓游戏进程，彻底隔绝房内队友语音回声）</td>
+              </tr>
+              <tr>
+                <td><strong>macOS</strong></td>
+                <td><span class="tag ok">推流 + 观看</span></td>
+                <td>macOS 12.3+ ScreenCaptureKit 零拷贝采集 + Apple VideoToolbox <strong>HEVC / H.264</strong> 硬编</td>
+                <td>macOS 13.0+ 原生防回声抓音（自动排除 LANParty 自身音频）</td>
+              </tr>
+              <tr>
+                <td><strong>Linux</strong></td>
+                <td><span class="tag ok">推流 + 观看</span></td>
+                <td>X11 / XWayland 桌面与窗口采集 + <strong>NVENC / VA-API / QSV</strong> 硬编（无硬编自动兜底受限 <code>libx264</code> 低延迟）</td>
+                <td>PipeWire / PulseAudio 48 kHz 监听流抓音（<code>parec</code> / <code>pw-record</code>）</td>
+              </tr>
+              <tr>
+                <td><strong>Android</strong></td>
+                <td><span class="tag v6">原生观看端</span></td>
+                <td><code>MediaCodec</code> 硬件解码（自动上报 <strong>AV1 / HEVC / H.264</strong> 能力，直出 <code>SurfaceView</code>）</td>
+                <td>低延迟 <code>AudioTrack</code> 立体声播放，支持静音与后台自动暂停省电</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>核心网络与护游戏设计</h3>
+        <ul>
+          <li><strong>编解码器自动协商与热切</strong>：默认按 <code>AV1 &gt; HEVC &gt; H.264</code> 优先匹配全员硬件解码能力；有旧设备观众加入时可自动热切降级并允许观众软解兜底。</li>
+          <li><strong>2 层 Cut-Through 接力树 + 反 PCDN 自主开关</strong>：每房最多 1 名主播、最多 6 名观众；当观众超过主播上行预算时，服务端仅将明确勾选「允许协助接力」的高质量观众编入 Depth-1 接力层（直传分片、&lt; 1ms 转发），移动端默认关闭接力以省电。</li>
+          <li><strong>三级严格 QoS + 2ms 交错平滑发包</strong>：直播 UDP 流量（默认端口 <code>48200</code>）位于 <code>InterceptTUN</code> 最低的 <strong>P2 Bulk 队列</strong>（严格服从 <code>P0 语音/ICMP &gt; P1 游戏流量 &gt; P2 直播</code>），配合 2ms 交错 Pacer 削平关键帧突发与 3 层自适应码率（ABR），做到边直播边打竞技游戏也不掉帧不卡麦。</li>
+        </ul>
+      </section>
+
+      <!-- 7. Desktop Tray, Single Instance, Shortcuts & Plugin API -->
       <section id="desktop" class="docs-section">
-        <h2>6. 系统托盘、单实例锁、快捷键与插件接口</h2>
+        <h2>7. 系统托盘、单实例锁、快捷键与插件接口</h2>
 
         <h3>三端原生系统托盘与单实例锁（SingleInstanceLock）</h3>
         <p>
@@ -412,9 +486,9 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
         </p>
       </section>
 
-      <!-- 7. Telemetry -->
+      <!-- 8. Telemetry -->
       <section id="telemetry" class="docs-section">
-        <h2>7. 读懂网络体检与遥测指标</h2>
+        <h2>8. 读懂网络体检与遥测指标</h2>
 
         <h3>网络类型徽章（谁最适合当房主？）</h3>
         <div class="table-wrap">
@@ -475,9 +549,9 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
         </ul>
       </section>
 
-      <!-- 8. VPS -->
+      <!-- 9. VPS -->
       <section id="vps" class="docs-section">
-        <h2>8. 自托管 VPS 与镜像加速</h2>
+        <h2>9. 自托管 VPS 与镜像加速</h2>
         <p>
           LANParty 服务端非常轻量（内存占用通常 &lt; 30 MB，1 核 512 MB 的入门 VPS 即可轻松带几十人开黑）。双栈 VPS 可同时提供 IPv6 Echo 探测与中继；如果只有<strong>纯 IPv4 VPS</strong>（包括海外廉价 VPS）也完全可用——客户端会自动探测本机公网 IPv6 地址并通过信令交换，双栈玩家之间依然直接建立 4-over-6 国内直连。
         </p>
@@ -536,9 +610,9 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=换一把你自己的群密钥
         </ul>
       </section>
 
-      <!-- 9. CLI -->
+      <!-- 10. CLI -->
       <section id="cli" class="docs-section">
-        <h2>9. 命令行（CLI）参数速查</h2>
+        <h2>10. 命令行（CLI）参数速查</h2>
 
         <h3>服务端 <code>lanparty-server</code></h3>
         <div class="table-wrap">
@@ -588,9 +662,9 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=换一把你自己的群密钥
         </div>
       </section>
 
-      <!-- 10. FAQ -->
+      <!-- 11. FAQ -->
       <section id="faq" class="docs-section">
-        <h2>10. 常见问题排障 FAQ</h2>
+        <h2>11. 常见问题排障 FAQ</h2>
 
         <details class="faq-item" open>
           <summary>隧道内「测速」通了，但游戏里搜不到房间或连不上房主？</summary>

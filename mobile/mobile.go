@@ -2,6 +2,7 @@ package mobile
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"github.com/ljyloi/lanparty/internal/agent"
 	"github.com/ljyloi/lanparty/internal/agent/netstack"
 	"github.com/ljyloi/lanparty/internal/agent/signaling"
+	"github.com/ljyloi/lanparty/internal/agent/stream"
 	"github.com/ljyloi/lanparty/internal/agent/tunnel"
 	"github.com/ljyloi/lanparty/internal/version"
 	"github.com/ljyloi/lanparty/pkg/protocol"
@@ -25,6 +27,14 @@ type Callback interface {
 	OpenTunnel(virtualIP string, subnetCIDR string, mtu int32) (int32, error)
 	CloseTunnel()
 	OnEvent(eventJSON string)
+}
+
+// StreamCallback receives live-stream telemetry JSON, decoded video access units
+// (Annex-B H.264/HEVC, AV1 OBU, or Stage-1 synthetic JSON), and 48 kHz stereo PCM16 LE audio.
+type StreamCallback interface {
+	OnStreamState(stateJSON string)
+	OnVideoFrame(codec string, isKey bool, frameID int64, timestampUs int64, payload []byte)
+	OnAudioPCM(sampleRate int32, channels int32, timestampUs int64, pcm16LE []byte)
 }
 
 // sessionConfig is the JSON payload passed into StartSession.
@@ -101,22 +111,28 @@ type Session struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	mu             sync.Mutex
-	running        bool
-	signalingState string
-	roomCode       string
-	localRole      protocol.Role
-	localPeerID    uint64
-	virtualIP      string
-	hostIP         string
-	subnetCIDR     string
-	mtu            int
-	message        string
-	lastError      string
-	roster         []protocol.RoomMember
-	bind           *netstack.MagicBind
-	engine         tunnel.Engine
-	prevStats      map[uint64]peerRateSnap
+	mu              sync.Mutex
+	running         bool
+	signalingState  string
+	roomCode        string
+	localRole       protocol.Role
+	localPeerID     uint64
+	virtualIP       string
+	hostIP          string
+	subnetCIDR      string
+	mtu             int
+	message         string
+	lastError       string
+	roster          []protocol.RoomMember
+	bind            *netstack.MagicBind
+	engine          tunnel.Engine
+	streamEng       *stream.Engine
+	streamCB        StreamCallback
+	streamStateJSON string
+	streamHW        []protocol.StreamCodec
+	streamSW        []protocol.StreamCodec
+	streamAllowRly  bool
+	prevStats       map[uint64]peerRateSnap
 }
 
 // StartSession parses configJSON, connects to the LANParty signaling/relay server,
@@ -241,6 +257,77 @@ func startSessionWithOptions(configJSON string, cb Callback, customTUN tun.Devic
 		agent.WithOnLog(func(tag, message string) {
 			s.emitLog(tag, message)
 		}),
+		agent.WithStreamObserver(func(se *stream.Engine) {
+			s.mu.Lock()
+			s.streamEng = se
+			hw := append([]protocol.StreamCodec(nil), s.streamHW...)
+			sw := append([]protocol.StreamCodec(nil), s.streamSW...)
+			allowRly := s.streamAllowRly
+			cb := s.streamCB
+			s.mu.Unlock()
+			if se != nil {
+				se.SetPreferences(allowRly, 8)
+				if len(hw) > 0 || len(sw) > 0 {
+					se.SetDecoders(hw, sw)
+				}
+				if raw, err := json.Marshal(se.Snapshot()); err == nil {
+					s.mu.Lock()
+					s.streamStateJSON = string(raw)
+					s.mu.Unlock()
+					if cb != nil {
+						cb.OnStreamState(string(raw))
+					}
+				}
+			}
+		}),
+		agent.WithStreamCallbacks(
+			func(snap stream.TelemetrySnapshot) {
+				raw, err := json.Marshal(snap)
+				if err != nil {
+					return
+				}
+				stateStr := string(raw)
+				s.mu.Lock()
+				s.streamStateJSON = stateStr
+				cb := s.streamCB
+				s.mu.Unlock()
+				if cb != nil {
+					cb.OnStreamState(stateStr)
+				}
+			},
+			func(frame stream.DecodedFrame) {
+				s.mu.Lock()
+				cb := s.streamCB
+				s.mu.Unlock()
+				if cb == nil || len(frame.Payload) == 0 {
+					return
+				}
+				cp := make([]byte, len(frame.Payload))
+				copy(cp, frame.Payload)
+				cb.OnVideoFrame(string(frame.Codec), frame.IsKeyframe, int64(frame.FrameID), int64(frame.TimestampUs), cp)
+			},
+		),
+		agent.WithStreamAudioCallback(func(audio stream.DecodedAudio) {
+			s.mu.Lock()
+			cb := s.streamCB
+			s.mu.Unlock()
+			if cb == nil || len(audio.PCM) == 0 {
+				return
+			}
+			pcmBytes := make([]byte, len(audio.PCM)*2)
+			for i, sample := range audio.PCM {
+				binary.LittleEndian.PutUint16(pcmBytes[i*2:i*2+2], uint16(sample))
+			}
+			sr := audio.SampleRate
+			if sr <= 0 {
+				sr = stream.StreamAudioSampleRate
+			}
+			ch := audio.Channels
+			if ch <= 0 {
+				ch = stream.StreamAudioChannels
+			}
+			cb.OnAudioPCM(int32(sr), int32(ch), int64(audio.TimestampUs), pcmBytes)
+		}),
 	}
 
 	if customTUN != nil {
@@ -304,6 +391,9 @@ func startSessionWithOptions(configJSON string, cb Callback, customTUN tun.Devic
 		s.signalingState = "disconnected"
 		s.bind = nil
 		s.engine = nil
+		s.streamEng = nil
+		s.streamStateJSON = ""
+		streamCB := s.streamCB
 		if runErr != nil && !errors.Is(runErr, context.Canceled) {
 			errMsg = runErr.Error()
 			s.lastError = errMsg
@@ -312,6 +402,10 @@ func startSessionWithOptions(configJSON string, cb Callback, customTUN tun.Devic
 			s.message = "已断开"
 		}
 		s.mu.Unlock()
+
+		if streamCB != nil {
+			streamCB.OnStreamState(`{"room_active":false,"mode":"idle"}`)
+		}
 
 		snap := s.snapshot()
 		s.emit(mobileEvent{
@@ -363,6 +457,146 @@ func (s *Session) SnapshotJSON() string {
 		return "{}"
 	}
 	return string(raw)
+}
+
+// SetStreamCallback attaches or clears the Android native live-stream viewer callback.
+func (s *Session) SetStreamCallback(cb StreamCallback) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.streamCB = cb
+	stateStr := s.streamStateJSON
+	se := s.streamEng
+	s.mu.Unlock()
+
+	if cb != nil {
+		if stateStr == "" && se != nil {
+			if raw, err := json.Marshal(se.Snapshot()); err == nil {
+				stateStr = string(raw)
+			}
+		}
+		if stateStr != "" {
+			cb.OnStreamState(stateStr)
+		}
+	}
+}
+
+// SetStreamDecoders reports hardware and software video decoder codecs probed from Android MediaCodecList.
+// Arguments are comma-separated codec names, e.g. "av1,hevc,h264" and "h264".
+func (s *Session) SetStreamDecoders(hwCSV string, swCSV string) {
+	if s == nil {
+		return
+	}
+	hw := parseMobileCodecsCSV(hwCSV)
+	sw := parseMobileCodecsCSV(swCSV)
+	if len(sw) == 0 {
+		sw = []protocol.StreamCodec{protocol.StreamCodecH264}
+	}
+	s.mu.Lock()
+	s.streamHW = hw
+	s.streamSW = sw
+	se := s.streamEng
+	s.mu.Unlock()
+	if se != nil {
+		se.SetDecoders(hw, sw)
+	}
+}
+
+// WatchStream subscribes to the active room live stream as a P2P viewer.
+func (s *Session) WatchStream() error {
+	if s == nil {
+		return errors.New("session is nil")
+	}
+	s.mu.Lock()
+	se := s.streamEng
+	s.mu.Unlock()
+	if se == nil {
+		return errors.New("直播引擎尚未就绪，请先加入房间")
+	}
+	return se.Watch()
+}
+
+// LeaveStream unsubscribes from the active room live stream.
+func (s *Session) LeaveStream() error {
+	if s == nil {
+		return errors.New("session is nil")
+	}
+	s.mu.Lock()
+	se := s.streamEng
+	s.mu.Unlock()
+	if se == nil {
+		return nil
+	}
+	return se.LeaveWatch("user_leave")
+}
+
+// SetStreamVisible notifies the stream engine when the Android activity moves foreground/background,
+// automatically pausing video pull while backgrounded to save battery and bandwidth.
+func (s *Session) SetStreamVisible(visible bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	se := s.streamEng
+	s.mu.Unlock()
+	if se != nil {
+		se.SetWindowVisible(visible)
+	}
+}
+
+// SetStreamRelayAllowed configures whether this Android device may help relay stream packets to other viewers.
+func (s *Session) SetStreamRelayAllowed(allow bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.streamAllowRly = allow
+	se := s.streamEng
+	s.mu.Unlock()
+	if se != nil {
+		se.SetPreferences(allow, 8)
+	}
+}
+
+// StreamStateJSON returns the latest live stream TelemetrySnapshot encoded as JSON.
+func (s *Session) StreamStateJSON() string {
+	if s == nil {
+		return `{"room_active":false,"mode":"idle"}`
+	}
+	s.mu.Lock()
+	se := s.streamEng
+	cached := s.streamStateJSON
+	s.mu.Unlock()
+	if se != nil {
+		if raw, err := json.Marshal(se.Snapshot()); err == nil {
+			return string(raw)
+		}
+	}
+	if cached != "" {
+		return cached
+	}
+	return `{"room_active":false,"mode":"idle"}`
+}
+
+func parseMobileCodecsCSV(csv string) []protocol.StreamCodec {
+	if strings.TrimSpace(csv) == "" {
+		return nil
+	}
+	parts := strings.Split(csv, ",")
+	seen := make(map[protocol.StreamCodec]bool, len(parts))
+	out := make([]protocol.StreamCodec, 0, len(parts))
+	for _, p := range parts {
+		c := protocol.StreamCodec(strings.ToLower(strings.TrimSpace(p)))
+		switch c {
+		case protocol.StreamCodecAV1, protocol.StreamCodecHEVC, protocol.StreamCodecH264:
+			if !seen[c] {
+				seen[c] = true
+				out = append(out, c)
+			}
+		}
+	}
+	return out
 }
 
 // PingVirtualIP sends encrypted in-tunnel ICMP Echo probes to targetIP and returns JSON stats.

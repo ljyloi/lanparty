@@ -26,13 +26,23 @@ type DirectEnsurer interface {
 // SignalingSender transmits control-plane signaling envelopes to the room server.
 type SignalingSender func(msgType protocol.MessageType, payload any) error
 
+// PacketConn abstracts a bound virtual-IP UDP socket (*net.UDPConn on desktop,
+// or *tunnel.VirtualUDPConn on Android/custom-TUN builds).
+type PacketConn interface {
+	ReadFromUDP(b []byte) (int, *net.UDPAddr, error)
+	WriteToUDP(b []byte, addr *net.UDPAddr) (int, error)
+	LocalAddr() net.Addr
+	Close() error
+}
+
 // EngineConfig configures a live stream Engine bound to the agent's virtual IP.
 type EngineConfig struct {
 	LocalPeerID      uint64
 	LocalVirtualIP   string
 	LocalRole        protocol.Role
 	HostPeerID       uint64
-	ListenPort       uint16 // 0 = ephemeral (tests); production uses protocol.DefaultStreamUDPPort (48200)
+	ListenPort       uint16     // 0 = ephemeral (tests); production uses protocol.DefaultStreamUDPPort (48200)
+	PacketConn       PacketConn // optional pre-bound virtual-IP UDP socket (e.g. InterceptTUN VirtualUDPConn on Android)
 	AllowRelay       bool
 	UploadBudgetMbps int
 
@@ -93,7 +103,7 @@ type TelemetrySnapshot struct {
 type Engine struct {
 	cfg EngineConfig
 
-	conn      *net.UDPConn
+	conn      PacketConn
 	localPort uint16
 
 	ctx    context.Context
@@ -158,7 +168,7 @@ type Engine struct {
 	lastBulkDropCheck uint64
 }
 
-// NewEngine binds a virtual-IP-only UDP socket and starts background receive/maintenance loops.
+// NewEngine binds a virtual-IP-only UDP socket (or uses cfg.PacketConn) and starts background receive/maintenance loops.
 // It strictly refuses to bind to wildcard 0.0.0.0 / :: addresses.
 func NewEngine(cfg EngineConfig) (*Engine, error) {
 	ip := net.ParseIP(cfg.LocalVirtualIP)
@@ -175,19 +185,30 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		cfg.WatchdogInterval = time.Second
 	}
 
-	bindAddr := net.JoinHostPort(ip.String(), strconv.Itoa(int(cfg.ListenPort)))
-	udpAddr, err := net.ResolveUDPAddr("udp", bindAddr)
-	if err != nil {
-		return nil, fmt.Errorf("resolve stream udp addr %s: %w", bindAddr, err)
+	var conn PacketConn
+	if cfg.PacketConn != nil {
+		conn = cfg.PacketConn
+	} else {
+		bindAddr := net.JoinHostPort(ip.String(), strconv.Itoa(int(cfg.ListenPort)))
+		udpAddr, err := net.ResolveUDPAddr("udp", bindAddr)
+		if err != nil {
+			return nil, fmt.Errorf("resolve stream udp addr %s: %w", bindAddr, err)
+		}
+		udpConn, err := net.ListenUDP("udp", udpAddr)
+		if err != nil {
+			return nil, fmt.Errorf("bind stream udp %s: %w", bindAddr, err)
+		}
+		_ = udpConn.SetReadBuffer(2 * 1024 * 1024)
+		_ = udpConn.SetWriteBuffer(2 * 1024 * 1024)
+		conn = udpConn
 	}
-	conn, err := net.ListenUDP("udp", udpAddr)
-	if err != nil {
-		return nil, fmt.Errorf("bind stream udp %s: %w", bindAddr, err)
-	}
-	_ = conn.SetReadBuffer(2 * 1024 * 1024)
-	_ = conn.SetWriteBuffer(2 * 1024 * 1024)
 
-	actualPort := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
+	localUDP, ok := conn.LocalAddr().(*net.UDPAddr)
+	if !ok || localUDP == nil || localUDP.IP == nil || localUDP.IP.IsUnspecified() {
+		_ = conn.Close()
+		return nil, fmt.Errorf("stream engine requires a non-wildcard UDP local address, got %v", conn.LocalAddr())
+	}
+	actualPort := uint16(localUDP.Port)
 	ctx, cancel := context.WithCancel(context.Background())
 
 	e := &Engine{
@@ -1124,7 +1145,7 @@ func (e *Engine) readLoop() {
 	for {
 		n, srcAddr, err := e.conn.ReadFromUDP(buf)
 		if err != nil {
-			if e.ctx.Err() != nil {
+			if e.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
 			continue
