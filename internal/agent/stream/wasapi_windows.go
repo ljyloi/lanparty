@@ -334,8 +334,10 @@ func (s *winWASAPISource) loop(ctx context.Context, onFrame func(AudioFrame)) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	_, _, _ = procCoInitializeEx.Call(0, coinitMultithreaded)
-	defer procCoUninitialize.Call()
+	hrCo, _, _ := procCoInitializeEx.Call(0, coinitMultithreaded)
+	if hrCo == 0 || hrCo == 1 {
+		defer procCoUninitialize.Call()
+	}
 
 	var (
 		client       uintptr

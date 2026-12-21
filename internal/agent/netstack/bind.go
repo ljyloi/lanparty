@@ -380,7 +380,11 @@ func (b *MagicBind) probeEndpointsWithRelayLocked(ctx context.Context, probeTarg
 
 	var result ProbeResult
 	if v4 := b.mux.V4LocalAddr(); v4 != nil {
-		result.Endpoints.LAN = DiscoverLANAddr(v4.Port)
+		if b.mux.uplink.V4ProxyTUN && b.mux.uplink.V4IP != nil && isUsableLANIPv4(b.mux.uplink.V4IP) {
+			result.Endpoints.LAN = net.JoinHostPort(b.mux.uplink.V4IP.To4().String(), strconv.Itoa(v4.Port))
+		} else {
+			result.Endpoints.LAN = DiscoverLANAddr(v4.Port)
+		}
 	}
 	if probeTarget == "" {
 		return result
@@ -471,7 +475,7 @@ func (b *MagicBind) probeEndpointsWithRelayLocked(ctx context.Context, probeTarg
 		case <-timer.C:
 			// If IPv4 Echo timed out while bypassing a proxy TUN, fall back once to the OS
 			// default route so relays only reachable via proxy still work cleanly.
-			if wantV4 && result.Endpoints.V4 == "" && !retriedWithoutV4Bypass && b.mux.v4BoundIfIdx != 0 {
+			if wantV4 && result.Endpoints.V4 == "" && !retriedWithoutV4Bypass && b.mux.HasV4InterfaceBypass() {
 				retriedWithoutV4Bypass = true
 				_ = b.mux.ClearV4InterfaceBypass()
 				sentV4 = time.Time{}
@@ -589,27 +593,33 @@ func (b *MagicBind) ProbeEndpointsWithEcho2(ctx context.Context, relayTarget, ec
 		}
 	}
 
-	// 2. Fallback: when server Echo2 is unavailable or blocked, probe a public RFC 5389 STUN
-	// server from this exact same udp4 socket to classify Cone vs Symmetric NAT.
+	// 2. Fallback: when server Echo2 is unavailable or blocked, probe public RFC 5389 STUN servers
+	// from this exact same udp4 socket. Prefer two consecutive responsive STUN servers (with zero
+	// failed probes in between) so failed Echo2/STUN probes do not skew sequential NAT stride.
 	if result.V4Relay != nil && !result.V4Relay.IP.IsLoopback() {
 		stunTargets := resolveSTUNTargetsParallel(ctx, defaultFallbackSTUNServers, result.V4Relay.IP, b.mux.uplink)
+		var firstSTUN *net.UDPAddr
+		var firstSTUNObs string
 		for _, stunAddr := range stunTargets {
 			if ctx.Err() != nil {
 				return result
 			}
 			req, txID := buildSTUNBindingRequest()
 			if err := b.mux.SendTo(stunAddr, req); err != nil {
+				firstSTUN = nil
 				continue
 			}
 			timer := time.NewTimer(stunPerServerTimeout)
-			matched := false
-			for !matched {
+			var gotAddr *net.UDPAddr
+			var gotObs string
+			doneWait := false
+			for !doneWait {
 				select {
 				case <-ctx.Done():
 					timer.Stop()
 					return result
 				case <-timer.C:
-					matched = true
+					doneWait = true
 				case res := <-echoCh:
 					if res.fromV6 || !sameUDPAddr(res.src, stunAddr) || !res.hasSTUNTxID || res.stunTxID != txID {
 						continue
@@ -618,15 +628,35 @@ func (b *MagicBind) ProbeEndpointsWithEcho2(ctx context.Context, relayTarget, ec
 					if err != nil || p2Addr.Port <= 0 {
 						continue
 					}
-					timer.Stop()
-					natType, stride := ClassifyNAT(uint16(p1Addr.Port), uint16(p2Addr.Port))
-					result.Endpoints.NATType = natType
-					result.Endpoints.PortStride = stride
-					result.Endpoints.V4 = res.observed
-					return result
+					gotAddr = p2Addr
+					gotObs = res.observed
+					doneWait = true
 				}
 			}
 			timer.Stop()
+			if gotAddr == nil {
+				// A timed-out destination still allocates a port on sequential symmetric NAT;
+				// reset firstSTUN so we only compute stride across two consecutive responses.
+				firstSTUN = nil
+				continue
+			}
+			if firstSTUN == nil {
+				firstSTUN = gotAddr
+				firstSTUNObs = gotObs
+				continue
+			}
+			natType, stride := ClassifyNAT(uint16(firstSTUN.Port), uint16(gotAddr.Port))
+			result.Endpoints.NATType = natType
+			result.Endpoints.PortStride = stride
+			result.Endpoints.V4 = gotObs
+			return result
+		}
+		if firstSTUN != nil {
+			natType, stride := ClassifyNAT(uint16(p1Addr.Port), uint16(firstSTUN.Port))
+			result.Endpoints.NATType = natType
+			result.Endpoints.PortStride = stride
+			result.Endpoints.V4 = firstSTUNObs
+			return result
 		}
 	}
 
@@ -1174,16 +1204,34 @@ func (b *MagicBind) handlePunchPing(src *net.UDPAddr, payload []byte) {
 	b.mu.Lock()
 	pe, ok := b.peers[frame.SenderID]
 	needReciprocalPing := false
+	allowSrc := false
 	if ok {
-		active := pe.state.CurrentPath()
-		b.appendPeerCandidatesLocked(pe, []*net.UDPAddr{cloneUDPAddr(src)}, maxPeerCandidates)
-		b.syncPeerAddrIndexLocked(frame.SenderID, pe)
-		needReciprocalPing = active == nil || active.Kind == PathRelay
+		// Prevent another room member from hijacking pe's WireGuard path by spoofing frame.SenderID
+		// from an address already belonging to another peer or an IP unrelated to server-advertised candidates.
+		ownerID, owned := b.addrToPeer[src.String()]
+		if !owned || ownerID == frame.SenderID {
+			if len(pe.pinned) == 0 {
+				allowSrc = true
+			} else {
+				for _, pinned := range pe.pinned {
+					if pinned != nil && pinned.IP != nil && pinned.IP.Equal(src.IP) {
+						allowSrc = true
+						break
+					}
+				}
+			}
+		}
+		if allowSrc {
+			active := pe.state.CurrentPath()
+			b.appendPeerCandidatesLocked(pe, []*net.UDPAddr{cloneUDPAddr(src)}, maxPeerCandidates)
+			b.syncPeerAddrIndexLocked(frame.SenderID, pe)
+			needReciprocalPing = active == nil || active.Kind == PathRelay
+		}
 	}
 	b.mu.Unlock()
 
-	if !ok {
-		// Ignore punch packets from unknown peers outside our room.
+	if !ok || !allowSrc {
+		// Ignore punch packets from unknown peers or spoofed source IPs.
 		return
 	}
 
@@ -1470,30 +1518,28 @@ func (b *MagicBind) probeAllPeers() {
 	}
 }
 
-func (b *MagicBind) maybeNotifyPathChange(pe *peerEntry, active *Candidate) {
+func (b *MagicBind) maybeNotifyPathChange(pe *peerEntry, _ *Candidate) {
 	if pe == nil {
-		return
-	}
-	newKind := PathUnknown
-	var (
-		addrStr string
-		rtt     time.Duration
-	)
-	if active != nil {
-		newKind = active.Kind
-		if active.Addr != nil {
-			addrStr = active.Addr.String()
-		}
-		rtt = active.RTT
-	}
-	if PathKind(pe.lastNotified.Load()) == newKind {
 		return
 	}
 	var (
 		oldConn   udpConn
 		oldCancel context.CancelFunc
+		addrStr   string
+		rtt       time.Duration
 	)
 	b.mu.Lock()
+	// Re-evaluate authoritative CurrentPath under b.mu so a stale pre-lock snapshot from another
+	// goroutine can never close a freshly promoted Birthday Paradox directConn.
+	cur := pe.state.CurrentPath()
+	newKind := PathUnknown
+	if cur != nil {
+		newKind = cur.Kind
+		if cur.Addr != nil {
+			addrStr = cur.Addr.String()
+		}
+		rtt = cur.RTT
+	}
 	oldKind := PathKind(pe.lastNotified.Load())
 	if oldKind == newKind {
 		b.mu.Unlock()
@@ -1506,6 +1552,9 @@ func (b *MagicBind) maybeNotifyPathChange(pe *peerEntry, active *Candidate) {
 		pe.directConn = nil
 		pe.directRemote = nil
 		pe.directCancel = nil
+		// Invalidate PathIPv4Direct when retiring its dedicated Birthday ephemeral socket so
+		// fallback within 12s never routes through the closed ephemeral mapping on v4Conn.
+		pe.state.InvalidateKind(PathIPv4Direct, time.Now())
 	}
 	cb := b.onPathChange
 	b.mu.Unlock()

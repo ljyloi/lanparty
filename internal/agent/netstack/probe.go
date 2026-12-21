@@ -65,6 +65,14 @@ func DiscoverLANAddr(v4Port int) string {
 		return ""
 	}
 
+	// If a proxy/VPN TUN (e.g. Clash Meta, sing-box 172.19.0.1, WireGuard) owns the default route,
+	// prefer the real physical internet uplink adapter before OS route lookup so we never advertise
+	// a virtual TUN IP as our LAN endpoint.
+	uplink := DetectPhysicalUplink()
+	if uplink.V4ProxyTUN && uplink.V4IP != nil && isUsableLANIPv4(uplink.V4IP) {
+		return net.JoinHostPort(uplink.V4IP.To4().String(), fmt.Sprintf("%d", v4Port))
+	}
+
 	// Fast path: ask the OS routing table for our primary outbound IPv4 address.
 	if conn, err := net.Dial("udp4", "1.1.1.1:80"); err == nil {
 		localIP := conn.LocalAddr().(*net.UDPAddr).IP.To4()
@@ -74,9 +82,8 @@ func DiscoverLANAddr(v4Port int) string {
 		}
 	}
 
-	// When a proxy/accelerator TUN owns the default route, prefer the real physical
-	// internet uplink adapter (with an IPv4 gateway) over virtual/host-only adapters.
-	if uplink := DetectPhysicalUplink(); uplink.V4IP != nil && isUsableLANIPv4(uplink.V4IP) {
+	// Fallback 1: physical uplink discovered via OS adapter enumeration.
+	if uplink.V4IP != nil && isUsableLANIPv4(uplink.V4IP) {
 		return net.JoinHostPort(uplink.V4IP.To4().String(), fmt.Sprintf("%d", v4Port))
 	}
 
@@ -110,6 +117,12 @@ func DiscoverLANAddr(v4Port int) string {
 // RFC 4941 addresses and proxy/VPN TUNs) to find a public global unicast IPv6 address. This enables
 // direct 4-over-6 P2P between dual-stack players even when the signaling/relay VPS is IPv4-only.
 func DiscoverLocalGlobalIPv6() string {
+	// If a VPN/proxy TUN owns ::/0 (e.g. WireGuard/WARP), prefer the real physical NIC IPv6 first.
+	uplink := DetectPhysicalUplink()
+	if uplink.V6ProxyTUN && uplink.V6IP != nil && isUsableGlobalIPv6(uplink.V6IP) {
+		return uplink.V6IP.String()
+	}
+
 	// Fast path 1: OS route lookup when no proxy TUN hijacks ::/0.
 	if conn, err := net.Dial("udp6", "[2606:4700:4700::1111]:80"); err == nil {
 		localIP := conn.LocalAddr().(*net.UDPAddr).IP
@@ -121,7 +134,7 @@ func DiscoverLocalGlobalIPv6() string {
 
 	// Fast path 2: Platform-aware physical uplink discovery (on Windows, uses GetAdaptersAddresses
 	// to strictly pick a Preferred non-deprecated global unicast address on a physical NIC).
-	if uplink := DetectPhysicalUplink(); uplink.V6IP != nil && isUsableGlobalIPv6(uplink.V6IP) {
+	if uplink.V6IP != nil && isUsableGlobalIPv6(uplink.V6IP) {
 		return uplink.V6IP.String()
 	}
 

@@ -265,23 +265,28 @@ func (c *ABRController) Evaluate(bulkDropped uint64, now time.Time) (ABRTarget, 
 	}
 
 	// Layer 3: Single slow-viewer isolation (only isolate when at least one other viewer is healthy,
-	// OR when loss is extreme >25% sustained for 5s).
+	// so genuine broadcaster upload congestion affecting all viewers steps down bitrate instead of
+	// isolating/pausing everyone).
 	isolations := make([]ChildIsolationState, 0, len(fresh))
 	isolatedCount := 0
 	for _, ct := range fresh {
 		otherHealthy := len(fresh) > 1 && healthyCount > 0
-		if ct.lossPermille > 250 {
+		if ct.lossPermille > 250 && otherHealthy {
 			if ct.severeSince.IsZero() {
 				ct.severeSince = now
 			}
 			ct.keyframeOnly = true
-			if now.Sub(ct.severeSince) >= c.severePauseDelay && (otherHealthy || len(fresh) > 1) {
+			if now.Sub(ct.severeSince) >= c.severePauseDelay {
 				ct.paused = true
 			}
+		} else if !otherHealthy {
+			ct.severeSince = time.Time{}
+			ct.paused = false
+			ct.keyframeOnly = false
 		} else {
 			ct.severeSince = time.Time{}
 			ct.paused = false
-			if ct.lossPermille > 100 && otherHealthy {
+			if ct.lossPermille > 100 {
 				ct.keyframeOnly = true
 			} else if ct.lossPermille < 50 {
 				ct.keyframeOnly = false
@@ -318,7 +323,7 @@ func (c *ABRController) Evaluate(bulkDropped uint64, now time.Time) (ABRTarget, 
 			if nonIsolatedCongested*2 > nonIsolated {
 				globalCongested = true
 			}
-		} else if len(fresh) == 1 && congestedCount == 1 {
+		} else if congestedCount*2 > len(fresh) {
 			globalCongested = true
 		}
 	}
@@ -336,11 +341,13 @@ func (c *ABRController) Evaluate(bulkDropped uint64, now time.Time) (ABRTarget, 
 		}
 	} else {
 		// Clean network: after continuous StepUpWindow (15s), probe +15% up to ceiling.
-		allClean := bulkDelta == 0
-		for _, ct := range fresh {
-			if !ct.keyframeOnly && !ct.paused && ct.lossPermille > 10 {
-				allClean = false
-				break
+		allClean := bulkDelta == 0 && (len(fresh) == 0 || isolatedCount < len(fresh))
+		if allClean {
+			for _, ct := range fresh {
+				if !ct.keyframeOnly && !ct.paused && ct.lossPermille > 10 {
+					allClean = false
+					break
+				}
 			}
 		}
 		if allClean {

@@ -215,7 +215,8 @@ func (l *Lobby) StartStream(roomCode string, peerID uint64, req protocol.StreamS
 		st.info.UploadBudgetMbps = req.UploadBudgetMbps
 		st.info.StreamPort = req.StreamPort
 		st.info.AudioEnabled = req.AudioEnabled
-		l.recomputeTreeLocked(room, now)
+		placed := l.recomputeTreeLocked(room, now)
+		l.pruneUnplacedAndRefreshLocked(room, placed)
 		return l.streamSyncLocked(room), nil
 	}
 
@@ -348,16 +349,8 @@ func (l *Lobby) SubscribeStream(roomCode string, peerID uint64, req protocol.Str
 		return protocol.StreamSyncEvent{}, ErrStreamFull
 	}
 	// If an existing subscriber opted out of relay or lowered budget and some leaves could no longer
-	// be placed, prune those unplaced entries so ViewerCount and StreamMaxViewers stay accurate.
-	if len(placed) < len(st.subscribers) {
-		for pid := range st.subscribers {
-			if !placed[pid] {
-				delete(st.subscribers, pid)
-			}
-		}
-		st.info.ViewerCount = len(st.subscribers)
-		st.negotiatedCodec = negotiateStreamCodec(st.info, st.subscribers)
-	}
+	// be placed, prune those unplaced entries and refresh NegotiatedCodec + per-node DecodeHint.
+	l.pruneUnplacedAndRefreshLocked(room, placed)
 	return l.streamSyncLocked(room), nil
 }
 
@@ -378,7 +371,8 @@ func (l *Lobby) UnsubscribeStream(roomCode string, peerID uint64, streamID strin
 		return protocol.StreamSyncEvent{}, false
 	}
 	delete(room.Stream.subscribers, peerID)
-	l.recomputeTreeLocked(room, time.Now())
+	placed := l.recomputeTreeLocked(room, time.Now())
+	l.pruneUnplacedAndRefreshLocked(room, placed)
 	return l.streamSyncLocked(room), true
 }
 
@@ -440,7 +434,8 @@ func (l *Lobby) ReportStreamParent(roomCode string, reporterPeerID uint64, req p
 	if !changed {
 		return protocol.StreamSyncEvent{}, false
 	}
-	l.recomputeTreeLocked(room, now)
+	placed := l.recomputeTreeLocked(room, now)
+	l.pruneUnplacedAndRefreshLocked(room, placed)
 	return l.streamSyncLocked(room), true
 }
 
@@ -478,8 +473,36 @@ func (l *Lobby) HandleStreamPeerUnavailable(roomCode string, peerID uint64, stop
 		return protocol.StreamSyncEvent{}, false
 	}
 	delete(st.subscribers, peerID)
-	l.recomputeTreeLocked(room, time.Now())
+	placed := l.recomputeTreeLocked(room, time.Now())
+	l.pruneUnplacedAndRefreshLocked(room, placed)
 	return l.streamSyncLocked(room), true
+}
+
+// pruneUnplacedAndRefreshLocked removes any subscribers that could not be placed in the tree
+// and refreshes ViewerCount, NegotiatedCodec, and per-node DecodeHint so no ghost subscribers remain.
+func (l *Lobby) pruneUnplacedAndRefreshLocked(room *Room, placed map[uint64]bool) {
+	if room == nil || room.Stream == nil {
+		return
+	}
+	st := room.Stream
+	if len(placed) >= len(st.subscribers) {
+		return
+	}
+	for pid := range st.subscribers {
+		if !placed[pid] {
+			delete(st.subscribers, pid)
+		}
+	}
+	st.info.ViewerCount = len(st.subscribers)
+	st.negotiatedCodec = negotiateStreamCodec(st.info, st.subscribers)
+	for i := range st.nodes {
+		if st.nodes[i].Depth == 0 {
+			continue
+		}
+		if sub, ok := st.subscribers[st.nodes[i].PeerID]; ok {
+			st.nodes[i].DecodeHint = decodeHintForSubscriber(sub, st.negotiatedCodec)
+		}
+	}
 }
 
 // relayFanoutCapacity returns how many Depth-2 children a Depth-1 node may safely serve (0..StreamMaxFanout).

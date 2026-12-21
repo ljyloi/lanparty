@@ -138,8 +138,14 @@ type H264ParamCache struct {
 // ProcessAccessUnit inspects an H.264 Annex-B byte stream, updates cached SPS/PPS, reports whether
 // it contains an IDR slice (NAL type 5), and prepends cached SPS+PPS onto IDR frames if missing.
 func (c *H264ParamCache) ProcessAccessUnit(annexB []byte) (normalized []byte, isIDR bool) {
+	return c.ProcessAccessUnitWithHint(annexB, false)
+}
+
+// ProcessAccessUnitWithHint inspects an H.264 Annex-B byte stream, caches SPS/PPS, and guarantees
+// inline SPS->PPS on IDR frames or frames explicitly marked as clean points by the platform encoder.
+func (c *H264ParamCache) ProcessAccessUnitWithHint(annexB []byte, cleanPointHint bool) (normalized []byte, isIDR bool) {
 	if len(annexB) < 4 {
-		return annexB, false
+		return annexB, cleanPointHint
 	}
 	var hasSPS, hasPPS bool
 	nalus := splitAnnexBNALUs(annexB)
@@ -158,6 +164,9 @@ func (c *H264ParamCache) ProcessAccessUnit(annexB []byte) (normalized []byte, is
 		case 5: // IDR slice
 			isIDR = true
 		}
+	}
+	if cleanPointHint {
+		isIDR = true
 	}
 
 	if isIDR && (!hasSPS || !hasPPS) && len(c.sps) > 0 && len(c.pps) > 0 {
@@ -192,8 +201,14 @@ type HEVCParamCache struct {
 // ProcessAccessUnit inspects an HEVC Annex-B byte stream, updates cached VPS/SPS/PPS, detects IRAP
 // keyframes, and prepends missing VPS/SPS/PPS onto IRAP keyframes in canonical VPS->SPS->PPS order.
 func (c *HEVCParamCache) ProcessAccessUnit(annexB []byte) (normalized []byte, isKey bool) {
+	return c.ProcessAccessUnitWithHint(annexB, false)
+}
+
+// ProcessAccessUnitWithHint inspects an HEVC Annex-B byte stream, caches VPS/SPS/PPS, detects IRAP
+// keyframes (BLA 16-18, IDR 19-20, CRA 21) or platform clean-point hints, and guarantees inline VPS->SPS->PPS.
+func (c *HEVCParamCache) ProcessAccessUnitWithHint(annexB []byte, cleanPointHint bool) (normalized []byte, isKey bool) {
 	if len(annexB) < 5 {
-		return annexB, false
+		return annexB, cleanPointHint
 	}
 	var hasVPS, hasSPS, hasPPS bool
 	nalus := splitAnnexBNALUs(annexB)
@@ -212,9 +227,12 @@ func (c *HEVCParamCache) ProcessAccessUnit(annexB []byte) (normalized []byte, is
 		case 34: // PPS
 			hasPPS = true
 			c.pps = prependStartCode(nalu)
-		case 19, 20, 21: // IDR_W_RADL, IDR_N_LP, CRA_NUT
+		case 16, 17, 18, 19, 20, 21: // BLA_W_LP..BLA_N_LP, IDR_W_RADL, IDR_N_LP, CRA_NUT
 			isKey = true
 		}
+	}
+	if cleanPointHint {
+		isKey = true
 	}
 
 	if isKey && (!hasVPS || !hasSPS || !hasPPS) && len(c.vps) > 0 && len(c.sps) > 0 && len(c.pps) > 0 {

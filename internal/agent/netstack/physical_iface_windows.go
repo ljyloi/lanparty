@@ -319,6 +319,31 @@ func bindRawConnToInterfaceV4(raw syscall.RawConn, ifIndex uint32) error {
 	return setErr
 }
 
+const winIPMulticastIf = 9
+
+// bindUDPSocketMulticastInterfaceV4 pins IPv4 multicast egress (e.g. UPnP SSDP 239.255.255.250)
+// to ifIndex on Windows so proxy TUN default routes do not hijack LAN multicast discovery.
+// On Windows, IP_MULTICAST_IF accepts a network-byte-order interface index (0.0.0.ifIndex).
+func bindUDPSocketMulticastInterfaceV4(conn *net.UDPConn, ifIndex uint32) error {
+	if conn == nil {
+		return errors.New("nil udp4 conn")
+	}
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var nbo [4]byte
+	binary.BigEndian.PutUint32(nbo[:], ifIndex)
+	val := *(*int32)(unsafe.Pointer(&nbo[0]))
+	var setErr error
+	if err := raw.Control(func(fd uintptr) {
+		setErr = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, winIPMulticastIf, int(val))
+	}); err != nil {
+		return err
+	}
+	return setErr
+}
+
 // bindUDPSocketToInterfaceV6 pins an IPv6 UDP socket's outbound routing to ifIndex (0 clears).
 // On Windows, IPV6_UNICAST_IF takes the interface index in host byte order.
 func bindUDPSocketToInterfaceV6(conn *net.UDPConn, ifIndex uint32) error {

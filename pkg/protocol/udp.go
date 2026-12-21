@@ -139,7 +139,7 @@ func ClassifyPacket(b []byte) PacketKind {
 
 	// 3. WireGuard frames: type in [1..4] and reserved bytes [1..3] are all zero.
 	// Minimum WireGuard packet is 32 bytes (keepalive transport data is 32 bytes).
-	if len(b) >= 4 && b[0] >= 1 && b[0] <= 4 && b[1] == 0 && b[2] == 0 && b[3] == 0 {
+	if len(b) >= 32 && b[0] >= 1 && b[0] <= 4 && b[1] == 0 && b[2] == 0 && b[3] == 0 {
 		return PacketWireGuard
 	}
 

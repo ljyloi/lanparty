@@ -742,16 +742,21 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 		return
 	}
 
-	// Notify existing members (including the room host, who runs HostSFU)
-	// BEFORE telling the joining client that join succeeded, so HostSFU
-	// refreshes its peer IP allowlist ahead of the guest's first VoicePing.
+	// Notify any non-voice room Host first so HostSFU refreshes its IP allowlist before the guest's
+	// first VoicePing, then deliver MsgVoiceJoined to the joining client BEFORE notifying existing
+	// voice members (including KeyCoordinator) so early MsgVoiceKeyDistribute frames never race
+	// ahead of MsgVoiceJoined and get dropped or wiped on join.
 	rosterRecipients := s.roomVoiceRosterRecipients(req.ChannelID, chRoomID, others, peerID)
-	if len(rosterRecipients) > 0 {
-		rosterEvt := protocol.VoiceRosterEvent{
-			ChannelID: req.ChannelID,
-			Members:   roster,
-		}
-		for _, cl := range rosterRecipients {
+	otherSet := make(map[*wsClient]bool, len(others))
+	for _, cl := range others {
+		otherSet[cl] = true
+	}
+	rosterEvt := protocol.VoiceRosterEvent{
+		ChannelID: req.ChannelID,
+		Members:   roster,
+	}
+	for _, cl := range rosterRecipients {
+		if !otherSet[cl] {
 			_ = cl.send(protocol.MsgVoiceRoster, rosterEvt)
 		}
 	}
@@ -765,6 +770,11 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 		Route:         route,
 		Members:       roster,
 	})
+	for _, cl := range rosterRecipients {
+		if otherSet[cl] {
+			_ = cl.send(protocol.MsgVoiceRoster, rosterEvt)
+		}
+	}
 	if routeChanged && len(others) > 0 {
 		for _, cl := range others {
 			_ = cl.send(protocol.MsgVoiceRouteUpdate, route)
@@ -833,7 +843,7 @@ func (s *Server) leaveVoiceClientWithOptions(client *wsClient, hostDisconnecting
 				delete(ch.SurvivalTokens, peerID)
 			}
 			removed = true
-			if isRoomHost || entry.Member.IsHost && hostDisconnecting {
+			if (isRoomHost || (entry.Member.IsHost && hostDisconnecting)) && !s.lobby.IsHostConnectedOtherConn(channelID, chRoomID, client.connID) {
 				ch.HostOnline = false
 				ch.HostReady = false
 				clear(ch.DegradedPeers)
@@ -868,7 +878,11 @@ func (s *Server) leaveVoiceClientWithOptions(client *wsClient, hostDisconnecting
 		s.relay.UnregisterVoiceSessionToken(vpsChannelID, peerID, voiceToken)
 	}
 
-	rosterRecipients := s.roomVoiceRosterRecipients(channelID, chRoomID, remaining, peerID)
+	excludePeerID := uint64(0)
+	if hostDisconnecting {
+		excludePeerID = peerID
+	}
+	rosterRecipients := s.roomVoiceRosterRecipients(channelID, chRoomID, remaining, excludePeerID)
 	if len(rosterRecipients) > 0 {
 		rosterEvt := protocol.VoiceRosterEvent{
 			ChannelID: channelID,

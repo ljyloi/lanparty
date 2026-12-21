@@ -561,9 +561,7 @@ func (a *App) joinInRoomVoice(
 	// In-room voice routing is synchronized across the room via server VoiceRouteUpdate to avoid
 	// split-brain where one peer independently switches to VPS while others stay on Host SFU.
 	engSettings := settings
-	if localRole != protocol.RoleHost {
-		engSettings.RoutePreference = "auto"
-	}
+	engSettings.RoutePreference = "auto"
 
 	var (
 		hostBindAddr string
@@ -650,6 +648,9 @@ func (a *App) joinInRoomVoice(
 			_ = hostVConn.Close()
 		}
 		return voice.TelemetrySnapshot{}, err
+	}
+	if localRole != protocol.RoleHost && settings.RoutePreference == "force_vps" {
+		eng.SetSuppressHostRecovery(true)
 	}
 	eng.SetChannelInfo(channelID, title)
 	eng.SetMuted(muted)
@@ -1591,13 +1592,9 @@ func (a *App) SetVoiceSettings(req VoiceSettingsGUI) voice.TelemetrySnapshot {
 	if eng != nil {
 		engSettings := s
 		if inRoom {
-			a.mu.Lock()
-			isHost := a.localRole == protocol.RoleHost
-			a.mu.Unlock()
-			if !isHost {
-				// Prevent guest local split-brain; room voice routing is synchronized via SetVoiceRoutePreference.
-				engSettings.RoutePreference = "auto"
-			}
+			// Prevent both host and guest local split-brain when changing unrelated settings
+			// (e.g. denoise/loopback); room voice routing is synchronized strictly via server policy/route.
+			engSettings.RoutePreference = "auto"
 		}
 		eng.SetSettings(engSettings)
 	} else if s.LoopbackTest {
@@ -1636,7 +1633,9 @@ func (a *App) SetVoiceRoutePreference(pref string, applyRoomPolicy bool) voice.T
 		if isHost {
 			if applyRoomPolicy {
 				if eng != nil {
-					eng.SetSettings(s)
+					synced := s
+					synced.RoutePreference = "auto"
+					eng.SetSettings(synced)
 				}
 				if sig != nil {
 					_ = sig.Send(protocol.MsgVoiceSetPolicy, protocol.VoiceSetPolicyRequest{
@@ -1659,8 +1658,9 @@ func (a *App) SetVoiceRoutePreference(pref string, applyRoomPolicy bool) voice.T
 			}
 		} else {
 			// Keep non-host engine synced to server's room route (never split-brain locally),
-			// and notify server via MsgVoiceHostStatus so the server can coordinate VPS failover cleanly.
+			// suppress automatic recovery to Host SFU while force_vps is desired, and notify server.
 			if eng != nil {
+				eng.SetSuppressHostRecovery(pref == "force_vps")
 				synced := s
 				synced.RoutePreference = "auto"
 				eng.SetSettings(synced)

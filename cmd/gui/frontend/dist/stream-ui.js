@@ -13,6 +13,7 @@
   let selectedPreset = { width: 1280, height: 720, fps: 30, bitrate_kbps: 2500 };
   let streamWS = null;
   let streamWSUrl = '';
+  let bridgeEpoch = 0;
   let demoRaf = 0;
   let demoFrameSeq = 0;
   let probedCodecs = { hw: ['h264'], sw: ['h264'] };
@@ -405,6 +406,7 @@
   function handleBinaryAudioFrame(buf) {
     if (buf.byteLength < 12) return;
     if (latestState && latestState.mode === 'broadcasting') return;
+    if (audioMuted || audioVolume <= 0) return;
     const view = new DataView(buf);
     const channels = Math.max(1, Math.min(2, view.getUint8(1) || 2));
     const sampleRate = view.getUint16(2, false) || 48000;
@@ -413,7 +415,7 @@
     if (frames <= 0) return;
 
     const ctx = ensureAudioContext(sampleRate);
-    if (!ctx || !audioGain) return;
+    if (!ctx || !audioGain || ctx.state !== 'running') return;
 
     const audioBuf = ctx.createBuffer(channels, frames, sampleRate);
     const left = audioBuf.getChannelData(0);
@@ -469,6 +471,7 @@
   }
 
   function stopMediaBridge() {
+    bridgeEpoch++;
     if (demoRaf) {
       cancelAnimationFrame(demoRaf);
       demoRaf = 0;
@@ -526,8 +529,12 @@
   async function ensureMediaBridge() {
     const api = appApi();
     if (!api || typeof api.StreamBridgeInfo !== 'function') return;
+    const myEpoch = ++bridgeEpoch;
     try {
       const info = await api.StreamBridgeInfo();
+      if (myEpoch !== bridgeEpoch) return;
+      const mode = latestState && latestState.mode;
+      if (mode !== 'broadcasting' && mode !== 'watching' && mode !== 'relaying') return;
       const url = info && info.url;
       if (!url) return;
       if (url === 'demo://synthetic') {
@@ -538,6 +545,7 @@
         return;
       }
       stopMediaBridge();
+      const connectEpoch = bridgeEpoch;
       streamWSUrl = url;
       const ws = new WebSocket(url);
       ws.binaryType = 'arraybuffer';
@@ -548,6 +556,10 @@
           streamWSUrl = '';
         }
       };
+      if (connectEpoch !== bridgeEpoch) {
+        try { ws.close(); } catch (_) {}
+        return;
+      }
       streamWS = ws;
     } catch (_) {}
   }

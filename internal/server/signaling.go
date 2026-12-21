@@ -779,16 +779,20 @@ func (s *Server) cleanupClient(client *wsClient, immediate bool) {
 		}
 		return
 	}
-	if role == protocol.RoleHost {
+	if role == protocol.RoleHost && s.lobby.IsMemberDisconnectedAtGen(roomCode, roomID, peerID, gen) {
 		s.onRoomHostOffline(roomCode, roomID)
 	}
-	if shelfEvt, changed := s.lobby.MarkShelfOwnerOnline(roomCode, peerID, false); changed {
-		s.broadcastShelfSync(roomCode, roomID, shelfEvt)
+	if s.lobby.IsMemberDisconnectedAtGen(roomCode, roomID, peerID, gen) {
+		if shelfEvt, changed := s.lobby.MarkShelfOwnerOnline(roomCode, peerID, false); changed {
+			s.broadcastShelfSync(roomCode, roomID, shelfEvt)
+		}
 	}
 	// Immediately migrate any Depth-2 children if a Depth-1 relay subscriber drops;
 	// keep broadcaster lock during reconnect grace until permanent leave expires.
-	if streamEvt, changed := s.lobby.HandleStreamPeerUnavailable(roomCode, peerID, false); changed {
-		s.broadcastStreamSync(roomCode, roomID, streamEvt)
+	if s.lobby.IsMemberDisconnectedAtGen(roomCode, roomID, peerID, gen) {
+		if streamEvt, changed := s.lobby.HandleStreamPeerUnavailable(roomCode, peerID, false); changed {
+			s.broadcastStreamSync(roomCode, roomID, streamEvt)
+		}
 	}
 	s.broadcastRoster(roomCode, roomID, 0)
 

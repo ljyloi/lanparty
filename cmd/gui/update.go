@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -39,7 +40,15 @@ var (
 	latestReleaseAPIURL      = "https://api.github.com/repos/ljyloi/lanparty/releases/latest"
 	releaseDownloadBaseURL   = defaultReleaseDownloadBase
 	updateHTTPClient         = &http.Client{Timeout: 4 * time.Second}
-	updateDownloadHTTPClient = &http.Client{Timeout: 180 * time.Second}
+	updateDownloadHTTPClient = &http.Client{
+		Timeout: 180 * time.Second,
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 15 * time.Second,
+		},
+	}
 )
 
 type UpdateInfo struct {
@@ -280,6 +289,22 @@ func (a *App) DownloadAndApplyUpdate(preferMirror bool) (UpdateApplyResult, erro
 	}
 	targetFile := filepath.Join(stageDir, info.AssetName)
 
+	// Promote the source that succeeded for SHA256SUMS.txt so asset download doesn't stall on a dead upstream first.
+	if sumSource != "" && len(sources) > 1 && sources[0].name != sumSource {
+		promoted := make([]updateSource, 0, len(sources))
+		for _, s := range sources {
+			if s.name == sumSource {
+				promoted = append(promoted, s)
+			}
+		}
+		for _, s := range sources {
+			if s.name != sumSource {
+				promoted = append(promoted, s)
+			}
+		}
+		sources = promoted
+	}
+
 	gotSHA, dlSource, err := downloadAssetWithProgress(context.Background(), sources, info.AssetName, targetFile, func(done, total int64, srcName string) {
 		pct := 10
 		if total > 0 {
@@ -329,6 +354,7 @@ func (a *App) DownloadAndApplyUpdate(preferMirror bool) (UpdateApplyResult, erro
 	})
 	res, err := a.applyVerifiedUpdate(info.LatestVersion, info.AssetName, targetFile, stageDir)
 	if err != nil {
+		_ = os.RemoveAll(stageDir)
 		emitProg(UpdateProgressEvent{Phase: "error", Error: err.Error(), Message: "应用更新失败"})
 		return UpdateApplyResult{}, err
 	}
@@ -732,10 +758,11 @@ func trimReleaseBody(body string) string {
 }
 
 // isNewerVersion returns true when both current and latest parse as vMAJOR.MINOR.PATCH
-// and latest is strictly greater than current. Non-release builds like "dev" return false.
+// and latest is strictly greater than current (including prerelease -> stable upgrades).
+// Non-release builds like "dev" return false.
 func isNewerVersion(current, latest string) bool {
-	cMaj, cMin, cPat, okC := parseSemver(current)
-	lMaj, lMin, lPat, okL := parseSemver(latest)
+	cMaj, cMin, cPat, cPre, okC := parseSemver(current)
+	lMaj, lMin, lPat, lPre, okL := parseSemver(latest)
 	if !okC || !okL {
 		return false
 	}
@@ -745,35 +772,42 @@ func isNewerVersion(current, latest string) bool {
 	if lMin != cMin {
 		return lMin > cMin
 	}
-	return lPat > cPat
+	if lPat != cPat {
+		return lPat > cPat
+	}
+	return cPre && !lPre
 }
 
-func parseSemver(v string) (major, minor, patch int, ok bool) {
+func parseSemver(v string) (major, minor, patch int, hasPrerelease bool, ok bool) {
 	v = strings.TrimSpace(strings.TrimPrefix(strings.ToLower(v), "v"))
 	if v == "" || v == "dev" {
-		return 0, 0, 0, false
+		return 0, 0, 0, false, false
 	}
-	if idx := strings.IndexAny(v, "-+"); idx >= 0 {
+	if idx := strings.IndexByte(v, '+'); idx >= 0 {
+		v = v[:idx]
+	}
+	if idx := strings.IndexByte(v, '-'); idx >= 0 {
+		hasPrerelease = true
 		v = v[:idx]
 	}
 	parts := strings.Split(v, ".")
 	if len(parts) < 2 || len(parts) > 3 {
-		return 0, 0, 0, false
+		return 0, 0, 0, false, false
 	}
 	var err error
 	major, err = strconv.Atoi(parts[0])
 	if err != nil || major < 0 {
-		return 0, 0, 0, false
+		return 0, 0, 0, false, false
 	}
 	minor, err = strconv.Atoi(parts[1])
 	if err != nil || minor < 0 {
-		return 0, 0, 0, false
+		return 0, 0, 0, false, false
 	}
 	if len(parts) == 3 {
 		patch, err = strconv.Atoi(parts[2])
 		if err != nil || patch < 0 {
-			return 0, 0, 0, false
+			return 0, 0, 0, false, false
 		}
 	}
-	return major, minor, patch, true
+	return major, minor, patch, hasPrerelease, true
 }

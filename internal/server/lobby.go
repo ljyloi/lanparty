@@ -450,6 +450,43 @@ func (l *Lobby) MarkDisconnectedForConn(roomCode string, peerID, connID uint64) 
 	return member.DisconnectGen, true
 }
 
+// IsMemberDisconnectedAtGen reports whether peerID in (roomCode, roomID) is still disconnected
+// with the exact expectedGen (preventing a stale disconnect goroutine from clobbering a resumed peer).
+func (l *Lobby) IsMemberDisconnectedAtGen(roomCode string, roomID, peerID, expectedGen uint64) bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	room, exists := l.rooms[roomCode]
+	if !exists || (roomID != 0 && room.ID != roomID) {
+		return false
+	}
+	m, ok := room.Members[peerID]
+	if !ok {
+		return false
+	}
+	return m.Disconnected && m.DisconnectGen == expectedGen
+}
+
+// IsHostConnectedOtherConn reports whether the room's host is currently connected on a
+// different WebSocket connection than excludeConnID (preventing a stale disconnect from
+// clobbering a host that has already resumed on a newer connection).
+func (l *Lobby) IsHostConnectedOtherConn(roomCode string, roomID, excludeConnID uint64) bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	room, exists := l.rooms[roomCode]
+	if !exists || (roomID != 0 && room.ID != roomID) {
+		return false
+	}
+	for _, m := range room.Members {
+		if m.Role == protocol.RoleHost {
+			if m.Disconnected {
+				return false
+			}
+			return excludeConnID == 0 || m.ConnID != excludeConnID
+		}
+	}
+	return false
+}
+
 // ExpireDisconnected removes a member only if they are still disconnected with the matching generation.
 func (l *Lobby) ExpireDisconnected(roomCode string, peerID uint64, expectedGen uint64) (left *Member, roomClosed bool) {
 	left, _, roomClosed = l.ExpireDisconnectedDetailed(roomCode, peerID, expectedGen)

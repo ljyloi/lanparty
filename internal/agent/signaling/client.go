@@ -75,10 +75,12 @@ type EventHandlers struct {
 
 // Client manages the WebSocket signaling session between an Agent and the public server.
 type Client struct {
-	conn    *websocket.Conn
-	writeMu sync.Mutex
-	closed  chan struct{}
-	once    sync.Once
+	conn        *websocket.Conn
+	writeMu     sync.Mutex
+	pendingMu   sync.Mutex
+	pendingEnvs []protocol.Envelope
+	closed      chan struct{}
+	once        sync.Once
 }
 
 // Dial connects to the signaling endpoint. Plaintext WebSockets are for local development only.
@@ -279,6 +281,14 @@ func awaitReply[T any](ctx context.Context, c *Client, want protocol.MessageType
 				Code:    ep.Code,
 				Message: ep.Message,
 			}
+		default:
+			// Buffer early asynchronous push frames (e.g. MsgVoiceKeyDistribute, MsgPunchStart)
+			// so RunLoop dispatches them immediately instead of silently dropping them.
+			c.pendingMu.Lock()
+			if len(c.pendingEnvs) < 64 {
+				c.pendingEnvs = append(c.pendingEnvs, env)
+			}
+			c.pendingMu.Unlock()
 		}
 	}
 }
@@ -326,6 +336,15 @@ func (c *Client) RunLoop(ctx context.Context, h EventHandlers) error {
 		}
 	}()
 
+	// Drain any asynchronous server events buffered during pre-loop handshake (awaitReply).
+	c.pendingMu.Lock()
+	queued := c.pendingEnvs
+	c.pendingEnvs = nil
+	c.pendingMu.Unlock()
+	for _, env := range queued {
+		dispatchEnvelope(env, h)
+	}
+
 	for {
 		_, raw, err := c.conn.ReadMessage()
 		if err != nil {
@@ -341,150 +360,154 @@ func (c *Client) RunLoop(ctx context.Context, h EventHandlers) error {
 			continue
 		}
 
-		switch env.Type {
-		case protocol.MsgPeerSync:
-			if h.OnPeerSync != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.PeerSyncEvent](env); err == nil {
-					h.OnPeerSync(evt)
-				}
+		dispatchEnvelope(env, h)
+	}
+}
+
+func dispatchEnvelope(env protocol.Envelope, h EventHandlers) {
+	switch env.Type {
+	case protocol.MsgPeerSync:
+		if h.OnPeerSync != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.PeerSyncEvent](env); err == nil {
+				h.OnPeerSync(evt)
 			}
-		case protocol.MsgPeerLeft:
-			if h.OnPeerLeft != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.PeerLeftEvent](env); err == nil {
-					h.OnPeerLeft(evt)
-				}
+		}
+	case protocol.MsgPeerLeft:
+		if h.OnPeerLeft != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.PeerLeftEvent](env); err == nil {
+				h.OnPeerLeft(evt)
 			}
-		case protocol.MsgRoomRoster:
-			if h.OnRoomRoster != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.RoomRosterEvent](env); err == nil {
-					h.OnRoomRoster(evt)
-				}
+		}
+	case protocol.MsgRoomRoster:
+		if h.OnRoomRoster != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.RoomRosterEvent](env); err == nil {
+				h.OnRoomRoster(evt)
 			}
-		case protocol.MsgPunchStart:
-			if h.OnPunchStart != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.PunchStartEvent](env); err == nil {
-					h.OnPunchStart(evt)
-				}
+		}
+	case protocol.MsgPunchStart:
+		if h.OnPunchStart != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.PunchStartEvent](env); err == nil {
+				h.OnPunchStart(evt)
 			}
-		case protocol.MsgError:
-			if h.OnError != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.ErrorPayload](env); err == nil {
-					h.OnError(evt)
-				}
+		}
+	case protocol.MsgError:
+		if h.OnError != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.ErrorPayload](env); err == nil {
+				h.OnError(evt)
 			}
-		case protocol.MsgShortcutSync:
-			if h.OnShortcutSync != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.ShortcutSyncEvent](env); err == nil {
-					h.OnShortcutSync(evt)
-				}
+		}
+	case protocol.MsgShortcutSync:
+		if h.OnShortcutSync != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.ShortcutSyncEvent](env); err == nil {
+				h.OnShortcutSync(evt)
 			}
-		case protocol.MsgShortcutTeardown:
-			if h.OnShortcutTeardown != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.ShortcutTeardown](env); err == nil {
-					h.OnShortcutTeardown(evt)
-				}
+		}
+	case protocol.MsgShortcutTeardown:
+		if h.OnShortcutTeardown != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.ShortcutTeardown](env); err == nil {
+				h.OnShortcutTeardown(evt)
 			}
-		case protocol.MsgTransferOffer:
-			if h.OnTransferOffer != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.TransferOffer](env); err == nil {
-					h.OnTransferOffer(evt)
-				}
+		}
+	case protocol.MsgTransferOffer:
+		if h.OnTransferOffer != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.TransferOffer](env); err == nil {
+				h.OnTransferOffer(evt)
 			}
-		case protocol.MsgTransferAccept:
-			if h.OnTransferAccept != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.TransferAccept](env); err == nil {
-					h.OnTransferAccept(evt)
-				}
+		}
+	case protocol.MsgTransferAccept:
+		if h.OnTransferAccept != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.TransferAccept](env); err == nil {
+				h.OnTransferAccept(evt)
 			}
-		case protocol.MsgTransferReject:
-			if h.OnTransferReject != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.TransferReject](env); err == nil {
-					h.OnTransferReject(evt)
-				}
+		}
+	case protocol.MsgTransferReject:
+		if h.OnTransferReject != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.TransferReject](env); err == nil {
+				h.OnTransferReject(evt)
 			}
-		case protocol.MsgTransferReady:
-			if h.OnTransferReady != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.TransferReady](env); err == nil {
-					h.OnTransferReady(evt)
-				}
+		}
+	case protocol.MsgTransferReady:
+		if h.OnTransferReady != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.TransferReady](env); err == nil {
+				h.OnTransferReady(evt)
 			}
-		case protocol.MsgTransferCancel:
-			if h.OnTransferCancel != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.TransferCancel](env); err == nil {
-					h.OnTransferCancel(evt)
-				}
+		}
+	case protocol.MsgTransferCancel:
+		if h.OnTransferCancel != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.TransferCancel](env); err == nil {
+				h.OnTransferCancel(evt)
 			}
-		case protocol.MsgTransferDone:
-			if h.OnTransferDone != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.TransferDone](env); err == nil {
-					h.OnTransferDone(evt)
-				}
+		}
+	case protocol.MsgTransferDone:
+		if h.OnTransferDone != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.TransferDone](env); err == nil {
+				h.OnTransferDone(evt)
 			}
-		case protocol.MsgShelfSync:
-			if h.OnShelfSync != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.ShelfSyncEvent](env); err == nil {
-					h.OnShelfSync(evt)
-				}
+		}
+	case protocol.MsgShelfSync:
+		if h.OnShelfSync != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.ShelfSyncEvent](env); err == nil {
+				h.OnShelfSync(evt)
 			}
-		case protocol.MsgShelfPullRequest:
-			if h.OnShelfPullRequest != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.ShelfPullRequest](env); err == nil {
-					h.OnShelfPullRequest(evt)
-				}
+		}
+	case protocol.MsgShelfPullRequest:
+		if h.OnShelfPullRequest != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.ShelfPullRequest](env); err == nil {
+				h.OnShelfPullRequest(evt)
 			}
-		case protocol.MsgShelfPullGrant:
-			if h.OnShelfPullGrant != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.ShelfPullGrant](env); err == nil {
-					h.OnShelfPullGrant(evt)
-				}
+		}
+	case protocol.MsgShelfPullGrant:
+		if h.OnShelfPullGrant != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.ShelfPullGrant](env); err == nil {
+				h.OnShelfPullGrant(evt)
 			}
-		case protocol.MsgShelfPullDeny:
-			if h.OnShelfPullDeny != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.ShelfPullDeny](env); err == nil {
-					h.OnShelfPullDeny(evt)
-				}
+		}
+	case protocol.MsgShelfPullDeny:
+		if h.OnShelfPullDeny != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.ShelfPullDeny](env); err == nil {
+				h.OnShelfPullDeny(evt)
 			}
-		case protocol.MsgVoiceJoined:
-			if h.OnVoiceJoined != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](env); err == nil {
-					h.OnVoiceJoined(evt)
-				}
+		}
+	case protocol.MsgVoiceJoined:
+		if h.OnVoiceJoined != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](env); err == nil {
+				h.OnVoiceJoined(evt)
 			}
-		case protocol.MsgVoiceRoster:
-			if h.OnVoiceRoster != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.VoiceRosterEvent](env); err == nil {
-					h.OnVoiceRoster(evt)
-				}
+		}
+	case protocol.MsgVoiceRoster:
+		if h.OnVoiceRoster != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.VoiceRosterEvent](env); err == nil {
+				h.OnVoiceRoster(evt)
 			}
-		case protocol.MsgVoiceRouteUpdate:
-			if h.OnVoiceRouteUpdate != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.VoiceRouteUpdate](env); err == nil {
-					h.OnVoiceRouteUpdate(evt)
-				}
+		}
+	case protocol.MsgVoiceRouteUpdate:
+		if h.OnVoiceRouteUpdate != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.VoiceRouteUpdate](env); err == nil {
+				h.OnVoiceRouteUpdate(evt)
 			}
-		case protocol.MsgVoiceKeyDistribute:
-			if h.OnVoiceKeyDistribute != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.VoiceKeyDistribute](env); err == nil {
-					h.OnVoiceKeyDistribute(evt)
-				}
+		}
+	case protocol.MsgVoiceKeyDistribute:
+		if h.OnVoiceKeyDistribute != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.VoiceKeyDistribute](env); err == nil {
+				h.OnVoiceKeyDistribute(evt)
 			}
-		case protocol.MsgVoiceChannelList:
-			if h.OnVoiceChannelList != nil {
-				if list, err := protocol.UnmarshalPayload[[]protocol.VoiceChannelSummary](env); err == nil {
-					h.OnVoiceChannelList(list)
-				}
+		}
+	case protocol.MsgVoiceChannelList:
+		if h.OnVoiceChannelList != nil {
+			if list, err := protocol.UnmarshalPayload[[]protocol.VoiceChannelSummary](env); err == nil {
+				h.OnVoiceChannelList(list)
 			}
-		case protocol.MsgStreamSync:
-			if h.OnStreamSync != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.StreamSyncEvent](env); err == nil {
-					h.OnStreamSync(evt)
-				}
+		}
+	case protocol.MsgStreamSync:
+		if h.OnStreamSync != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.StreamSyncEvent](env); err == nil {
+				h.OnStreamSync(evt)
 			}
-		case protocol.MsgStreamTopology:
-			if h.OnStreamTopology != nil {
-				if evt, err := protocol.UnmarshalPayload[protocol.StreamTopologyEvent](env); err == nil {
-					h.OnStreamTopology(evt)
-				}
+		}
+	case protocol.MsgStreamTopology:
+		if h.OnStreamTopology != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.StreamTopologyEvent](env); err == nil {
+				h.OnStreamTopology(evt)
 			}
 		}
 	}

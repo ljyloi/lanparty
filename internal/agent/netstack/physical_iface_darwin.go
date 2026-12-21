@@ -55,3 +55,8 @@ func bindUDPSocketToInterfaceV6(conn *net.UDPConn, ifIndex uint32) error {
 	}
 	return setErr
 }
+
+func bindUDPSocketMulticastInterfaceV4(_ *net.UDPConn, _ uint32) error {
+	// IP_BOUND_IF already covers multicast egress on macOS.
+	return nil
+}

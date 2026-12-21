@@ -35,6 +35,7 @@ type App struct {
 	ctx                    context.Context
 	runCtx                 context.Context
 	mu                     sync.Mutex
+	sessionGen             uint64
 	cancel                 context.CancelFunc
 	done                   chan struct{}
 	bind                   *netstack.MagicBind
@@ -233,6 +234,13 @@ func (a *App) startup(ctx context.Context) {
 				OnQuit:       a.ForceQuit,
 			}, a.currentTrayState())
 			a.emit("app:tray-state", map[string]bool{"available": avail})
+			a.mu.Lock()
+			startedHidden := a.startMinimized
+			a.mu.Unlock()
+			if startedHidden && !avail {
+				a.ShowWindow()
+				wailsruntime.WindowMinimise(ctx)
+			}
 		}
 	}
 }
@@ -373,6 +381,7 @@ func (a *App) beforeClose(ctx context.Context) (prevent bool) {
 		return false
 	}
 	if ctx != nil {
+		a.ShowWindow()
 		wailsruntime.EventsEmit(ctx, "app:confirm-close", map[string]any{
 			"room_code":        roomCode,
 			"role":             role,
@@ -782,6 +791,8 @@ func (a *App) StartAgent(req ConnectRequest) error {
 	a.shelfHostOnly = false
 	a.localPeerID = 0
 	a.localRole = cfg.Role
+	a.sessionGen++
+	myGen := a.sessionGen
 	a.roster = nil
 	a.prevStats = nil
 	done := a.done
@@ -872,24 +883,20 @@ func (a *App) StartAgent(req ConnectRequest) error {
 				a.emit("transfer:list", a.ActiveTransfers())
 			},
 			func(offer protocol.TransferOffer) {
-				a.emit("transfer:offer", offer)
+				a.emit("transfer:offer", toTransferOfferView(offer))
 				a.emit("transfer:offers", a.PendingTransferOffers())
 			},
 			func(evt protocol.ShelfSyncEvent) {
 				a.mu.Lock()
 				a.shelfHostOnly = evt.HostOnly
 				a.mu.Unlock()
-				items := evt.Items
-				if items == nil {
-					items = []protocol.ShelfItem{}
-				}
 				a.emit("shelf:sync", ShelfStateView{
 					HostOnly: evt.HostOnly,
-					Items:    items,
+					Items:    toShelfItemViews(evt.Items),
 				})
 			},
 			func(req protocol.ShelfPullRequest) {
-				a.emit("shelf:pull-request", req)
+				a.emit("shelf:pull-request", toShelfPullRequestView(req))
 			},
 		),
 		agent.WithVoiceCallbacks(
@@ -993,39 +1000,49 @@ func (a *App) StartAgent(req ConnectRequest) error {
 		close(telemetryDone)
 		<-telemetryExit
 
-		a.mu.Lock()
-		a.runCtx = nil
-		a.cancel = nil
-		a.done = nil
-		a.bind = nil
-		a.engine = nil
-		a.agentSig = nil
-		a.shortcutMgr = nil
-		a.transferMgr = nil
-		a.streamEng = nil
-		a.shelfHostOnly = false
-		a.localPeerID = 0
-		a.roster = nil
-		a.prevStats = nil
-		a.status.Running = false
-		a.status.InviteCode = ""
-		a.status.SignalingState = "disconnected"
-		if runErr != nil && !errors.Is(runErr, context.Canceled) {
-			a.status.LastError = runErr.Error()
-			a.status.Message = "连接已退出"
-		} else {
-			a.status.Message = "已断开"
-		}
-		status := a.status
-		a.mu.Unlock()
-
-		// Cleanly tear down any in-room voice session that was NOT handed off to standalone survival.
+		// Cleanly tear down any in-room voice session that was NOT handed off to standalone survival
+		// BEFORE releasing a.cancel/a.done so a newly started room cannot race with exit cleanup.
 		if a.voice != nil && a.voice.shouldLeaveOnRoomExit() {
 			_ = a.LeaveVoiceChannel()
 		}
 
+		a.mu.Lock()
+		isCurrent := a.sessionGen == myGen
+		var status SessionStatus
+		if isCurrent {
+			a.runCtx = nil
+			a.cancel = nil
+			a.done = nil
+			a.bind = nil
+			a.engine = nil
+			a.agentSig = nil
+			a.shortcutMgr = nil
+			a.transferMgr = nil
+			a.streamEng = nil
+			a.shelfHostOnly = false
+			a.localPeerID = 0
+			a.roster = nil
+			a.prevStats = nil
+			a.status = SessionStatus{
+				Running:        false,
+				SignalingState: "disconnected",
+			}
+			if runErr != nil && !errors.Is(runErr, context.Canceled) {
+				a.status.LastError = runErr.Error()
+				a.status.Message = "连接已退出"
+			} else {
+				a.status.Message = "已断开"
+			}
+			status = a.status
+		}
+		a.mu.Unlock()
+
+		if !isCurrent {
+			return
+		}
+
 		a.emit("agent:members", []MemberView{})
-		a.emit("shelf:sync", ShelfStateView{Items: []protocol.ShelfItem{}})
+		a.emit("shelf:sync", ShelfStateView{Items: []ShelfItemView{}})
 		a.emit("transfer:list", []transfer.TransferView{})
 		a.emit("shortcut:list", []ShortcutView{})
 		a.emit("stream:state", a.StreamState())
@@ -1053,6 +1070,38 @@ func (a *App) StopAgent() error {
 	cancel()
 	a.emit("agent:state", status)
 	return nil
+}
+
+// StopAgentAndWait stops the active room session and waits until teardown completes (up to 6s).
+func (a *App) StopAgentAndWait() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	return a.stopAgentAndWait(ctx)
+}
+
+func (a *App) stopAgentAndWait(ctx context.Context) error {
+	a.mu.Lock()
+	cancel := a.cancel
+	done := a.done
+	if cancel != nil {
+		a.status.Message = "正在断开"
+	}
+	status := a.status
+	a.mu.Unlock()
+	if cancel == nil {
+		return nil
+	}
+	cancel()
+	a.emit("agent:state", status)
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func buildMemberViews(

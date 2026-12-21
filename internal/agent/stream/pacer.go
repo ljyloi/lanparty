@@ -9,7 +9,7 @@ import (
 
 const (
 	defaultPacerInterval = 2 * time.Millisecond
-	defaultMaxQueueDepth = 256
+	defaultMaxQueueDepth = 1024
 	defaultCacheTTL      = 250 * time.Millisecond
 	defaultCacheSize     = 1024
 )
@@ -259,18 +259,23 @@ func (p *InterleavedPacer) FlushTick() int {
 		return 0
 	}
 
-	fanout := len(p.children)
+	fanout := 0
+	for _, cq := range p.children {
+		if !cq.child.Paused {
+			fanout++
+		}
+	}
 	if fanout < 1 {
 		fanout = 1
 	}
-	// Total bytes per tick across all children (with 1.15x pacing headroom for headers & retransmits).
+	// Total bytes per tick across non-paused children (with 1.15x pacing headroom for headers & retransmits).
 	totalBps := float64(p.targetKbps) * 1000.0 * float64(fanout) * 1.15
 	bytesPerTick := (totalBps / 8.0) * p.interval.Seconds()
-	if bytesPerTick < float64(MaxPacketSize) {
-		bytesPerTick = float64(MaxPacketSize)
-	}
 	p.tokens += bytesPerTick
 	maxBurst := float64(p.burstMaxByte)
+	if maxBurst < float64(MaxPacketSize) {
+		maxBurst = float64(MaxPacketSize)
+	}
 	if bytesPerTick*2 > maxBurst {
 		maxBurst = bytesPerTick * 2
 	}

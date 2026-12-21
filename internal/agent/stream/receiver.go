@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -58,6 +59,8 @@ type frameAssembler struct {
 	fragCnt     uint16
 	received    int
 	frags       [][]byte
+	completed   []byte
+	ready       bool
 	firstSeenAt time.Time
 }
 
@@ -200,7 +203,7 @@ func (r *FrameReceiver) OnPacket(hdr PacketHeader, payload []byte, now time.Time
 
 	r.packetsRecv.Add(1)
 
-	var completed *DecodedFrame
+	var delivered []DecodedFrame
 	var onFrame func(DecodedFrame)
 
 	r.mu.Lock()
@@ -251,12 +254,12 @@ func (r *FrameReceiver) OnPacket(hdr PacketHeader, payload []byte, now time.Time
 		r.frames[hdr.FrameID] = fa
 	}
 
-	if int(hdr.FragIdx) < len(fa.frags) && fa.frags[hdr.FragIdx] == nil {
+	if !fa.ready && int(hdr.FragIdx) < len(fa.frags) && fa.frags[hdr.FragIdx] == nil {
 		fa.frags[hdr.FragIdx] = append([]byte(nil), payload...)
 		fa.received++
 	}
 
-	if fa.received == int(fa.fragCnt) {
+	if !fa.ready && fa.received == int(fa.fragCnt) {
 		totalLen := 0
 		for _, f := range fa.frags {
 			totalLen += len(f)
@@ -265,32 +268,68 @@ func (r *FrameReceiver) OnPacket(hdr PacketHeader, payload []byte, now time.Time
 		for _, f := range fa.frags {
 			buf = append(buf, f...)
 		}
-		completed = &DecodedFrame{
+		fa.completed = buf
+		fa.frags = nil
+		fa.ready = true
+		delivered = r.drainReadyFramesLocked()
+		onFrame = r.onFrame
+	}
+	r.mu.Unlock()
+
+	for _, fr := range delivered {
+		r.framesDelivered.Add(1)
+		if onFrame != nil {
+			onFrame(fr)
+		}
+	}
+}
+
+// drainReadyFramesLocked delivers completed frames in ascending FrameID order without
+// skipping over an earlier incomplete frame that is still within the NACK recovery window.
+// A newly completed keyframe safely supersedes any older incomplete frames.
+func (r *FrameReceiver) drainReadyFramesLocked() []DecodedFrame {
+	if len(r.frames) == 0 {
+		return nil
+	}
+	var maxReadyKey uint32
+	for fid, fa := range r.frames {
+		if fa.ready && fa.isKeyframe && fid > maxReadyKey {
+			maxReadyKey = fid
+		}
+	}
+	if maxReadyKey != 0 {
+		for fid := range r.frames {
+			if fid < maxReadyKey {
+				delete(r.frames, fid)
+			}
+		}
+	}
+
+	ids := make([]uint32, 0, len(r.frames))
+	for fid := range r.frames {
+		ids = append(ids, fid)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
+	var delivered []DecodedFrame
+	for _, fid := range ids {
+		fa := r.frames[fid]
+		if !fa.ready {
+			// Hold subsequent completed delta frames until this earlier frame completes or expires.
+			break
+		}
+		delivered = append(delivered, DecodedFrame{
 			StreamID:    r.streamID,
 			FrameID:     fa.frameID,
 			Codec:       fa.codec,
 			IsKeyframe:  fa.isKeyframe,
 			TimestampUs: fa.timestampUs,
-			Payload:     buf,
-		}
+			Payload:     fa.completed,
+		})
 		r.lastDeliveredID = fa.frameID
-		delete(r.frames, fa.frameID)
-		// Drop any older incomplete frames once a newer frame is complete.
-		for fid := range r.frames {
-			if fid < fa.frameID {
-				delete(r.frames, fid)
-			}
-		}
-		onFrame = r.onFrame
+		delete(r.frames, fid)
 	}
-	r.mu.Unlock()
-
-	if completed != nil {
-		r.framesDelivered.Add(1)
-		if onFrame != nil {
-			onFrame(*completed)
-		}
-	}
+	return delivered
 }
 
 func (r *FrameReceiver) evictOldestFrameLocked() {
@@ -326,12 +365,15 @@ func (r *FrameReceiver) Tick(now time.Time) {
 		sendCtrl      func(PacketSubType, []byte)
 		onSilence     func(uint64)
 		onBreach      func(uint64, int)
+		onFrame       func(DecodedFrame)
+		delivered     []DecodedFrame
 	)
 
 	r.mu.Lock()
 	sendCtrl = r.sendControl
 	onSilence = r.onParentSilence
 	onBreach = r.onLatencyBreach
+	onFrame = r.onFrame
 
 	// 1. NACK & unrecoverable gap check.
 	for seq, pn := range r.missing {
@@ -351,12 +393,17 @@ func (r *FrameReceiver) Tick(now time.Time) {
 		}
 	}
 
-	// Expire stale incomplete frames (> 240ms) and trigger PLI.
+	// Expire stale incomplete frames (> 240ms), trigger PLI, and unblock any buffered newer frames.
+	expiredAny := false
 	for fid, fa := range r.frames {
-		if now.Sub(fa.firstSeenAt) >= defaultNACKMaxAge {
+		if !fa.ready && now.Sub(fa.firstSeenAt) >= defaultNACKMaxAge {
 			delete(r.frames, fid)
 			needPLI = true
+			expiredAny = true
 		}
+	}
+	if expiredAny {
+		delivered = r.drainReadyFramesLocked()
 	}
 
 	if needPLI {
@@ -431,6 +478,12 @@ func (r *FrameReceiver) Tick(now time.Time) {
 	localPeerID := r.localPeerID
 	r.mu.Unlock()
 
+	for _, fr := range delivered {
+		r.framesDelivered.Add(1)
+		if onFrame != nil {
+			onFrame(fr)
+		}
+	}
 	if len(nackSeqs) > 0 && sendCtrl != nil {
 		r.nacksSent.Add(uint64(len(nackSeqs)))
 		sendCtrl(PacketNACK, EncodeNACKPayload(NACKPayload{

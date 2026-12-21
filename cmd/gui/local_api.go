@@ -490,7 +490,9 @@ func (s *localAPIServer) handleLeaveRoom(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if s.app.Status().Running {
-		_ = s.app.StopAgent()
+		waitCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		_ = s.app.stopAgentAndWait(waitCtx)
 	}
 	writeLocalAPIJSON(w, http.StatusOK, s.buildStatusSnapshot())
 }
