@@ -238,6 +238,15 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
             <p><strong>房主：</strong>创建世界时把「隐私」选为「仅限本地局域网 (LAN)」，或启动独立服务端。</p>
             <p><strong>朋友：</strong>在「浏览游戏」勾选局域网查看，或按 <code>~</code> 打开控制台执行 <code>c_connect("10.10.0.1", 10999)</code>。</p>
           </div>
+
+          <div class="game-guide-card">
+            <div class="game-guide-head">
+              <h3>僵尸毁灭工程 (Project Zomboid)</h3>
+              <span class="tag v4">UDP 16261 / 16262</span>
+            </div>
+            <p><strong>房主：</strong>运行独立服务端目录下的 <code>StartServer64.bat</code>（不要从 Steam 界面点启动，以免与游戏本体冲突；<code>servertest.ini</code> 建议 <code>UPnP=false</code>、<code>PauseEmpty=true</code>；Build 42 服务端吃内存较大，同机双开建议 32 GB 内存并调整 <code>-Xmx</code>）。LANParty 会自动放行 <code>10.10.0.0/24</code> 虚拟网段入站（第三方防火墙仍需放行 UDP 16261/16262）。</p>
+            <p><strong>朋友：</strong>点「加入」→ IP 填 <code>10.10.0.1</code>、端口 <code>16261</code>，并<strong>取消勾选「使用 Steam 中继」</strong>。若 Steam 模式下出现卡 <code>Getting Server Info</code>（或腐竹同机连 <code>127.0.0.1</code> 卡住），可将 IP 填在 <code>Local IP</code> 栏，或全员加启动项 <code>-nosteam</code> 配合 <code>StartServer64_nosteam.bat</code> 走纯局域网直连。</p>
+          </div>
         </div>
       </section>
 
