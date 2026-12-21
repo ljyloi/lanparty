@@ -11,7 +11,7 @@ import (
 	"github.com/ljyloi/lanparty/pkg/protocol"
 )
 
-func TestParseFFmpegEncodersPriority(t *testing.T) {
+func TestParseFFmpegEncodersPriorityAndVerification(t *testing.T) {
 	sample := `
  Encoders:
  V..... libx264              libx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10
@@ -22,27 +22,30 @@ func TestParseFFmpegEncodersPriority(t *testing.T) {
  V....D hevc_nvenc           NVIDIA NVENC hevc encoder
  V....D av1_nvenc            NVIDIA NVENC av1 encoder
 `
-	// NVIDIA + DRI: NVENC wins per codec.
+	// NVIDIA + DRI: NVENC is first candidate per codec, with VA-API retained as secondary backend.
 	nvPlan := parseFFmpegEncoders(sample, "/dev/dri/renderD128", true)
-	if nvPlan.ByCodec[protocol.StreamCodecAV1].FFmpeg != "av1_nvenc" {
-		t.Fatalf("expected av1_nvenc, got %+v", nvPlan.ByCodec[protocol.StreamCodecAV1])
+	if len(nvPlan.ByCodec[protocol.StreamCodecAV1]) != 2 || nvPlan.ByCodec[protocol.StreamCodecAV1][0].FFmpeg != "av1_nvenc" || nvPlan.ByCodec[protocol.StreamCodecAV1][1].FFmpeg != "av1_vaapi" {
+		t.Fatalf("expected [av1_nvenc, av1_vaapi], got %+v", nvPlan.ByCodec[protocol.StreamCodecAV1])
 	}
-	if nvPlan.ByCodec[protocol.StreamCodecHEVC].FFmpeg != "hevc_nvenc" {
-		t.Fatalf("expected hevc_nvenc, got %+v", nvPlan.ByCodec[protocol.StreamCodecHEVC])
+	if nvPlan.ByCodec[protocol.StreamCodecHEVC][0].FFmpeg != "hevc_nvenc" {
+		t.Fatalf("expected hevc_nvenc first, got %+v", nvPlan.ByCodec[protocol.StreamCodecHEVC])
 	}
-	if nvPlan.ByCodec[protocol.StreamCodecH264].FFmpeg != "h264_nvenc" {
-		t.Fatalf("expected h264_nvenc, got %+v", nvPlan.ByCodec[protocol.StreamCodecH264])
+	if nvPlan.ByCodec[protocol.StreamCodecH264][0].FFmpeg != "h264_nvenc" {
+		t.Fatalf("expected h264_nvenc first, got %+v", nvPlan.ByCodec[protocol.StreamCodecH264])
 	}
 	if !strings.Contains(nvPlan.Label, "NVENC") {
 		t.Fatalf("expected NVENC label, got %q", nvPlan.Label)
 	}
 
-	// AMD/Intel DRI only: VA-API wins per codec.
-	vaPlan := parseFFmpegEncoders(sample, "/dev/dri/renderD128", false)
-	if vaPlan.ByCodec[protocol.StreamCodecAV1].FFmpeg != "av1_vaapi" ||
-		vaPlan.ByCodec[protocol.StreamCodecHEVC].FFmpeg != "hevc_vaapi" ||
-		vaPlan.ByCodec[protocol.StreamCodecH264].FFmpeg != "h264_vaapi" {
-		t.Fatalf("expected VA-API encoders, got %+v", vaPlan.ByCodec)
+	// Simulate RTX 30xx where av1_nvenc/av1_vaapi fail real 1-frame probe while hevc_nvenc & h264_nvenc pass.
+	verified := verifyLinuxEncoderPlan(nvPlan, func(_, _ string, ch linuxEncoderChoice) bool {
+		return ch.FFmpeg == "hevc_nvenc" || ch.FFmpeg == "h264_nvenc"
+	})
+	if len(verified.Order) != 2 || verified.Order[0] != protocol.StreamCodecHEVC || verified.Order[1] != protocol.StreamCodecH264 {
+		t.Fatalf("expected verified order [hevc, h264] with AV1 filtered out, got %v", verified.Order)
+	}
+	if strings.Contains(verified.Label, "AV1") {
+		t.Fatalf("verified label must not advertise failed AV1: %q", verified.Label)
 	}
 
 	// Headless / no GPU devices: falls back to bounded libx264 software H.264.
@@ -50,7 +53,7 @@ func TestParseFFmpegEncodersPriority(t *testing.T) {
 	if len(swPlan.Order) != 1 || swPlan.Order[0] != protocol.StreamCodecH264 {
 		t.Fatalf("expected only H264 software fallback, got %v", swPlan.Order)
 	}
-	if swPlan.ByCodec[protocol.StreamCodecH264].FFmpeg != "libx264" || swPlan.ByCodec[protocol.StreamCodecH264].IsHW {
+	if swPlan.ByCodec[protocol.StreamCodecH264][0].FFmpeg != "libx264" || swPlan.ByCodec[protocol.StreamCodecH264][0].IsHW {
 		t.Fatalf("expected libx264 non-HW fallback, got %+v", swPlan.ByCodec[protocol.StreamCodecH264])
 	}
 }
@@ -76,13 +79,17 @@ DP-2 disconnected (normal left inverted right x axis y axis)
 0x04000002  0 99999  0 0 1280 720  lanparty.LANParty linux-box LANParty
 0x04000003 -1 11111  0 0 1920 40   panel.Panel       linux-box Top Bar
 0x04000004  0 22222  0 0 100  80   tiny.Tiny         linux-box Tiny Popup
+0x04000005  0 33333  0 0 1920 1080 steam app.Proton Game linux-box Project Zomboid
 `
-	wins := parseWmctrlWindows(wmctrlOut, 99999)
-	if len(wins) != 1 {
-		t.Fatalf("expected 1 filtered window, got %d: %+v", len(wins), wins)
+	wins := parseWmctrlWindowsWithHost(wmctrlOut, 99999, "linux-box")
+	if len(wins) != 2 {
+		t.Fatalf("expected 2 filtered windows, got %d: %+v", len(wins), wins)
 	}
 	if wins[0].ID != "x11:window:0x04000001" || wins[0].PID != 12345 || wins[0].ProcessName != "Factorio" || wins[0].Title != "Factorio 2.0 - Nauvis" {
-		t.Fatalf("unexpected parsed window: %+v", wins[0])
+		t.Fatalf("unexpected parsed window 0: %+v", wins[0])
+	}
+	if wins[1].ID != "x11:window:0x04000005" || wins[1].Title != "Project Zomboid" {
+		t.Fatalf("expected space-in-WM_CLASS window title 'Project Zomboid', got %+v", wins[1])
 	}
 }
 
@@ -91,7 +98,7 @@ func TestBuildLinuxFFmpegArgs(t *testing.T) {
 		Display:     ":1",
 		SourceID:    "x11:monitor:DP-1:0,0,2560x1440",
 		DRIDevice:   "/dev/dri/renderD128",
-		Choice:      linuxEncoderChoice{Codec: protocol.StreamCodecHEVC, FFmpeg: "hevc_vaapi", Backend: linuxBackendVAAPI, IsHW: true},
+		Choice:      linuxEncoderChoice{Codec: protocol.StreamCodecH264, FFmpeg: "h264_vaapi", Backend: linuxBackendVAAPI, IsHW: true},
 		Width:       1920,
 		Height:      1080,
 		FPS:         60,
@@ -101,10 +108,13 @@ func TestBuildLinuxFFmpegArgs(t *testing.T) {
 		t.Fatalf("buildLinuxFFmpegArgs failed: %v", err)
 	}
 	joined := strings.Join(args, " ")
-	for _, want := range []string{"-vaapi_device /dev/dri/renderD128", "-video_size 2560x1440", "-i :1+0,0", "-c:v hevc_vaapi", "-bf 0", "-g 60", "-f hevc pipe:1"} {
+	for _, want := range []string{"-vaapi_device /dev/dri/renderD128", "-video_size 2560x1440", "-i :1+0,0", "-c:v h264_vaapi", "-profile:v main", "-bf 0", "-g 60", "-f h264 pipe:1"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing %q in ffmpeg args: %s", want, joined)
 		}
+	}
+	if strings.Contains(joined, "-rc_mode") {
+		t.Fatalf("VA-API must not force -rc_mode CBR: %s", joined)
 	}
 
 	av1Args, err := buildLinuxFFmpegArgs(linuxFFmpegConfig{
@@ -142,21 +152,29 @@ func TestBuildLinuxFFmpegArgs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildLinuxFFmpegArgs QSV failed: %v", err)
 	}
-	if !strings.Contains(strings.Join(qsvArgs, " "), "-qsv_device /dev/dri/renderD128") {
-		t.Fatalf("expected -qsv_device in QSV args: %v", qsvArgs)
+	qsvJoined := strings.Join(qsvArgs, " ")
+	if !strings.Contains(qsvJoined, "-qsv_device /dev/dri/renderD128") || !strings.Contains(qsvJoined, "-profile:v main") {
+		t.Fatalf("unexpected QSV args: %s", qsvJoined)
+	}
+	if strings.Contains(qsvJoined, "-low_power") {
+		t.Fatalf("QSV must not hardcode -low_power 1 (breaks Intel Gen9-11 without HuC): %s", qsvJoined)
 	}
 }
 
-func TestLinuxPerEncoderDemotionAndAudioMonitorSafety(t *testing.T) {
+func TestLinuxSafeCodecDemotionX11DetectionAndAudioFallback(t *testing.T) {
 	sample := `
  V..... libx264              H.264
+ V....D h264_vaapi           VAAPI H.264
  V....D h264_nvenc           NVENC H.264
  V....D hevc_nvenc           NVENC HEVC
  V....D av1_nvenc            NVENC AV1
+ V....D av1_vaapi            VAAPI AV1
 `
-	plan := parseFFmpegEncoders(sample, "", true)
+	plan := parseFFmpegEncoders(sample, "/dev/dri/renderD128", true)
 	src := newLinuxVideoSource(plan, "x11:screen:0", "monitor", "test", protocol.StreamCodecAV1, ABRTarget{Width: 1280, Height: 720, FPS: 30, BitrateKbps: 2500})
 
+	// Multi-backend demotion for AV1 must try av1_nvenc -> av1_vaapi, then safely fall back to H.264
+	// (NEVER silently jump to HEVC which non-HEVC viewers cannot decode!).
 	failed := map[string]bool{}
 	ch, ok := src.resolveChoice(protocol.StreamCodecAV1, failed)
 	if !ok || ch.FFmpeg != "av1_nvenc" {
@@ -164,29 +182,43 @@ func TestLinuxPerEncoderDemotionAndAudioMonitorSafety(t *testing.T) {
 	}
 	failed["av1_nvenc"] = true
 	ch, ok = src.resolveChoice(protocol.StreamCodecAV1, failed)
-	if !ok || ch.FFmpeg != "hevc_nvenc" {
-		t.Fatalf("expected demotion to hevc_nvenc, got %+v", ch)
+	if !ok || ch.FFmpeg != "av1_vaapi" {
+		t.Fatalf("expected secondary AV1 backend av1_vaapi, got %+v", ch)
 	}
-	failed["hevc_nvenc"] = true
+	failed["av1_vaapi"] = true
 	ch, ok = src.resolveChoice(protocol.StreamCodecAV1, failed)
-	if !ok || ch.FFmpeg != "h264_nvenc" {
-		t.Fatalf("expected demotion to h264_nvenc, got %+v", ch)
+	if !ok || ch.Codec != protocol.StreamCodecH264 || ch.FFmpeg != "h264_nvenc" {
+		t.Fatalf("expected safe demotion from AV1 directly to H.264 (h264_nvenc), got %+v", ch)
 	}
 	failed["h264_nvenc"] = true
+	ch, ok = src.resolveChoice(protocol.StreamCodecAV1, failed)
+	if !ok || ch.FFmpeg != "h264_vaapi" {
+		t.Fatalf("expected secondary H.264 backend h264_vaapi, got %+v", ch)
+	}
+	failed["h264_vaapi"] = true
 	ch, ok = src.resolveChoice(protocol.StreamCodecAV1, failed)
 	if !ok || ch.FFmpeg != "libx264" {
 		t.Fatalf("expected final demotion to libx264, got %+v", ch)
 	}
 
-	// Audio safety: parec without .monitor must refuse to capture mic; pw-record must pass sink monitor flag.
+	// Transient X11 capture error classification must not blacklist GPU encoders.
+	if !isTransientX11CaptureError("[x11grab @ 0x1] XGetImage failed: BadMatch") {
+		t.Fatal("expected BadMatch x11grab error to be classified as transient capture error")
+	}
+	if isTransientX11CaptureError("[av1_nvenc @ 0x1] Hardware does not support encoding at specified profile") {
+		t.Fatal("encoder profile error must not be classified as transient X11 capture error")
+	}
+
+	// Audio safety: parec without .monitor falls back to pw-record (sink monitor) and never records mic.
 	if _, ok := buildLinuxAudioArgs("/usr/bin/parec", ""); ok {
 		t.Fatal("parec without monitor device must be refused to avoid microphone capture")
 	}
-	if args, ok := buildLinuxAudioArgs("/usr/bin/parec", "alsa_output.0.monitor"); !ok || !strings.Contains(strings.Join(args, " "), "--device=alsa_output.0.monitor") {
-		t.Fatalf("unexpected parec args: ok=%v args=%v", ok, args)
+	tool, args, ok := selectLinuxAudioCommand("/usr/bin/parec", "/usr/bin/pw-record", "")
+	if !ok || tool != "/usr/bin/pw-record" || !strings.Contains(strings.Join(args, " "), "stream.capture.sink=true") {
+		t.Fatalf("expected automatic fallback to pw-record sink capture, got ok=%v tool=%q args=%v", ok, tool, args)
 	}
-	if args, ok := buildLinuxAudioArgs("/usr/bin/pw-record", ""); !ok || !strings.Contains(strings.Join(args, " "), "stream.capture.sink=true") {
-		t.Fatalf("expected pw-record sink capture property, got ok=%v args=%v", ok, args)
+	if sink := parsePactlDefaultSinkFromInfo("Server Name: pulseaudio\nDefault Sink: alsa_output.pci.analog-stereo\n"); sink != "alsa_output.pci.analog-stereo" {
+		t.Fatalf("unexpected parsed Default Sink from pactl info: %q", sink)
 	}
 }
 

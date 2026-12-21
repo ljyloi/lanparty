@@ -196,7 +196,7 @@ LANParty 内置两种房间内文件/游戏互传方式，**所有数据均在�
 | **Windows** | 推流 + 观看 | 纯 Go DXGI / PrintWindow + Media Foundation **AV1 / HEVC / H.264** 硬编 | **WASAPI 单进程防回声抓音**（仅抓选中游戏窗口声音，隔绝房内队友语音回声） |
 | **macOS** | 推流 + 观看 | macOS 12.3+ ScreenCaptureKit 零拷贝采集 + Apple VideoToolbox **HEVC / H.264** 硬编 | macOS 13.0+ 原生防回声抓音（自动剔除 LANParty 自身音频） |
 | **Linux** | 推流 + 观看 | X11 / XWayland 桌面与窗口采集 + **NVENC / VA-API / QSV** 硬编（自动兜底受限 `libx264` 低延迟） | PipeWire / PulseAudio 监听流抓音（`parec` / `pw-record`） |
-| **Android** | 原生观看端 | `MediaCodec` 硬件解码（自动上报 **AV1 / HEVC / H.264** 能力，零拷贝渲染 `SurfaceView`） | 低延迟 `AudioTrack` 播放，支持静音与切后台自动暂停省电 |
+| **Android** | 原生观看端 | `MediaCodec` 硬件解码（自动上报 **AV1 / HEVC / H.264** 能力，零拷贝渲染 `TextureView`） | 低延迟 `AudioTrack` 播放，支持静音与切后台自动暂停省电 |
 
 - **多编码动态协商**：按 `AV1 > HEVC > H.264` 优先协商，观众变动时可动态热切编解码器，旧设备支持软解兜底。
 - **2 层 Cut-Through 接力树 & 反 PCDN 自主开关**：仅勾选「允许协助队友接力」的观众才会被调度为 Depth-1 接力节点（移动端默认关闭省电）；分片直接透传转发（`< 1ms` 额外延迟）。

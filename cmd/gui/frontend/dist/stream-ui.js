@@ -793,7 +793,18 @@
   function updateAudioOptionHint() {
     const check = $('streamAudioEnableCheck');
     const hint = $('streamAudioHint');
+    const label = $('streamAudioCheckLabel');
     if (!check || !hint) return;
+
+    if (label) {
+      if (platformCaps && platformCaps.os === 'darwin') {
+        label.textContent = '共享游戏声音（48 kHz 立体声 · 原生防回声抓音）';
+      } else if (platformCaps && platformCaps.os === 'linux') {
+        label.textContent = '共享游戏声音（48 kHz 立体声 · 系统监听流抓音）';
+      } else {
+        label.textContent = '共享游戏声音（48 kHz 立体声 · 单进程抓音防回声）';
+      }
+    }
 
     const src = selectedSource;
     const isNative = !!(src && src.kind !== 'synthetic' && platformCaps && platformCaps.native_capture);
@@ -820,11 +831,11 @@
       if (!platformCaps.process_audio_loopback) {
         check.checked = false;
         check.disabled = true;
-        hint.textContent = '未检测到 parec / pw-record，当前 Linux 环境仅推送视频画面（安装 pipewire-pulse 或 pulseaudio-utils 可开启游戏声音）。';
+        hint.textContent = '未检测到可用 PipeWire / PulseAudio 监听工具（需 pw-record，或 parec + pactl），当前仅推送画面。';
         return;
       }
       check.disabled = false;
-      hint.textContent = 'Linux PipeWire / PulseAudio 48 kHz 立体声抓音：将采集当前默认音频输出设备监听流（建议耳机开启语音回声消除）。';
+      hint.textContent = 'Linux PipeWire / PulseAudio 48 kHz 立体声抓音：仅采集系统输出监听流（绝不录麦克风，建议佩戴耳机防回声）。';
       return;
     }
 
@@ -1117,9 +1128,14 @@
             force_takeover: forceTakeover,
           });
           closeStartModal();
+          const isSoftwareFallback = !!(
+            platformCaps &&
+            typeof platformCaps.encoder_label === 'string' &&
+            platformCaps.encoder_label.includes('软件')
+          );
           showToastMsg(
             useNative
-              ? `已开启原生硬件编码直播（${codecLabel(primaryCodec)} · P2P 2 层接力树）`
+              ? `已开启原生${isSoftwareFallback ? '低延迟' : '硬件编码'}直播（${codecLabel(primaryCodec)} · P2P 2 层接力树）`
               : '已开启房间游戏直播（P2P 2 层接力树）',
           );
         } catch (err) {

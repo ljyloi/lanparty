@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,22 +46,40 @@ type linuxEncoderPlan struct {
 	DRIDevice    string
 	HasNvidia    bool
 	HasAudioTool bool
-	AudioTool    string // "parec" | "pw-record"
-	ByCodec      map[protocol.StreamCodec]linuxEncoderChoice
+	ParecPath    string
+	PactlPath    string
+	PWRecordPath string
+	ByCodec      map[protocol.StreamCodec][]linuxEncoderChoice
 	Order        []protocol.StreamCodec
 	Label        string
 }
 
 var (
-	linuxPlanOnce   sync.Once
+	linuxPlanMu     sync.Mutex
+	linuxPlanReady  bool
 	linuxCachedPlan linuxEncoderPlan
 )
 
 func getLinuxEncoderPlan() linuxEncoderPlan {
-	linuxPlanOnce.Do(func() {
-		linuxCachedPlan = probeLinuxEncoderPlan()
-	})
-	return linuxCachedPlan
+	linuxPlanMu.Lock()
+	if linuxPlanReady {
+		plan := linuxCachedPlan
+		linuxPlanMu.Unlock()
+		return plan
+	}
+	linuxPlanMu.Unlock()
+
+	plan := probeLinuxEncoderPlan()
+
+	// Cache permanently when ffmpeg is missing or when at least one encoder was confirmed.
+	// If an initial cold-boot ffmpeg probe timed out and returned 0 encoders, allow a future retry.
+	if plan.FFmpegPath == "" || len(plan.Order) > 0 {
+		linuxPlanMu.Lock()
+		linuxCachedPlan = plan
+		linuxPlanReady = true
+		linuxPlanMu.Unlock()
+	}
+	return plan
 }
 
 func probeLinuxEncoderPlan() linuxEncoderPlan {
@@ -74,19 +93,35 @@ func probeLinuxEncoderPlan() linuxEncoderPlan {
 	driDevice := detectLinuxDRIRenderNode()
 	hasNvidia := fileExists("/dev/nvidiactl") || fileExists("/dev/nvidia0")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	out, _ := exec.CommandContext(ctx, ffmpegPath, "-hide_banner", "-encoders").Output()
+	out, err := exec.CommandContext(ctx, ffmpegPath, "-hide_banner", "-encoders").Output()
+	if err != nil && len(out) == 0 {
+		return linuxEncoderPlan{
+			FFmpegPath: ffmpegPath,
+			DRIDevice:  driDevice,
+			HasNvidia:  hasNvidia,
+			Label:      "ffmpeg 编码器探测超时，稍后可刷新重试",
+		}
+	}
 
 	plan := parseFFmpegEncoders(string(out), driDevice, hasNvidia)
 	plan.FFmpegPath = ffmpegPath
-	if p, err := exec.LookPath("parec"); err == nil && p != "" {
-		plan.HasAudioTool = true
-		plan.AudioTool = p
-	} else if p, err := exec.LookPath("pw-record"); err == nil && p != "" {
-		plan.HasAudioTool = true
-		plan.AudioTool = p
+
+	// Run fast 1-frame hardware verification so compile-time encoders (e.g. av1_nvenc on RTX 30xx
+	// or av1_vaapi on older GPUs) are never falsely advertised to the room negotiation server.
+	plan = verifyLinuxEncoderPlan(plan, verifyLinuxHWEncoder)
+
+	if p, err := exec.LookPath("parec"); err == nil {
+		plan.ParecPath = p
 	}
+	if p, err := exec.LookPath("pactl"); err == nil {
+		plan.PactlPath = p
+	}
+	if p, err := exec.LookPath("pw-record"); err == nil {
+		plan.PWRecordPath = p
+	}
+	plan.HasAudioTool = plan.PWRecordPath != "" || (plan.ParecPath != "" && plan.PactlPath != "")
 	return plan
 }
 
@@ -106,8 +141,7 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
-// parseFFmpegEncoders selects the best hardware encoder per codec (NVENC > VA-API > QSV) with
-// bounded libx264 zerolatency fallback when no GPU encoder is available.
+// parseFFmpegEncoders collects all candidate encoders per codec in priority order (NVENC > VA-API > QSV > libx264).
 func parseFFmpegEncoders(encoderOutput string, driDevice string, hasNvidia bool) linuxEncoderPlan {
 	avail := make(map[string]bool)
 	sc := bufio.NewScanner(strings.NewReader(encoderOutput))
@@ -122,10 +156,11 @@ func parseFFmpegEncoders(encoderOutput string, driDevice string, hasNvidia bool)
 	plan := linuxEncoderPlan{
 		DRIDevice: driDevice,
 		HasNvidia: hasNvidia,
-		ByCodec:   make(map[protocol.StreamCodec]linuxEncoderChoice),
+		ByCodec:   make(map[protocol.StreamCodec][]linuxEncoderChoice),
 	}
 
-	pick := func(codec protocol.StreamCodec, candidates []linuxEncoderChoice) {
+	collect := func(codec protocol.StreamCodec, candidates []linuxEncoderChoice) {
+		var kept []linuxEncoderChoice
 		for _, c := range candidates {
 			if !avail[c.FFmpeg] {
 				continue
@@ -136,41 +171,105 @@ func parseFFmpegEncoders(encoderOutput string, driDevice string, hasNvidia bool)
 			if (c.Backend == linuxBackendVAAPI || c.Backend == linuxBackendQSV) && !hasDRI {
 				continue
 			}
-			plan.ByCodec[codec] = c
+			kept = append(kept, c)
+		}
+		if len(kept) > 0 {
+			plan.ByCodec[codec] = kept
 			plan.Order = append(plan.Order, codec)
-			return
 		}
 	}
 
-	pick(protocol.StreamCodecAV1, []linuxEncoderChoice{
+	collect(protocol.StreamCodecAV1, []linuxEncoderChoice{
 		{Codec: protocol.StreamCodecAV1, FFmpeg: "av1_nvenc", Backend: linuxBackendNVENC, IsHW: true},
 		{Codec: protocol.StreamCodecAV1, FFmpeg: "av1_vaapi", Backend: linuxBackendVAAPI, IsHW: true},
 		{Codec: protocol.StreamCodecAV1, FFmpeg: "av1_qsv", Backend: linuxBackendQSV, IsHW: true},
 	})
-	pick(protocol.StreamCodecHEVC, []linuxEncoderChoice{
+	collect(protocol.StreamCodecHEVC, []linuxEncoderChoice{
 		{Codec: protocol.StreamCodecHEVC, FFmpeg: "hevc_nvenc", Backend: linuxBackendNVENC, IsHW: true},
 		{Codec: protocol.StreamCodecHEVC, FFmpeg: "hevc_vaapi", Backend: linuxBackendVAAPI, IsHW: true},
 		{Codec: protocol.StreamCodecHEVC, FFmpeg: "hevc_qsv", Backend: linuxBackendQSV, IsHW: true},
 	})
-	pick(protocol.StreamCodecH264, []linuxEncoderChoice{
+	collect(protocol.StreamCodecH264, []linuxEncoderChoice{
 		{Codec: protocol.StreamCodecH264, FFmpeg: "h264_nvenc", Backend: linuxBackendNVENC, IsHW: true},
 		{Codec: protocol.StreamCodecH264, FFmpeg: "h264_vaapi", Backend: linuxBackendVAAPI, IsHW: true},
 		{Codec: protocol.StreamCodecH264, FFmpeg: "h264_qsv", Backend: linuxBackendQSV, IsHW: true},
 		{Codec: protocol.StreamCodecH264, FFmpeg: "libx264", Backend: linuxBackendLibX264, IsHW: false},
 	})
 
-	if len(plan.Order) == 0 {
-		plan.Label = "ffmpeg 缺少可用视频编码器（建议安装支持 VA-API / NVENC / libx264 的 ffmpeg）"
+	plan.Label = formatLinuxEncoderPlanLabel(plan)
+	return plan
+}
+
+// verifyLinuxEncoderPlan filters hardware candidates sequentially using probeFn so only
+// encoders that actually initialize on the local GPU remain in ByCodec / Order (sequential probing
+// avoids tripping the 3-session NVENC cap on older GeForce drivers when OBS/Moonlight is running).
+func verifyLinuxEncoderPlan(plan linuxEncoderPlan, probeFn func(ffmpegPath, driDevice string, ch linuxEncoderChoice) bool) linuxEncoderPlan {
+	if len(plan.Order) == 0 || probeFn == nil {
 		return plan
 	}
+	out := plan
+	out.ByCodec = make(map[protocol.StreamCodec][]linuxEncoderChoice, len(plan.Order))
+	out.Order = nil
+	for _, codec := range plan.Order {
+		var verified []linuxEncoderChoice
+		for _, ch := range plan.ByCodec[codec] {
+			if !ch.IsHW || probeFn(plan.FFmpegPath, plan.DRIDevice, ch) {
+				verified = append(verified, ch)
+			}
+		}
+		if len(verified) > 0 {
+			out.ByCodec[codec] = verified
+			out.Order = append(out.Order, codec)
+		}
+	}
+	out.Label = formatLinuxEncoderPlanLabel(out)
+	return out
+}
 
+func verifyLinuxHWEncoder(ffmpegPath, driDevice string, ch linuxEncoderChoice) bool {
+	if ffmpegPath == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+
+	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin"}
+	if ch.Backend == linuxBackendVAAPI && driDevice != "" {
+		args = append(args, "-vaapi_device", driDevice)
+	} else if ch.Backend == linuxBackendQSV && driDevice != "" {
+		args = append(args, "-qsv_device", driDevice)
+	}
+	args = append(args, "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.04:r=25")
+	switch ch.Backend {
+	case linuxBackendVAAPI:
+		args = append(args, "-vf", "format=nv12,hwupload")
+	case linuxBackendQSV:
+		args = append(args, "-vf", "format=nv12")
+	default:
+		args = append(args, "-vf", "format=yuv420p")
+	}
+	args = append(args, "-an", "-c:v", ch.FFmpeg, "-bf", "0", "-frames:v", "1")
+	if ch.Codec == protocol.StreamCodecH264 && (ch.Backend == linuxBackendVAAPI || ch.Backend == linuxBackendQSV) {
+		args = append(args, "-profile:v", "main")
+	}
+	args = append(args, "-f", "null", "-")
+
+	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
+	configureProcessGroupKill(cmd)
+	return cmd.Run() == nil
+}
+
+func formatLinuxEncoderPlanLabel(plan linuxEncoderPlan) string {
+	if len(plan.Order) == 0 {
+		return "ffmpeg 缺少可用视频编码器（建议安装支持 VA-API / NVENC / libx264 的 ffmpeg）"
+	}
 	hwNames := make([]string, 0, len(plan.Order))
 	backendSet := make(map[linuxEncoderBackend]bool)
 	for _, c := range plan.Order {
-		ch := plan.ByCodec[c]
-		if ch.IsHW {
+		cands := plan.ByCodec[c]
+		if len(cands) > 0 && cands[0].IsHW {
 			hwNames = append(hwNames, strings.ToUpper(string(c)))
-			backendSet[ch.Backend] = true
+			backendSet[cands[0].Backend] = true
 		}
 	}
 	if len(hwNames) > 0 {
@@ -184,11 +283,20 @@ func parseFFmpegEncoders(encoderOutput string, driDevice string, hasNvidia bool)
 		if backendSet[linuxBackendQSV] {
 			backends = append(backends, "QSV")
 		}
-		plan.Label = fmt.Sprintf("硬件编码 · %s (%s)", strings.Join(backends, "/"), strings.Join(hwNames, "/"))
-	} else {
-		plan.Label = "软件兜底 · libx264 (zerolatency)"
+		return fmt.Sprintf("硬件编码 · %s (%s)", strings.Join(backends, "/"), strings.Join(hwNames, "/"))
 	}
-	return plan
+	return "软件兜底 · libx264 (zerolatency)"
+}
+
+func configureProcessGroupKill(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
 }
 
 // ListCaptureTargets enumerates X11/XWayland displays, visible windows (when wmctrl is installed),
@@ -221,7 +329,8 @@ func ListCaptureTargets() []CaptureTarget {
 			out, err := exec.CommandContext(ctx, wmctrlPath, "-lGpx").Output()
 			cancel()
 			if err == nil {
-				targets = append(targets, parseWmctrlWindows(string(out), uint32(os.Getpid()))...)
+				host, _ := os.Hostname()
+				targets = append(targets, parseWmctrlWindowsWithHost(string(out), uint32(os.Getpid()), host)...)
 			}
 		}
 	}
@@ -267,6 +376,11 @@ func parseXrandrMonitors(output string) []CaptureTarget {
 }
 
 func parseWmctrlWindows(output string, selfPID uint32) []CaptureTarget {
+	host, _ := os.Hostname()
+	return parseWmctrlWindowsWithHost(output, selfPID, host)
+}
+
+func parseWmctrlWindowsWithHost(output string, selfPID uint32, localHost string) []CaptureTarget {
 	var out []CaptureTarget
 	sc := bufio.NewScanner(strings.NewReader(output))
 	for sc.Scan() {
@@ -274,7 +388,7 @@ func parseWmctrlWindows(output string, selfPID uint32) []CaptureTarget {
 		if line == "" {
 			continue
 		}
-		// Format: <winID> <desktop> <pid> <x> <y> <w> <h> <wm_class> <client_machine> <title...>
+		// Format: <winID> <desktop> <pid> <x> <y> <w> <h> <wm_class (may contain spaces in Wine/Proton)> <client_machine> <title...>
 		fields := strings.Fields(line)
 		if len(fields) < 10 {
 			continue
@@ -294,13 +408,23 @@ func parseWmctrlWindows(output string, selfPID uint32) []CaptureTarget {
 		if w < 160 || h < 120 {
 			continue
 		}
-		wmClass := fields[7]
+
+		// Locate the client_machine field after index 7, tolerating spaces inside WM_CLASS.
+		hostIdx := 8
+		if localHost != "" || fields[8] != "N/A" {
+			for i := 8; i < len(fields)-1 && i <= 11; i++ {
+				if (localHost != "" && fields[i] == localHost) || fields[i] == "N/A" {
+					hostIdx = i
+					break
+				}
+			}
+		}
+		wmClass := strings.Join(fields[7:hostIdx], " ")
 		procName := wmClass
 		if idx := strings.LastIndex(wmClass, "."); idx >= 0 && idx+1 < len(wmClass) {
 			procName = wmClass[idx+1:]
 		}
-		// Extract full title preserving internal spaces after the 9th whitespace-delimited token.
-		title := extractTitleAfterFields(line, 9)
+		title := extractTitleAfterFields(line, hostIdx+1)
 		if title == "" {
 			title = procName
 		}
@@ -331,7 +455,7 @@ func extractTitleAfterFields(line string, skipFields int) string {
 	return strings.TrimSpace(line[i:])
 }
 
-// DetectPlatformCapabilities reports Linux native capture & VA-API/NVENC/QSV/libx264 availability.
+// DetectPlatformCapabilities reports Linux native capture & verified VA-API/NVENC/QSV/libx264 availability.
 func DetectPlatformCapabilities() PlatformCapabilities {
 	plan := getLinuxEncoderPlan()
 	hasDisplay := strings.TrimSpace(os.Getenv("DISPLAY")) != ""
@@ -360,7 +484,7 @@ func DetectPlatformCapabilities() PlatformCapabilities {
 	}
 }
 
-// NewPlatformSources creates Linux native FFmpeg (x11grab + VA-API/NVENC/QSV/libx264) video source
+// NewPlatformSources creates Linux native FFmpeg (x11grab + NVENC/VA-API/QSV/libx264) video source
 // and optional PipeWire/PulseAudio monitor game-audio capture source.
 func NewPlatformSources(req protocol.StreamStartRequest, target ABRTarget) (FrameSource, AudioSource) {
 	if req.SourceID == "" || req.SourceID == "synthetic" || req.Codec == protocol.StreamCodecSynthetic {
@@ -373,7 +497,7 @@ func NewPlatformSources(req protocol.StreamStartRequest, target ABRTarget) (Fram
 	videoSrc := newLinuxVideoSource(plan, req.SourceID, req.SourceKind, req.Title, req.Codec, target)
 	var audioSrc AudioSource
 	if req.AudioEnabled && plan.HasAudioTool {
-		audioSrc = newLinuxAudioSource(plan.AudioTool, req.SourcePID)
+		audioSrc = newLinuxAudioSource(plan.ParecPath, plan.PactlPath, plan.PWRecordPath, req.SourcePID)
 	}
 	return videoSrc, audioSrc
 }
@@ -483,10 +607,18 @@ func buildLinuxFFmpegArgs(cfg linuxFFmpegConfig) ([]string, error) {
 		if cfg.Choice.Codec != protocol.StreamCodecAV1 {
 			args = append(args, "-zerolatency", "1", "-forced-idr", "1")
 		}
+		if cfg.Choice.Codec == protocol.StreamCodecH264 {
+			args = append(args, "-profile:v", "main")
+		}
 	case linuxBackendVAAPI:
-		args = append(args, "-rc_mode", "CBR")
+		if cfg.Choice.Codec == protocol.StreamCodecH264 {
+			args = append(args, "-profile:v", "main")
+		}
 	case linuxBackendQSV:
-		args = append(args, "-preset", "veryfast", "-low_power", "1")
+		args = append(args, "-preset", "veryfast")
+		if cfg.Choice.Codec == protocol.StreamCodecH264 {
+			args = append(args, "-profile:v", "main")
+		}
 	case linuxBackendLibX264:
 		args = append(args,
 			"-preset", "ultrafast",
@@ -506,6 +638,26 @@ func buildLinuxFFmpegArgs(cfg linuxFFmpegConfig) ([]string, error) {
 		args = append(args, "-f", "h264", "pipe:1")
 	}
 	return args, nil
+}
+
+// isTransientX11CaptureError detects X11 grab errors caused by window minimize/unmap/resize so
+// temporary capture hiccups retry with backoff instead of blacklisting working GPU encoders.
+func isTransientX11CaptureError(stderr string) bool {
+	low := strings.ToLower(stderr)
+	for _, needle := range []string{
+		"badmatch",
+		"badwindow",
+		"baddrawable",
+		"xgetimage",
+		"x11grab",
+		"cannot open display",
+		"capture area",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // linuxVideoSource captures and encodes Linux desktop/window frames via an FFmpeg subprocess,
@@ -552,7 +704,7 @@ func (s *linuxVideoSource) notifyReconfig() {
 	}
 }
 
-func (s *linuxVideoSource) drainReconfig() {
+func (s *linuxVideoSource) drainReconfigLocked() {
 	for {
 		select {
 		case <-s.reconfigCh:
@@ -649,13 +801,20 @@ func (s *linuxVideoSource) Close() {
 	}
 }
 
+// resolveChoice tries all non-failed backends for wantCodec first, then safely falls back directly
+// to universally-decodable H.264 (HW backends first, then libx264). It never silently switches
+// AV1 -> HEVC, which could black-screen viewers that lack HEVC decoding.
 func (s *linuxVideoSource) resolveChoice(want protocol.StreamCodec, failed map[string]bool) (linuxEncoderChoice, bool) {
-	if ch, ok := s.plan.ByCodec[want]; ok && !failed[ch.FFmpeg] {
-		return ch, true
-	}
-	for _, c := range s.plan.Order {
-		if ch, ok := s.plan.ByCodec[c]; ok && !failed[ch.FFmpeg] {
+	for _, ch := range s.plan.ByCodec[want] {
+		if !failed[ch.FFmpeg] {
 			return ch, true
+		}
+	}
+	if want != protocol.StreamCodecH264 {
+		for _, ch := range s.plan.ByCodec[protocol.StreamCodecH264] {
+			if !failed[ch.FFmpeg] {
+				return ch, true
+			}
 		}
 	}
 	if !failed["libx264"] {
@@ -675,17 +834,17 @@ func (s *linuxVideoSource) runLoop(ctx context.Context, onFrame func(EncodedFram
 	startTime := time.Now()
 	var frameID uint32
 	failedEncoders := make(map[string]bool)
-	consecutiveFailures := 0
+	consecutiveCaptureErrs := 0
 	display := strings.TrimSpace(os.Getenv("DISPLAY"))
 
 	for ctx.Err() == nil {
+		// Drain stale reconfig notifications atomically under s.mu while snapshotting target/codec
+		// so concurrent SetCodec/SetTarget calls never lose a wakeup.
 		s.mu.Lock()
 		wantTarget := s.target
 		wantCodec := s.codec
+		s.drainReconfigLocked()
 		s.mu.Unlock()
-		// Drain any stale reconfig notification queued during the previous teardown so the
-		// fresh FFmpeg session is not immediately killed after 450 ms.
-		s.drainReconfig()
 
 		choice, ok := s.resolveChoice(wantCodec, failedEncoders)
 		if !ok {
@@ -708,28 +867,37 @@ func (s *linuxVideoSource) runLoop(ctx context.Context, onFrame func(EncodedFram
 			return
 		}
 
-		emitted, reconfigured, runErr := s.runOneFFmpegSession(ctx, args, choice.Codec, startTime, &frameID, onFrame)
+		emitted, reconfigured, stderrMsg, runErr := s.runOneFFmpegSession(ctx, args, choice.Codec, startTime, &frameID, onFrame)
 		if ctx.Err() != nil {
 			return
 		}
 		if reconfigured {
-			consecutiveFailures = 0
+			consecutiveCaptureErrs = 0
 			continue
 		}
 		if emitted > 0 {
-			consecutiveFailures = 0
+			consecutiveCaptureErrs = 0
 		} else {
-			consecutiveFailures++
-			if choice.IsHW {
-				// Demote only the failed hardware encoder (e.g. av1_nvenc -> hevc_nvenc -> h264_nvenc -> libx264).
-				failedEncoders[choice.FFmpeg] = true
+			if stderrMsg != "" {
+				log.Printf("[stream/linux] ffmpeg (%s) exited with 0 frames: err=%v stderr=%s", choice.FFmpeg, runErr, strings.TrimSpace(stderrMsg))
+			}
+			if isTransientX11CaptureError(stderrMsg) {
+				// Window minimized/unmapped/resized: retry capture with backoff without blacklisting GPU encoders.
+				consecutiveCaptureErrs++
+				if consecutiveCaptureErrs >= 10 {
+					s.runFallback(ctx, onFrame, uint64(frameID))
+					return
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(500 * time.Millisecond):
+				}
 				continue
 			}
+			// Encoder initialization/profile error: demote only this specific encoder and retry next candidate.
 			failedEncoders[choice.FFmpeg] = true
-		}
-		if runErr != nil && consecutiveFailures >= 3 {
-			s.runFallback(ctx, onFrame, uint64(frameID))
-			return
+			continue
 		}
 		select {
 		case <-ctx.Done():
@@ -746,21 +914,21 @@ func (s *linuxVideoSource) runOneFFmpegSession(
 	startTime time.Time,
 	frameID *uint32,
 	onFrame func(EncodedFrame),
-) (emitted int, reconfigured bool, err error) {
+) (emitted int, reconfigured bool, stderrText string, err error) {
 	procCtx, procCancel := context.WithCancel(ctx)
 	defer procCancel()
 
 	cmd := exec.CommandContext(procCtx, s.plan.FFmpegPath, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureProcessGroupKill(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return 0, false, err
+		return 0, false, "", err
 	}
 	var stderrBuf bytes.Buffer
 	cmd.Stderr = &limitedBuffer{buf: &stderrBuf, max: 4096}
 
 	if err := cmd.Start(); err != nil {
-		return 0, false, err
+		return 0, false, "", err
 	}
 
 	reconfigTriggered := make(chan struct{})
@@ -825,16 +993,17 @@ func (s *linuxVideoSource) runOneFFmpegSession(
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	waitErr := cmd.Wait()
+	stderrStr := stderrBuf.String()
 
 	select {
 	case <-reconfigTriggered:
-		return emitted, true, nil
+		return emitted, true, stderrStr, nil
 	default:
 	}
 	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		return emitted, false, readErr
+		return emitted, false, stderrStr, readErr
 	}
-	return emitted, false, waitErr
+	return emitted, false, stderrStr, waitErr
 }
 
 func (s *linuxVideoSource) runFallback(ctx context.Context, onFrame func(EncodedFrame), frameOffset uint64) {
@@ -1045,11 +1214,14 @@ func readIVFStream(r io.Reader, onFrame func(payload []byte, isKey bool)) error 
 	}
 }
 
-// linuxAudioSource captures 48 kHz stereo system/game audio on Linux via PipeWire/PulseAudio
-// (`parec` or `pw-record`) and encodes 20 ms IMA-ADPCM packets.
+// linuxAudioSource captures 48 kHz stereo system/game playback monitor audio on Linux via
+// PipeWire/PulseAudio (`parec` on `.monitor` sink, falling back to `pw-record` sink capture)
+// and encodes 20 ms IMA-ADPCM packets. It strictly refuses to record the default microphone.
 type linuxAudioSource struct {
-	toolPath  string
-	sourcePID uint32
+	parecPath    string
+	pactlPath    string
+	pwRecordPath string
+	sourcePID    uint32
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
@@ -1057,10 +1229,12 @@ type linuxAudioSource struct {
 	closed bool
 }
 
-func newLinuxAudioSource(toolPath string, sourcePID uint32) *linuxAudioSource {
+func newLinuxAudioSource(parecPath, pactlPath, pwRecordPath string, sourcePID uint32) *linuxAudioSource {
 	return &linuxAudioSource{
-		toolPath:  toolPath,
-		sourcePID: sourcePID,
+		parecPath:    parecPath,
+		pactlPath:    pactlPath,
+		pwRecordPath: pwRecordPath,
+		sourcePID:    sourcePID,
 	}
 }
 
@@ -1097,22 +1271,46 @@ func (a *linuxAudioSource) Close() {
 	}
 }
 
-func resolveLinuxMonitorDevice() string {
-	pactlPath, err := exec.LookPath("pactl")
-	if err != nil {
-		return ""
+func parsePactlDefaultSinkFromInfo(infoOutput string) string {
+	sc := bufio.NewScanner(strings.NewReader(infoOutput))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(line, "Default Sink:") {
+			sink := strings.TrimSpace(strings.TrimPrefix(line, "Default Sink:"))
+			if sink != "" {
+				return sink
+			}
+		}
+	}
+	return ""
+}
+
+func resolveLinuxMonitorDevice(pactlPath string) string {
+	if pactlPath == "" {
+		var err error
+		pactlPath, err = exec.LookPath("pactl")
+		if err != nil {
+			return ""
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	defer cancel()
 	out, err := exec.CommandContext(ctx, pactlPath, "get-default-sink").Output()
-	if err != nil {
-		return ""
+	cancel()
+	if err == nil {
+		if sink := strings.TrimSpace(string(out)); sink != "" {
+			return sink + ".monitor"
+		}
 	}
-	sink := strings.TrimSpace(string(out))
-	if sink == "" {
-		return ""
+	// Fallback for PulseAudio < 14.0 where `pactl get-default-sink` is unavailable.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	infoOut, err := exec.CommandContext(ctx2, pactlPath, "info").Output()
+	cancel2()
+	if err == nil {
+		if sink := parsePactlDefaultSinkFromInfo(string(infoOut)); sink != "" {
+			return sink + ".monitor"
+		}
 	}
-	return sink + ".monitor"
+	return ""
 }
 
 func buildLinuxAudioArgs(toolPath string, monitorDevice string) ([]string, bool) {
@@ -1121,6 +1319,7 @@ func buildLinuxAudioArgs(toolPath string, monitorDevice string) ([]string, bool)
 		// Explicitly capture desktop playback sink monitor rather than the default microphone.
 		return []string{
 			"-P", "stream.capture.sink=true",
+			"--latency", "20ms",
 			"--format", "s16",
 			"--rate", strconv.Itoa(StreamAudioSampleRate),
 			"--channels", strconv.Itoa(StreamAudioChannels),
@@ -1139,6 +1338,20 @@ func buildLinuxAudioArgs(toolPath string, monitorDevice string) ([]string, bool)
 		"--latency-msec=20",
 		"--device=" + monitorDevice,
 	}, true
+}
+
+func selectLinuxAudioCommand(parecPath, pwRecordPath, monitorDevice string) (toolPath string, args []string, ok bool) {
+	if parecPath != "" && monitorDevice != "" {
+		if a, valid := buildLinuxAudioArgs(parecPath, monitorDevice); valid {
+			return parecPath, a, true
+		}
+	}
+	if pwRecordPath != "" {
+		if a, valid := buildLinuxAudioArgs(pwRecordPath, ""); valid {
+			return pwRecordPath, a, true
+		}
+	}
+	return "", nil, false
 }
 
 // skipOptionalWAVHeader peeks at stdout and skips a RIFF/WAVE header if present (e.g. pw-record to '-').
@@ -1175,13 +1388,17 @@ func skipOptionalWAVHeader(r io.Reader) io.Reader {
 func (a *linuxAudioSource) runLoop(ctx context.Context, onFrame func(AudioFrame)) {
 	defer close(a.done)
 
-	monitor := resolveLinuxMonitorDevice()
-	args, ok := buildLinuxAudioArgs(a.toolPath, monitor)
+	monitor := ""
+	if a.parecPath != "" {
+		monitor = resolveLinuxMonitorDevice(a.pactlPath)
+	}
+	toolPath, args, ok := selectLinuxAudioCommand(a.parecPath, a.pwRecordPath, monitor)
 	if !ok {
 		return
 	}
-	cmd := exec.CommandContext(ctx, a.toolPath, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	cmd := exec.CommandContext(ctx, toolPath, args...)
+	configureProcessGroupKill(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return

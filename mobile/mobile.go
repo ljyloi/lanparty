@@ -132,6 +132,7 @@ type Session struct {
 	streamHW        []protocol.StreamCodec
 	streamSW        []protocol.StreamCodec
 	streamAllowRly  bool
+	streamEmitMu    sync.Mutex
 	prevStats       map[uint64]peerRateSnap
 }
 
@@ -263,21 +264,13 @@ func startSessionWithOptions(configJSON string, cb Callback, customTUN tun.Devic
 			hw := append([]protocol.StreamCodec(nil), s.streamHW...)
 			sw := append([]protocol.StreamCodec(nil), s.streamSW...)
 			allowRly := s.streamAllowRly
-			cb := s.streamCB
 			s.mu.Unlock()
 			if se != nil {
 				se.SetPreferences(allowRly, 8)
 				if len(hw) > 0 || len(sw) > 0 {
 					se.SetDecoders(hw, sw)
 				}
-				if raw, err := json.Marshal(se.Snapshot()); err == nil {
-					s.mu.Lock()
-					s.streamStateJSON = string(raw)
-					s.mu.Unlock()
-					if cb != nil {
-						cb.OnStreamState(string(raw))
-					}
-				}
+				s.emitLatestStreamState()
 			}
 		}),
 		agent.WithStreamCallbacks(
@@ -286,14 +279,7 @@ func startSessionWithOptions(configJSON string, cb Callback, customTUN tun.Devic
 				if err != nil {
 					return
 				}
-				stateStr := string(raw)
-				s.mu.Lock()
-				s.streamStateJSON = stateStr
-				cb := s.streamCB
-				s.mu.Unlock()
-				if cb != nil {
-					cb.OnStreamState(stateStr)
-				}
+				s.emitStreamStateJSON(string(raw))
 			},
 			func(frame stream.DecodedFrame) {
 				s.mu.Lock()
@@ -393,7 +379,6 @@ func startSessionWithOptions(configJSON string, cb Callback, customTUN tun.Devic
 		s.engine = nil
 		s.streamEng = nil
 		s.streamStateJSON = ""
-		streamCB := s.streamCB
 		if runErr != nil && !errors.Is(runErr, context.Canceled) {
 			errMsg = runErr.Error()
 			s.lastError = errMsg
@@ -403,9 +388,7 @@ func startSessionWithOptions(configJSON string, cb Callback, customTUN tun.Devic
 		}
 		s.mu.Unlock()
 
-		if streamCB != nil {
-			streamCB.OnStreamState(`{"room_active":false,"mode":"idle"}`)
-		}
+		s.emitStreamStateJSON(`{"room_active":false,"mode":"idle"}`)
 
 		snap := s.snapshot()
 		s.emit(mobileEvent{
@@ -459,6 +442,39 @@ func (s *Session) SnapshotJSON() string {
 	return string(raw)
 }
 
+func (s *Session) emitStreamStateJSON(stateStr string) {
+	s.streamEmitMu.Lock()
+	defer s.streamEmitMu.Unlock()
+	s.mu.Lock()
+	s.streamStateJSON = stateStr
+	cb := s.streamCB
+	s.mu.Unlock()
+	if cb != nil && stateStr != "" {
+		cb.OnStreamState(stateStr)
+	}
+}
+
+func (s *Session) emitLatestStreamState() {
+	s.streamEmitMu.Lock()
+	defer s.streamEmitMu.Unlock()
+	s.mu.Lock()
+	se := s.streamEng
+	cb := s.streamCB
+	stateStr := s.streamStateJSON
+	s.mu.Unlock()
+	if se != nil {
+		if raw, err := json.Marshal(se.Snapshot()); err == nil {
+			stateStr = string(raw)
+			s.mu.Lock()
+			s.streamStateJSON = stateStr
+			s.mu.Unlock()
+		}
+	}
+	if cb != nil && stateStr != "" {
+		cb.OnStreamState(stateStr)
+	}
+}
+
 // SetStreamCallback attaches or clears the Android native live-stream viewer callback.
 func (s *Session) SetStreamCallback(cb StreamCallback) {
 	if s == nil {
@@ -466,19 +482,10 @@ func (s *Session) SetStreamCallback(cb StreamCallback) {
 	}
 	s.mu.Lock()
 	s.streamCB = cb
-	stateStr := s.streamStateJSON
-	se := s.streamEng
 	s.mu.Unlock()
 
 	if cb != nil {
-		if stateStr == "" && se != nil {
-			if raw, err := json.Marshal(se.Snapshot()); err == nil {
-				stateStr = string(raw)
-			}
-		}
-		if stateStr != "" {
-			cb.OnStreamState(stateStr)
-		}
+		s.emitLatestStreamState()
 	}
 }
 

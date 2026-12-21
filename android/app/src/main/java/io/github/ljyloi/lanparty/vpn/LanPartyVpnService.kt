@@ -50,6 +50,8 @@ object VpnStateStore {
 
     @Volatile
     internal var activeSession: Session? = null
+    @Volatile
+    private var uiVisible: Boolean = true
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
@@ -69,9 +71,8 @@ object VpnStateStore {
         if (next.width > 0 && next.height > 0) {
             streamPlayer.updateExpectedDimensions(next.width, next.height)
         }
-        if (next.mode == "idle") {
-            streamPlayer.stopPlayback()
-        }
+        val shouldPlay = uiVisible && (next.mode == "watching" || next.mode == "relaying") && !next.pausedByBackground
+        streamPlayer.setPlaybackActive(shouldPlay)
         _streamState.value = next
     }
 
@@ -88,6 +89,9 @@ object VpnStateStore {
 
     fun watchStream() {
         val sess = activeSession ?: throw IllegalStateException("隧道尚未就绪")
+        if (uiVisible) {
+            streamPlayer.setPlaybackActive(true)
+        }
         sess.watchStream()
     }
 
@@ -101,8 +105,14 @@ object VpnStateStore {
     }
 
     fun setStreamVisible(visible: Boolean) {
+        uiVisible = visible
         if (!visible) {
             streamPlayer.stopPlayback()
+        } else {
+            val cur = _streamState.value
+            if ((cur.mode == "watching" || cur.mode == "relaying") && !cur.pausedByBackground) {
+                streamPlayer.setPlaybackActive(true)
+            }
         }
         controlExecutor.execute {
             runCatching { activeSession?.setStreamVisible(visible) }

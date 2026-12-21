@@ -5,11 +5,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.SurfaceTexture
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.TextureView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -207,6 +207,7 @@ private fun LanPartyScreen() {
     val streamState by VpnStateStore.streamState.collectAsState()
     val syntheticFrame by VpnStateStore.streamPlayer.syntheticFrame.collectAsState()
     val decodeStatus by VpnStateStore.streamPlayer.decodeStatus.collectAsState()
+    val streamMuted by VpnStateStore.streamPlayer.muted.collectAsState()
     val decoderSummary = remember { VpnStateStore.decoderCaps.summary }
 
     var config by remember { mutableStateOf(loadSavedConfig(context)) }
@@ -216,7 +217,6 @@ private fun LanPartyScreen() {
     var pingLoading by remember { mutableStateOf(false) }
     var pingResult by remember { mutableStateOf<PingResultUi?>(null) }
     var pingError by remember { mutableStateOf("") }
-    var streamMuted by remember { mutableStateOf(false) }
     var streamBusy by remember { mutableStateOf(false) }
     var showLogs by remember { mutableStateOf(false) }
     var pendingStart by remember { mutableStateOf(false) }
@@ -464,8 +464,7 @@ private fun LanPartyScreen() {
                                 onWatch = { watchRoomStream() },
                                 onLeave = { leaveRoomStream() },
                                 onToggleMute = {
-                                    streamMuted = !streamMuted
-                                    VpnStateStore.streamPlayer.setMuted(streamMuted)
+                                    VpnStateStore.streamPlayer.setMuted(!streamMuted)
                                 },
                                 onToggleRelay = { allow ->
                                     scope.launch(Dispatchers.IO) {
@@ -509,8 +508,7 @@ private fun LanPartyScreen() {
                             onWatch = { watchRoomStream() },
                             onLeave = { leaveRoomStream() },
                             onToggleMute = {
-                                streamMuted = !streamMuted
-                                VpnStateStore.streamPlayer.setMuted(streamMuted)
+                                VpnStateStore.streamPlayer.setMuted(!streamMuted)
                             },
                             onToggleRelay = { allow ->
                                 scope.launch(Dispatchers.IO) {
@@ -1309,40 +1307,63 @@ private fun LiveStreamViewerCard(
                     ) {
                         val isSynthetic = stream.codec.equals("synthetic", ignoreCase = true) || syntheticFrame != null
                         if (!isSynthetic) {
-                            var localSurface by remember { mutableStateOf<android.view.Surface?>(null) }
+                            var currentSurface by remember { mutableStateOf<android.view.Surface?>(null) }
                             DisposableEffect(Unit) {
                                 onDispose {
-                                    localSurface?.let { VpnStateStore.streamPlayer.detachSurface(it) }
-                                    localSurface = null
+                                    // Detach decoder from this Surface without releasing it; onSurfaceTextureDestroyed
+                                    // owns releasing both Surface and SurfaceTexture once TextureView detaches.
+                                    currentSurface?.let {
+                                        VpnStateStore.streamPlayer.detachSurfaceAsync(it, null, releaseSurface = false)
+                                    }
+                                    currentSurface = null
                                 }
                             }
                             AndroidView(
                                 modifier = Modifier.fillMaxSize(),
                                 factory = { ctx ->
-                                    SurfaceView(ctx).apply {
-                                        holder.addCallback(object : SurfaceHolder.Callback {
-                                            override fun surfaceCreated(holder: SurfaceHolder) {
-                                                localSurface = holder.surface
-                                                VpnStateStore.streamPlayer.attachSurface(holder.surface)
-                                            }
+                                    TextureView(ctx).apply {
+                                        isOpaque = true
+                                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                            private var ownedSurface: android.view.Surface? = null
+                                            private var ownedTexture: SurfaceTexture? = null
 
-                                            override fun surfaceChanged(
-                                                holder: SurfaceHolder,
-                                                format: Int,
+                                            override fun onSurfaceTextureAvailable(
+                                                st: SurfaceTexture,
                                                 width: Int,
                                                 height: Int,
                                             ) {
-                                                localSurface = holder.surface
-                                                VpnStateStore.streamPlayer.attachSurface(holder.surface)
+                                                val s = android.view.Surface(st)
+                                                ownedSurface = s
+                                                ownedTexture = st
+                                                currentSurface = s
+                                                VpnStateStore.streamPlayer.attachSurface(s)
                                             }
 
-                                            override fun surfaceDestroyed(holder: SurfaceHolder) {
-                                                if (localSurface === holder.surface) {
-                                                    localSurface = null
-                                                }
-                                                VpnStateStore.streamPlayer.detachSurface(holder.surface)
+                                            override fun onSurfaceTextureSizeChanged(
+                                                st: SurfaceTexture,
+                                                width: Int,
+                                                height: Int,
+                                            ) {
+                                                // TextureView resizes seamlessly without recreating MediaCodec.
                                             }
-                                        })
+
+                                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                                val s = if (ownedTexture === st) ownedSurface else null
+                                                if (ownedTexture === st) {
+                                                    if (currentSurface === ownedSurface) {
+                                                        currentSurface = null
+                                                    }
+                                                    ownedSurface = null
+                                                    ownedTexture = null
+                                                }
+                                                // Return false so videoExecutor releases MediaCodec, Surface,
+                                                // and SurfaceTexture asynchronously off the Android UI thread.
+                                                VpnStateStore.streamPlayer.detachSurfaceAsync(s, st, releaseSurface = true)
+                                                return false
+                                            }
+
+                                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                                        }
                                     }
                                 },
                             )
