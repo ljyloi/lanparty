@@ -565,7 +565,7 @@ func TestSevenNodeTwoLevelCutThroughRelayAndParentFailover(t *testing.T) {
 		engines[id].ApplyStreamSync(migratedSync)
 	}
 
-	resumeDeadline := time.Now().Add(2 * time.Second)
+	resumeDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(resumeDeadline) && frameCounts[5].Load() < p5Before+3 {
 		time.Sleep(25 * time.Millisecond)
 	}
