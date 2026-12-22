@@ -66,6 +66,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -219,7 +220,7 @@ private fun LanPartyScreen() {
     var pingError by remember { mutableStateOf("") }
     var streamBusy by remember { mutableStateOf(false) }
     var showLogs by remember { mutableStateOf(false) }
-    var pendingStart by remember { mutableStateOf(false) }
+    var pendingStart by rememberSaveable { mutableStateOf(false) }
 
     val coreVersion = remember {
         runCatching { Mobile.version() }.getOrDefault("dev")
@@ -841,7 +842,7 @@ private fun ConnectionFormCard(
 
             OutlinedTextField(
                 value = config.serverUrl,
-                onValueChange = { onConfigChange(config.copy(serverUrl = it)) },
+                onValueChange = { onConfigChange(config.copy(serverUrl = it, relayAddr = "")) },
                 enabled = !running,
                 singleLine = true,
                 label = { Text("信令服务器地址") },

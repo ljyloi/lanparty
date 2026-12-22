@@ -49,3 +49,26 @@ func TestIsNewerVersionHandlesPrereleaseUpgrades(t *testing.T) {
 		t.Fatalf("expected identical versions not to be newer")
 	}
 }
+
+func TestRedactDiagnosticTextCoversQuotedJSONBearerAndLanpartyLinks(t *testing.T) {
+	samples := []string{
+		`{"group_secret":"superSecret123","room_pass":"myPass99"}`,
+		`lanparty://join/LP1-abcDEF123?pass=secretRoomPass&token=tok999`,
+		`Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig`,
+		`password="quotedPassValue" pass=plainPass`,
+	}
+	for _, in := range samples {
+		out := redactDiagnosticText(in)
+		for _, leaked := range []string{"superSecret123", "myPass99", "abcDEF123", "secretRoomPass", "tok999", "eyJhbGciOiJIUzI1NiJ9", "quotedPassValue", "plainPass"} {
+			if strings.Contains(out, leaked) {
+				t.Fatalf("secret %q leaked in redacted text: %q -> %q", leaked, in, out)
+			}
+		}
+	}
+
+	app := NewApp()
+	report := app.ExportDiagnostics("bad-url group_secret=myTopSecret", nil)
+	if strings.Contains(report, "myTopSecret") {
+		t.Fatalf("ExportDiagnostics leaked unparsed serverURL secret: %s", report)
+	}
+}

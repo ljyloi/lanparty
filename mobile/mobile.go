@@ -133,6 +133,7 @@ type Session struct {
 	streamSW        []protocol.StreamCodec
 	streamAllowRly  bool
 	streamEmitMu    sync.Mutex
+	eventEmitMu     sync.Mutex
 	prevStats       map[uint64]peerRateSnap
 }
 
@@ -320,18 +321,21 @@ func startSessionWithOptions(configJSON string, cb Callback, customTUN tun.Devic
 		opts = append(opts, agent.WithCustomTUN(customTUN))
 	} else {
 		opts = append(opts, agent.WithTUNFactory(func(eCfg tunnel.EngineConfig) (tun.Device, error) {
+			if err := runCtx.Err(); err != nil {
+				return nil, err
+			}
 			fd, err := cb.OpenTunnel(eCfg.VirtualIP, eCfg.SubnetCIDR, int32(eCfg.MTU))
 			if err != nil {
 				return nil, fmt.Errorf("android OpenTunnel failed: %w", err)
 			}
-			tunnelOpenedMu.Lock()
-			tunnelOpened = true
-			tunnelOpenedMu.Unlock()
 			dev, err := newMobileFDTUN(int(fd), "android-tun", eCfg.MTU)
 			if err != nil {
 				cb.CloseTunnel()
 				return nil, err
 			}
+			tunnelOpenedMu.Lock()
+			tunnelOpened = true
+			tunnelOpenedMu.Unlock()
 			return dev, nil
 		}))
 	}
@@ -375,6 +379,11 @@ func startSessionWithOptions(configJSON string, cb Callback, customTUN tun.Devic
 		s.mu.Lock()
 		s.running = false
 		s.signalingState = "disconnected"
+		s.virtualIP = ""
+		s.hostIP = ""
+		s.subnetCIDR = ""
+		s.roster = nil
+		s.prevStats = nil
 		s.bind = nil
 		s.engine = nil
 		s.streamEng = nil
@@ -390,13 +399,15 @@ func startSessionWithOptions(configJSON string, cb Callback, customTUN tun.Devic
 
 		s.emitStreamStateJSON(`{"room_active":false,"mode":"idle"}`)
 
+		s.eventEmitMu.Lock()
 		snap := s.snapshot()
-		s.emit(mobileEvent{
+		s.emitLocked(mobileEvent{
 			Type:     "stopped",
 			Message:  snap.Message,
 			Error:    errMsg,
 			Snapshot: &snap,
 		})
+		s.eventEmitMu.Unlock()
 	}()
 
 	return s, nil
@@ -629,7 +640,11 @@ func (s *Session) PingVirtualIP(targetIP string, count int32) (string, error) {
 		return "", errors.New("隧道尚未就绪，请先加入房间")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	timeout := time.Duration(count)*1400*time.Millisecond + time.Second
+	if timeout < 6*time.Second {
+		timeout = 6 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	res, err := eng.PingVirtualIP(ctx, targetIP, int(count), 1200*time.Millisecond)
 	if err != nil {
@@ -709,7 +724,7 @@ func Version() string {
 	return version.String()
 }
 
-func (s *Session) emit(evt mobileEvent) {
+func (s *Session) emitLocked(evt mobileEvent) {
 	raw, err := json.Marshal(evt)
 	if err != nil {
 		return
@@ -718,7 +733,9 @@ func (s *Session) emit(evt mobileEvent) {
 }
 
 func (s *Session) emitLog(tag, message string) {
-	s.emit(mobileEvent{
+	s.eventEmitMu.Lock()
+	defer s.eventEmitMu.Unlock()
+	s.emitLocked(mobileEvent{
 		Type:    "log",
 		Tag:     tag,
 		Message: message,
@@ -726,8 +743,10 @@ func (s *Session) emitLog(tag, message string) {
 }
 
 func (s *Session) emitSnapshotEvent(evtType, message string) {
+	s.eventEmitMu.Lock()
+	defer s.eventEmitMu.Unlock()
 	snap := s.snapshot()
-	s.emit(mobileEvent{
+	s.emitLocked(mobileEvent{
 		Type:     evtType,
 		Message:  message,
 		Snapshot: &snap,

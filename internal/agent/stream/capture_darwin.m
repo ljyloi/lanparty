@@ -949,6 +949,7 @@ void lp_darwin_session_stop(lp_darwin_session_t *s) {
     pthread_mutex_unlock(&s->mu);
 
     if (vt) {
+        VTCompressionSessionCompleteFrames(vt, kCMTimeInvalid);
         VTCompressionSessionInvalidate(vt);
         CFRelease(vt);
     }

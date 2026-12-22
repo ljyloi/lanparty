@@ -14,8 +14,9 @@ import (
 var (
 	diagInviteTokenRe   = regexp.MustCompile(`LP1-[A-Za-z0-9_-]+`)
 	diagNodeTokenRe     = regexp.MustCompile(`LPN1-[A-Za-z0-9_-]+`)
-	diagURLTokenRe      = regexp.MustCompile(`(?:https?|wss?)://[^\s\)\]]+`)
-	diagKVSecretRe      = regexp.MustCompile(`(?i)\b(transfer_token|survival_token|relay_token|session_token|group_secret|room_pass|token|secret|password)\s*([=:])\s*([^\s&,;)"'\]]+)`)
+	diagURLTokenRe      = regexp.MustCompile(`(?:https?|wss?|lanparty)://[^\s\)\]"']+`)
+	diagBearerRe        = regexp.MustCompile(`(?i)\b(Bearer)\s+([^\s"',;\)\]]+)`)
+	diagKVSecretRe      = regexp.MustCompile(`(?i)\b(transfer_token|survival_token|relay_token|session_token|group_secret|room_pass|pass|token|secret|password)"?\s*([=:])\s*"?([^\s&,;)"'\]\}]+)"?`)
 	diagHexSecretRe     = regexp.MustCompile(`\b[0-9a-fA-F]{32,64}\b`)
 	diagWinHomeSlashRe  = regexp.MustCompile(`(?i)[A-Z]:\\Users\\[^\\\s"'<>|]+\\`)
 	diagWinHomeBareRe   = regexp.MustCompile(`(?i)[A-Z]:\\Users\\[^\\\s"'<>|]+`)
@@ -57,7 +58,7 @@ func (a *App) ExportDiagnostics(serverURL string, clientLogs []string) string {
 	}
 
 	b.WriteString("\n[会话状态]\n")
-	fmt.Fprintf(&b, "信令地址: %s\n", sanitizeServerURL(serverURL))
+	fmt.Fprintf(&b, "信令地址: %s\n", redactDiagnosticText(sanitizeServerURL(serverURL)))
 	if status.Running {
 		fmt.Fprintf(&b, "状态: 运行中 | 角色: %s | 房间: #%s | 虚拟IP: %s | 房主IP: %s | 信令: %s\n",
 			emptyDash(status.Role), emptyDash(status.RoomCode), emptyDash(status.AssignedIP),
@@ -211,6 +212,7 @@ func redactDiagnosticText(s string) string {
 	s = diagInviteTokenRe.ReplaceAllString(s, "LP1-[REDACTED]")
 	s = diagNodeTokenRe.ReplaceAllString(s, "LPN1-[REDACTED]")
 	s = diagURLTokenRe.ReplaceAllStringFunc(s, sanitizeServerURL)
+	s = diagBearerRe.ReplaceAllString(s, "${1} [REDACTED]")
 	s = diagKVSecretRe.ReplaceAllString(s, "${1}${2}[REDACTED]")
 	s = diagHexSecretRe.ReplaceAllString(s, "[REDACTED_HEX]")
 	s = diagWinHomeSlashRe.ReplaceAllString(s, "~/")

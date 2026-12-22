@@ -9,6 +9,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import io.github.ljyloi.lanparty.R
 import io.github.ljyloi.lanparty.core.mobile.Callback
@@ -123,10 +125,13 @@ object VpnStateStore {
 class LanPartyVpnService : VpnService() {
 
     private val sessionLock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
     private var session: Session? = null
     @Volatile
     private var sessionGen: Long = 0L
+    @Volatile
+    private var lastStartId: Int = 0
     @Volatile
     private var lastNotificationText: String = ""
 
@@ -136,6 +141,7 @@ class LanPartyVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         when (intent?.action) {
             ACTION_STOP -> {
                 stopActiveSession()
@@ -145,7 +151,7 @@ class LanPartyVpnService : VpnService() {
                 startForegroundCompat(buildNotification("正在连接房间..."))
                 val cfgJson = intent.getStringExtra(EXTRA_CONFIG_JSON).orEmpty()
                 if (cfgJson.isBlank()) {
-                    stopForegroundAndSelf()
+                    stopForegroundAndSelf(startId)
                     return START_NOT_STICKY
                 }
                 startNewSession(cfgJson)
@@ -181,6 +187,15 @@ class LanPartyVpnService : VpnService() {
             cur.copy(
                 running = true,
                 signalingState = "connecting",
+                roomCode = "",
+                virtualIp = "",
+                hostIp = "",
+                subnetCidr = "",
+                hostPathKind = "",
+                hostPathTier = "",
+                hostRttMs = 0.0,
+                hostHasRtt = false,
+                members = emptyList(),
                 message = "正在探测网络并连接房间...",
                 lastError = "",
             )
@@ -189,9 +204,9 @@ class LanPartyVpnService : VpnService() {
 
         val scopedCallback = object : Callback {
             override fun openTunnel(virtualIP: String, subnetCIDR: String, mtu: Int): Int =
-                this@LanPartyVpnService.openTunnel(virtualIP, subnetCIDR, mtu)
+                this@LanPartyVpnService.openTunnel(myGen, virtualIP, subnetCIDR, mtu)
 
-            override fun closeTunnel() = this@LanPartyVpnService.closeTunnel()
+            override fun closeTunnel() = this@LanPartyVpnService.closeTunnel(myGen)
 
             override fun onEvent(eventJSON: String) =
                 this@LanPartyVpnService.onSessionEvent(myGen, eventJSON)
@@ -199,9 +214,11 @@ class LanPartyVpnService : VpnService() {
 
         val scopedStreamCallback = object : StreamCallback {
             override fun onStreamState(stateJSON: String) {
-                if (sessionGen != myGen) return
-                runCatching {
-                    VpnStateStore.updateStreamState(JsonParsers.parseStreamState(stateJSON))
+                synchronized(sessionLock) {
+                    if (sessionGen != myGen) return
+                    runCatching {
+                        VpnStateStore.updateStreamState(JsonParsers.parseStreamState(stateJSON))
+                    }
                 }
             }
 
@@ -237,45 +254,76 @@ class LanPartyVpnService : VpnService() {
         } catch (e: Exception) {
             val errMsg = e.message ?: "启动失败"
             VpnStateStore.appendLog("error", errMsg)
-            val isCurrent = synchronized(sessionLock) { sessionGen == myGen }
-            if (isCurrent) {
-                VpnStateStore.updateState { cur ->
-                    cur.copy(
-                        running = false,
-                        signalingState = "disconnected",
-                        message = "启动失败",
-                        lastError = errMsg,
-                    )
+            var stopGen = -1L
+            var stopId = 0
+            synchronized(sessionLock) {
+                if (sessionGen == myGen) {
+                    stopGen = ++sessionGen
+                    stopId = lastStartId
+                    VpnStateStore.updateState { cur ->
+                        cur.copy(
+                            running = false,
+                            signalingState = "disconnected",
+                            roomCode = "",
+                            virtualIp = "",
+                            hostIp = "",
+                            subnetCidr = "",
+                            hostPathKind = "",
+                            hostPathTier = "",
+                            hostRttMs = 0.0,
+                            hostHasRtt = false,
+                            members = emptyList(),
+                            message = "启动失败",
+                            lastError = errMsg,
+                        )
+                    }
                 }
-                stopForegroundAndSelf()
+            }
+            if (stopGen > 0L) {
+                scheduleStopForegroundAndSelf(stopGen, stopId)
             }
         }
     }
 
     private fun stopActiveSession() {
         val current: Session?
+        val stopGen: Long
+        val stopId: Int
         synchronized(sessionLock) {
             current = session
             session = null
-            sessionGen++
+            stopGen = ++sessionGen
+            stopId = lastStartId
             VpnStateStore.activeSession = null
+            VpnStateStore.resetStreamState()
+            VpnStateStore.updateState { cur ->
+                cur.copy(
+                    running = false,
+                    signalingState = "disconnected",
+                    roomCode = "",
+                    virtualIp = "",
+                    hostIp = "",
+                    subnetCidr = "",
+                    hostPathKind = "",
+                    hostPathTier = "",
+                    hostRttMs = 0.0,
+                    hostHasRtt = false,
+                    members = emptyList(),
+                    message = "已断开",
+                )
+            }
         }
         if (current != null) {
             runCatching { current.setStreamCallback(null) }
             current.stop()
         }
-        VpnStateStore.resetStreamState()
-        VpnStateStore.updateState { cur ->
-            cur.copy(
-                running = false,
-                signalingState = "disconnected",
-                message = "已断开",
-            )
-        }
-        stopForegroundAndSelf()
+        scheduleStopForegroundAndSelf(stopGen, stopId)
     }
 
-    private fun openTunnel(virtualIP: String, subnetCIDR: String, mtu: Int): Int {
+    private fun openTunnel(gen: Long, virtualIP: String, subnetCIDR: String, mtu: Int): Int {
+        if (synchronized(sessionLock) { sessionGen != gen }) {
+            throw IllegalStateException("会话已过期，取消建立旧虚拟网卡")
+        }
         val (networkAddr, prefixLen) = parseIpv4Cidr(subnetCIDR)
         val safeMtu = mtu.coerceIn(1200, 1500)
 
@@ -295,62 +343,79 @@ class LanPartyVpnService : VpnService() {
         val pfd = builder.establish()
             ?: throw IllegalStateException("Android VpnService.establish() 返回空句柄，请重新授予 VPN 权限")
 
+        if (synchronized(sessionLock) { sessionGen != gen }) {
+            runCatching { pfd.close() }
+            throw IllegalStateException("会话已切换，关闭过期虚拟网卡句柄")
+        }
+
         VpnStateStore.appendLog("vpn", "虚拟网卡已就绪：$virtualIP/$prefixLen (MTU=$safeMtu)")
         // Detach FD ownership to Go's FDTUN (closed cleanly when WireGuard engine shuts down).
         return pfd.detachFd()
     }
 
-    private fun closeTunnel() {
-        VpnStateStore.appendLog("vpn", "虚拟网卡已关闭")
+    private fun closeTunnel(gen: Long) {
+        if (synchronized(sessionLock) { sessionGen == gen }) {
+            VpnStateStore.appendLog("vpn", "虚拟网卡已关闭")
+        }
     }
 
     private fun onSessionEvent(gen: Long, eventJSON: String) {
-        if (sessionGen != gen) {
-            return
-        }
         try {
             val evt = JSONObject(eventJSON)
             val type = evt.optString("type")
             if (type == "log") {
-                VpnStateStore.appendLog(
-                    evt.optString("tag", "core"),
-                    evt.optString("message"),
-                )
+                if (synchronized(sessionLock) { sessionGen == gen }) {
+                    VpnStateStore.appendLog(
+                        evt.optString("tag", "core"),
+                        evt.optString("message"),
+                    )
+                }
                 return
             }
 
-            val snapObj = evt.optJSONObject("snapshot")
-            if (snapObj != null) {
-                VpnStateStore.updateState { cur ->
-                    JsonParsers.parseSnapshot(snapObj, cur.logs)
+            var notifSubtitle: String? = null
+            var stopGen = -1L
+            var stopId = 0
+
+            synchronized(sessionLock) {
+                if (sessionGen != gen) {
+                    return
+                }
+                val snapObj = evt.optJSONObject("snapshot")
+                if (snapObj != null) {
+                    VpnStateStore.updateState { cur ->
+                        JsonParsers.parseSnapshot(snapObj, cur.logs)
+                    }
+                }
+                val latest = VpnStateStore.state.value
+                when (type) {
+                    "ready", "path", "snapshot", "signaling" -> {
+                        notifSubtitle = buildNotificationText(latest)
+                    }
+                    "stopped" -> {
+                        val err = evt.optString("error")
+                        if (err.isNotBlank()) {
+                            VpnStateStore.appendLog("error", err)
+                        }
+                        session = null
+                        VpnStateStore.activeSession = null
+                        stopGen = ++sessionGen
+                        stopId = lastStartId
+                        VpnStateStore.resetStreamState()
+                    }
                 }
             }
 
-            val latest = VpnStateStore.state.value
-            when (type) {
-                "ready", "path", "snapshot", "signaling" -> {
-                    val subtitle = buildNotificationText(latest)
-                    updateNotification(subtitle)
-                }
-                "stopped" -> {
-                    val err = evt.optString("error")
-                    if (err.isNotBlank()) {
-                        VpnStateStore.appendLog("error", err)
-                    }
-                    val shouldStop = synchronized(sessionLock) {
-                        if (sessionGen == gen) {
-                            session = null
-                            VpnStateStore.activeSession = null
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    if (shouldStop) {
-                        VpnStateStore.resetStreamState()
-                        stopForegroundAndSelf()
+            if (notifSubtitle != null) {
+                val text = notifSubtitle!!
+                mainHandler.post {
+                    if (synchronized(sessionLock) { sessionGen == gen }) {
+                        updateNotification(text)
                     }
                 }
+            }
+            if (stopGen > 0L) {
+                scheduleStopForegroundAndSelf(stopGen, stopId)
             }
         } catch (_: Exception) {
         }
@@ -434,10 +499,27 @@ class LanPartyVpnService : VpnService() {
         mgr.notify(NOTIFICATION_ID, buildNotification(text))
     }
 
-    private fun stopForegroundAndSelf() {
+    private fun scheduleStopForegroundAndSelf(expectedGen: Long, startId: Int) {
+        val action = Runnable {
+            if (synchronized(sessionLock) { sessionGen == expectedGen }) {
+                stopForegroundAndSelf(startId)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run()
+        } else {
+            mainHandler.post(action)
+        }
+    }
+
+    private fun stopForegroundAndSelf(startId: Int = 0) {
         lastNotificationText = ""
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        if (startId > 0) {
+            stopSelfResult(startId)
+        } else {
+            stopSelf()
+        }
     }
 
     private fun parseIpv4Cidr(cidr: String): Pair<String, Int> {

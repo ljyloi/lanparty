@@ -56,11 +56,23 @@ type linuxEncoderPlan struct {
 
 var (
 	linuxPlanMu     sync.Mutex
+	linuxProbeMu    sync.Mutex
 	linuxPlanReady  bool
 	linuxCachedPlan linuxEncoderPlan
 )
 
 func getLinuxEncoderPlan() linuxEncoderPlan {
+	linuxPlanMu.Lock()
+	if linuxPlanReady {
+		plan := linuxCachedPlan
+		linuxPlanMu.Unlock()
+		return plan
+	}
+	linuxPlanMu.Unlock()
+
+	linuxProbeMu.Lock()
+	defer linuxProbeMu.Unlock()
+
 	linuxPlanMu.Lock()
 	if linuxPlanReady {
 		plan := linuxCachedPlan
@@ -668,14 +680,16 @@ type linuxVideoSource struct {
 	sourceKind string
 	title      string
 
-	mu         sync.Mutex
-	codec      protocol.StreamCodec
-	target     ABRTarget
-	reconfigCh chan struct{}
-	cancel     context.CancelFunc
-	done       chan struct{}
-	closed     bool
-	fallback   *SyntheticSource
+	mu            sync.Mutex
+	codec         protocol.StreamCodec
+	target        ABRTarget
+	appliedTarget ABRTarget
+	hasApplied    bool
+	reconfigCh    chan struct{}
+	cancel        context.CancelFunc
+	done          chan struct{}
+	closed        bool
+	fallback      *SyntheticSource
 }
 
 func newLinuxVideoSource(plan linuxEncoderPlan, sourceID, sourceKind, title string, initialCodec protocol.StreamCodec, initial ABRTarget) *linuxVideoSource {
@@ -729,7 +743,10 @@ func (s *linuxVideoSource) SetCodec(codec protocol.StreamCodec) {
 
 func (s *linuxVideoSource) SetTarget(t ABRTarget) {
 	s.mu.Lock()
-	prev := s.target
+	base := s.target
+	if s.hasApplied {
+		base = s.appliedTarget
+	}
 	s.target = t
 	fb := s.fallback
 	s.mu.Unlock()
@@ -737,7 +754,7 @@ func (s *linuxVideoSource) SetTarget(t ABRTarget) {
 		fb.SetTarget(t)
 		return
 	}
-	if prev.Width != t.Width || prev.Height != t.Height || prev.FPS != t.FPS || bitrateDeltaExceeds(prev.BitrateKbps, t.BitrateKbps, 25) {
+	if base.Width != t.Width || base.Height != t.Height || base.FPS != t.FPS || bitrateDeltaExceeds(base.BitrateKbps, t.BitrateKbps, 25) {
 		s.notifyReconfig()
 	}
 }
@@ -843,6 +860,8 @@ func (s *linuxVideoSource) runLoop(ctx context.Context, onFrame func(EncodedFram
 		s.mu.Lock()
 		wantTarget := s.target
 		wantCodec := s.codec
+		s.appliedTarget = wantTarget
+		s.hasApplied = true
 		s.drainReconfigLocked()
 		s.mu.Unlock()
 
@@ -1303,7 +1322,9 @@ func resolveLinuxMonitorDevice(pactlPath string) string {
 	}
 	// Fallback for PulseAudio < 14.0 where `pactl get-default-sink` is unavailable.
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	infoOut, err := exec.CommandContext(ctx2, pactlPath, "info").Output()
+	infoCmd := exec.CommandContext(ctx2, pactlPath, "info")
+	infoCmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
+	infoOut, err := infoCmd.Output()
 	cancel2()
 	if err == nil {
 		if sink := parsePactlDefaultSinkFromInfo(string(infoOut)); sink != "" {
@@ -1316,8 +1337,9 @@ func resolveLinuxMonitorDevice(pactlPath string) string {
 func buildLinuxAudioArgs(toolPath string, monitorDevice string) ([]string, bool) {
 	base := filepath.Base(toolPath)
 	if base == "pw-record" {
-		// Explicitly capture desktop playback sink monitor rather than the default microphone.
+		// Explicitly capture desktop playback sink monitor as raw S16LE PCM rather than Sun .au big-endian.
 		return []string{
+			"--raw",
 			"-P", "stream.capture.sink=true",
 			"--latency", "20ms",
 			"--format", "s16",
