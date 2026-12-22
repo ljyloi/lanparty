@@ -31,6 +31,11 @@ type Server struct {
 
 	activeWS           atomic.Int64
 	voiceSurvivalGrace time.Duration
+	topoCooldown       time.Duration
+
+	topoMu         sync.Mutex
+	topoRateMu     sync.Mutex
+	lastTopoSwitch map[uint64]time.Time
 
 	timersMu    sync.Mutex
 	nextTimerID uint64
@@ -63,6 +68,8 @@ func New(cfg Config) *Server {
 		hub:                newSignalingHub(),
 		releaseProxy:       newReleaseProxy(),
 		voiceSurvivalGrace: defaultVoiceSurvivalGrace,
+		topoCooldown:       wsTopologySwitchMinInterval,
+		lastTopoSwitch:     make(map[uint64]time.Time),
 		graceTimers:        make(map[uint64]*time.Timer),
 	}
 }

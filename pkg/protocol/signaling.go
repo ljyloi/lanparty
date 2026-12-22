@@ -174,18 +174,19 @@ func (e Endpoints) CandidateList() []string {
 // JoinRoomRequest is sent by a host creating a room or a guest joining one.
 // Setting ResumeToken reclaims an existing session during the server's reconnect grace window.
 type JoinRoomRequest struct {
-	RoomCode    string       `json:"room_code"`
-	GroupSecret string       `json:"group_secret,omitempty"`
-	RoomPass    string       `json:"room_password,omitempty"`
-	Role        Role         `json:"role"`
-	PlayerName  string       `json:"player_name,omitempty"`
-	Game        string       `json:"game,omitempty"`
-	Title       string       `json:"title,omitempty"`
-	GamePort    uint16       `json:"game_port,omitempty"`
-	Topology    TopologyMode `json:"topology,omitempty"` // Optional initial topology when creating a room ("star" | "mesh")
-	WGPubKey    string       `json:"wg_pubkey"`
-	Endpoints   Endpoints    `json:"endpoints"`
-	ResumeToken string       `json:"resume_token,omitempty"`
+	RoomCode                string       `json:"room_code"`
+	GroupSecret             string       `json:"group_secret,omitempty"`
+	RoomPass                string       `json:"room_password,omitempty"`
+	Role                    Role         `json:"role"`
+	PlayerName              string       `json:"player_name,omitempty"`
+	Game                    string       `json:"game,omitempty"`
+	Title                   string       `json:"title,omitempty"`
+	GamePort                uint16       `json:"game_port,omitempty"`
+	Topology                TopologyMode `json:"topology,omitempty"`                  // Optional initial topology when creating a room ("star" | "mesh")
+	SupportsDynamicTopology bool         `json:"supports_dynamic_topology,omitempty"` // True for Stage 2+ clients able to hot-switch topology & survive owner exit
+	WGPubKey                string       `json:"wg_pubkey"`
+	Endpoints               Endpoints    `json:"endpoints"`
+	ResumeToken             string       `json:"resume_token,omitempty"`
 }
 
 // RoomMember describes a participant in the room for live roster display,

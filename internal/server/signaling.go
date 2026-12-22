@@ -21,6 +21,7 @@ const (
 	wsSendQueueSize             = 256
 	wsEndpointUpdateMinInterval = 250 * time.Millisecond
 	wsShortcutMinInterval       = 500 * time.Millisecond
+	wsTopologySwitchMinInterval = 400 * time.Millisecond
 	wsInboundMsgRateLimit       = 40.0
 	wsInboundMsgBurst           = 80.0
 )
@@ -180,23 +181,25 @@ func (c *wsClient) sendError(code, msg string) {
 }
 
 type signalingHub struct {
-	mu          sync.RWMutex
-	all         map[*wsClient]struct{}          // all active WS connections (for graceful shutdown)
-	clients     map[uint64]*wsClient            // peerID -> client
-	peerRoomID  map[uint64]uint64               // peerID -> RoomID
-	rooms       map[string]map[uint64]*wsClient // roomCode -> peerID -> client
-	hosts       map[string]*wsClient            // roomCode -> host client
-	hostRoomIDs map[string]uint64               // roomCode -> host's RoomID
+	mu              sync.RWMutex
+	all             map[*wsClient]struct{}          // all active WS connections (for graceful shutdown)
+	clients         map[uint64]*wsClient            // peerID -> client
+	peerRoomID      map[uint64]uint64               // peerID -> RoomID
+	rooms           map[string]map[uint64]*wsClient // roomCode -> peerID -> client
+	hosts           map[string]*wsClient            // roomCode -> current room owner client
+	hostRoomIDs     map[string]uint64               // roomCode -> owner's RoomID
+	hostTopologyRev map[string]uint64               // roomCode -> latest TopologyRev applied to hosts[roomCode]
 }
 
 func newSignalingHub() *signalingHub {
 	return &signalingHub{
-		all:         make(map[*wsClient]struct{}),
-		clients:     make(map[uint64]*wsClient),
-		peerRoomID:  make(map[uint64]uint64),
-		rooms:       make(map[string]map[uint64]*wsClient),
-		hosts:       make(map[string]*wsClient),
-		hostRoomIDs: make(map[string]uint64),
+		all:             make(map[*wsClient]struct{}),
+		clients:         make(map[uint64]*wsClient),
+		peerRoomID:      make(map[uint64]uint64),
+		rooms:           make(map[string]map[uint64]*wsClient),
+		hosts:           make(map[string]*wsClient),
+		hostRoomIDs:     make(map[string]uint64),
+		hostTopologyRev: make(map[string]uint64),
 	}
 }
 
@@ -237,6 +240,9 @@ func (h *signalingHub) register(roomCode string, roomID, peerID uint64, role pro
 	}
 	h.rooms[roomCode][peerID] = c
 	if role == protocol.RoleHost {
+		if h.hostRoomIDs[roomCode] != roomID {
+			h.hostTopologyRev[roomCode] = 0
+		}
 		h.hosts[roomCode] = c
 		h.hostRoomIDs[roomCode] = roomID
 	}
@@ -259,6 +265,7 @@ func (h *signalingHub) detachClient(roomCode string, peerID uint64, c *wsClient)
 	if h.hosts[roomCode] == c {
 		delete(h.hosts, roomCode)
 		delete(h.hostRoomIDs, roomCode)
+		delete(h.hostTopologyRev, roomCode)
 	}
 }
 
@@ -283,6 +290,7 @@ func (h *signalingHub) detachPeerInRoom(roomCode string, roomID, peerID uint64) 
 	if cl != nil && h.hosts[roomCode] == cl && (roomID == 0 || h.hostRoomIDs[roomCode] == roomID) {
 		delete(h.hosts, roomCode)
 		delete(h.hostRoomIDs, roomCode)
+		delete(h.hostTopologyRev, roomCode)
 	}
 }
 
@@ -308,6 +316,7 @@ func (h *signalingHub) unregisterPeers(roomCode string, roomID, leavingPeerID ui
 			if h.hosts[roomCode] == cl && (roomID == 0 || h.hostRoomIDs[roomCode] == roomID) {
 				delete(h.hosts, roomCode)
 				delete(h.hostRoomIDs, roomCode)
+				delete(h.hostTopologyRev, roomCode)
 			}
 			delete(h.clients, pid)
 			delete(h.peerRoomID, pid)
@@ -325,6 +334,7 @@ func (h *signalingHub) unregisterPeers(roomCode string, roomID, leavingPeerID ui
 		if h.hostRoomIDs[roomCode] == roomID || roomID == 0 {
 			delete(h.hosts, roomCode)
 			delete(h.hostRoomIDs, roomCode)
+			delete(h.hostTopologyRev, roomCode)
 		}
 		return nil, others
 	}
@@ -334,23 +344,45 @@ func (h *signalingHub) unregisterPeers(roomCode string, roomID, leavingPeerID ui
 		if len(h.rooms[roomCode]) == 0 {
 			delete(h.hosts, roomCode)
 			delete(h.hostRoomIDs, roomCode)
+			delete(h.hostTopologyRev, roomCode)
 		}
 	}
 	return host, nil
 }
 
-func (h *signalingHub) setHost(roomCode string, roomID uint64, c *wsClient) {
+func (h *signalingHub) setHost(roomCode string, roomID, topoRev, ownerPeerID uint64, c *wsClient) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if curRoomID := h.hostRoomIDs[roomCode]; curRoomID != 0 && roomID != 0 && curRoomID != roomID {
+		return
+	}
+	if curRoomID := h.hostRoomIDs[roomCode]; curRoomID == roomID && topoRev != 0 && topoRev < h.hostTopologyRev[roomCode] {
+		return
+	}
 	if c == nil {
 		if roomID == 0 || h.hostRoomIDs[roomCode] == roomID {
+			if ownerPeerID != 0 {
+				if live := h.rooms[roomCode][ownerPeerID]; live != nil && (roomID == 0 || h.peerRoomID[ownerPeerID] == roomID) {
+					h.hosts[roomCode] = live
+					h.hostRoomIDs[roomCode] = roomID
+					h.hostTopologyRev[roomCode] = topoRev
+					return
+				}
+			}
 			delete(h.hosts, roomCode)
 			delete(h.hostRoomIDs, roomCode)
+			delete(h.hostTopologyRev, roomCode)
 		}
 		return
 	}
+	if ownerPeerID != 0 {
+		if h.rooms[roomCode][ownerPeerID] != c || (roomID != 0 && h.peerRoomID[ownerPeerID] != roomID) {
+			return
+		}
+	}
 	h.hosts[roomCode] = c
 	h.hostRoomIDs[roomCode] = roomID
+	h.hostTopologyRev[roomCode] = topoRev
 }
 
 func (h *signalingHub) hostOf(roomCode string) *wsClient {
@@ -557,6 +589,13 @@ func (s *Server) handleSignalingWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) subnetCIDR() string {
+	if s.cfg.SubnetCIDR != "" {
+		return s.cfg.SubnetCIDR
+	}
+	return protocol.VirtualSubnetCIDR
+}
+
 func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 	req, err := protocol.UnmarshalPayload[protocol.JoinRoomRequest](env)
 	if err != nil {
@@ -568,13 +607,14 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 	// Clean up any previous room membership on this same connection first.
 	s.cleanupClient(client, true)
 
-	member, peers, resumed, err := s.lobby.JoinOrResume(req)
+	member, peers, topoSnap, roster, resumed, err := s.lobby.JoinOrResumeWithTopology(req)
 	if err != nil {
 		client.sendError(errorCodeFor(err), err.Error())
 		return
 	}
 
 	relayAddr := s.advertisedRelayAddr()
+	subnetCIDR := s.subnetCIDR()
 	if resumed {
 		s.relay.EnsureSessionInRoom(req.RoomCode, member.RoomID, member.PeerID, member.RelayToken)
 	} else {
@@ -594,22 +634,21 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 	client.authed = true
 	client.mu.Unlock()
 
-	topoSnap, _ := s.lobby.RoomTopologySnapshot(req.RoomCode)
-	peerInfos := PeerInfosForMember(topoSnap, member.PeerID, s.cfg.SubnetCIDR, relayAddr)
+	peerInfos := PeerInfosForMember(topoSnap, member.PeerID, subnetCIDR, relayAddr)
+	memberAllowedForNeighbor := func(snap *RoomTopologySnapshot, neighborPeerID uint64) []string {
+		if snap != nil && snap.Mode == protocol.TopologyStar && snap.HubPeerID == member.PeerID && neighborPeerID != member.PeerID {
+			return []string{subnetCIDR}
+		}
+		if member.VirtualIP != "" {
+			return []string{member.VirtualIP + "/32"}
+		}
+		return nil
+	}
 
 	// Notify existing connected topology neighbors BEFORE returning room_joined to the joining peer
 	// so every neighbor already has this peer's WireGuard public key configured ahead of the first handshake.
 	neighborClients := make(map[uint64]*wsClient, len(peers))
 	if !resumed {
-		memberAllowedForNeighbor := func(neighborPeerID uint64) []string {
-			if topoSnap != nil && topoSnap.Mode == protocol.TopologyStar && topoSnap.HubPeerID == member.PeerID && neighborPeerID != member.PeerID {
-				return []string{s.cfg.SubnetCIDR}
-			}
-			if member.VirtualIP != "" {
-				return []string{member.VirtualIP + "/32"}
-			}
-			return nil
-		}
 		for _, p := range peers {
 			nClient := s.hub.memberInRoomID(req.RoomCode, member.RoomID, p.PeerID)
 			if nClient == nil {
@@ -620,7 +659,7 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 			nVirtIP := nClient.virtIP
 			nClient.mu.RUnlock()
 			info := memberToPeerInfo(member, relayAddr)
-			info.AllowedIPs = memberAllowedForNeighbor(p.PeerID)
+			info.AllowedIPs = memberAllowedForNeighbor(topoSnap, p.PeerID)
 			_ = nClient.send(protocol.MsgPeerSync, protocol.PeerSyncEvent{
 				RoomCode:   req.RoomCode,
 				AssignedIP: nVirtIP,
@@ -629,13 +668,12 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 		}
 	}
 
-	roster := s.lobby.RoomRoster(req.RoomCode)
 	resp := protocol.RoomJoinedResponse{
 		RoomCode:    req.RoomCode,
 		PeerID:      member.PeerID,
 		Role:        member.Role,
 		AssignedIP:  member.VirtualIP,
-		SubnetCIDR:  s.cfg.SubnetCIDR,
+		SubnetCIDR:  subnetCIDR,
 		MTU:         s.cfg.MTU,
 		RelayAddr:   relayAddr,
 		Echo2Addr:   s.advertisedEcho2Addr(),
@@ -660,7 +698,7 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 
 	// Register into the hub and enqueue room_joined atomically under client.sendMu so:
 	// 1. Any client that receives room_joined is guaranteed to already be visible in hub.
-	// 2. No concurrent room_roster / peer_sync broadcast can overtake room_joined in sendCh.
+	// 2. No concurrent room_roster / peer_sync / topology_update can overtake room_joined in sendCh.
 	// 3. Re-check lobby membership after hub+relay registration to eliminate TOCTOU leaks
 	//    if the room closed concurrently while onJoinRoom was in flight.
 	client.sendMu.Lock()
@@ -720,31 +758,71 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 		return
 	}
 
+	// Catch-up check (fixes P0-2): if a topology transition or concurrent Mesh/Hub neighbor join
+	// occurred between JoinOrResumeWithTopology and s.hub.register, deliver the delta to client.
+	curSnap, curOK := s.lobby.RoomTopologySnapshot(req.RoomCode)
+	if curOK && curSnap.RoomID == member.RoomID {
+		if topoSnap == nil || curSnap.TopologyRev > topoSnap.TopologyRev {
+			for _, m := range curSnap.Members {
+				if m.PeerID == member.PeerID {
+					client.mu.Lock()
+					if client.roomCode == req.RoomCode && client.roomID == member.RoomID && client.connID == member.ConnID {
+						client.role = m.Role
+					}
+					client.mu.Unlock()
+					break
+				}
+			}
+			_ = client.send(protocol.MsgRoomTopologyUpdate, protocol.RoomTopologyUpdateEvent{
+				RoomCode:    curSnap.RoomCode,
+				TopologyRev: curSnap.TopologyRev,
+				Mode:        curSnap.Mode,
+				OwnerPeerID: curSnap.OwnerPeerID,
+				HubPeerID:   curSnap.HubPeerID,
+				HubIP:       curSnap.HubIP,
+				Reason:      curSnap.Reason,
+				Peers:       PeerInfosForMember(curSnap, member.PeerID, subnetCIDR, relayAddr),
+			})
+			topoSnap = curSnap
+		} else if curSnap.Mode == protocol.TopologyMesh || (curSnap.Mode == protocol.TopologyStar && curSnap.HubPeerID == member.PeerID) {
+			knownPeers := make(map[uint64]bool, len(peerInfos))
+			for _, p := range peerInfos {
+				knownPeers[p.PeerID] = true
+			}
+			for _, pi := range PeerInfosForMember(curSnap, member.PeerID, subnetCIDR, relayAddr) {
+				if !knownPeers[pi.PeerID] {
+					_ = client.send(protocol.MsgPeerSync, protocol.PeerSyncEvent{
+						RoomCode:   req.RoomCode,
+						AssignedIP: member.VirtualIP,
+						Peer:       pi,
+					})
+				}
+			}
+		}
+	}
+
 	// Coordinate simultaneous UDP hole punching with all active topology neighbors.
-	// On resume, also push refreshed PeerSync to every neighbor.
+	// Always send PeerSync to any neighbor that wasn't registered in s.hub during the pre-register pass
+	// (eliminates asymmetric blackholes on concurrent Mesh joins and Star Hub resume+join).
 	baseStartMs := time.Now().Add(100 * time.Millisecond).UnixMilli()
 	staggerMs := int64(0)
 	if len(peers) > 4 {
 		staggerMs = 40
 	}
 	for idx, p := range peers {
-		nClient := neighborClients[p.PeerID]
+		nClient, alreadySynced := neighborClients[p.PeerID]
 		if nClient == nil {
 			nClient = s.hub.memberInRoomID(req.RoomCode, member.RoomID, p.PeerID)
 		}
 		if nClient == nil {
 			continue
 		}
-		if resumed {
+		if resumed || !alreadySynced {
 			nClient.mu.RLock()
 			nVirtIP := nClient.virtIP
 			nClient.mu.RUnlock()
 			info := memberToPeerInfo(member, relayAddr)
-			if topoSnap != nil && topoSnap.Mode == protocol.TopologyStar && topoSnap.HubPeerID == member.PeerID {
-				info.AllowedIPs = []string{s.cfg.SubnetCIDR}
-			} else if member.VirtualIP != "" {
-				info.AllowedIPs = []string{member.VirtualIP + "/32"}
-			}
+			info.AllowedIPs = memberAllowedForNeighbor(topoSnap, p.PeerID)
 			_ = nClient.send(protocol.MsgPeerSync, protocol.PeerSyncEvent{
 				RoomCode:   req.RoomCode,
 				AssignedIP: nVirtIP,
@@ -801,13 +879,22 @@ func (s *Server) onSetRoomTopology(client *wsClient, env protocol.Envelope) {
 		return
 	}
 
-	prevSnap, prevOK := s.lobby.RoomTopologySnapshot(roomCode)
-	if !prevOK || (roomID != 0 && prevSnap.RoomID != roomID) {
-		client.sendError(errorCodeFor(ErrRoomNotFound), ErrRoomNotFound.Error())
-		return
+	// Enforce per-room cooldown only for authorized owners so non-owners cannot grief cooldown.
+	if s.topoCooldown > 0 && roomID != 0 && s.lobby.IsRoomOwner(roomCode, peerID) {
+		now := time.Now()
+		s.topoRateMu.Lock()
+		last := s.lastTopoSwitch[roomID]
+		s.topoRateMu.Unlock()
+		if !last.IsZero() && now.Sub(last) < s.topoCooldown {
+			client.sendError("rate_limited", "topology switch cooldown active")
+			return
+		}
 	}
 
-	nextSnap, changed, err := s.lobby.SetRoomTopology(roomCode, peerID, req)
+	s.topoMu.Lock()
+	defer s.topoMu.Unlock()
+
+	nextSnap, changed, err := s.lobby.SetRoomTopology(roomCode, roomID, peerID, req)
 	if err != nil {
 		client.sendError(errorCodeFor(err), err.Error())
 		return
@@ -815,7 +902,12 @@ func (s *Server) onSetRoomTopology(client *wsClient, env protocol.Envelope) {
 	if !changed {
 		return
 	}
-	s.applyTopologyTransition(nextSnap, prevSnap.VoiceHubPeerID, true)
+	if s.topoCooldown > 0 && nextSnap.RoomID != 0 {
+		s.topoRateMu.Lock()
+		s.lastTopoSwitch[nextSnap.RoomID] = time.Now()
+		s.topoRateMu.Unlock()
+	}
+	s.applyTopologyTransitionLocked(nextSnap, true)
 	log.Printf("[signaling] topology updated room=%s rev=%d mode=%s owner=%d hub=%d by=%d",
 		nextSnap.RoomCode, nextSnap.TopologyRev, nextSnap.Mode, nextSnap.OwnerPeerID, nextSnap.HubPeerID, peerID)
 }
@@ -832,27 +924,27 @@ func (s *Server) onTransferRoomOwner(client *wsClient, env protocol.Envelope) {
 		return
 	}
 
-	prevSnap, prevOK := s.lobby.RoomTopologySnapshot(roomCode)
-	if !prevOK || (roomID != 0 && prevSnap.RoomID != roomID) {
-		client.sendError(errorCodeFor(ErrRoomNotFound), ErrRoomNotFound.Error())
-		return
-	}
+	s.topoMu.Lock()
+	defer s.topoMu.Unlock()
 
-	nextSnap, err := s.lobby.TransferRoomOwner(roomCode, peerID, req.TargetPeerID)
+	nextSnap, err := s.lobby.TransferRoomOwner(roomCode, roomID, peerID, req.TargetPeerID)
 	if err != nil {
 		client.sendError(errorCodeFor(err), err.Error())
 		return
 	}
-	s.applyTopologyTransition(nextSnap, prevSnap.VoiceHubPeerID, false)
+	s.applyTopologyTransitionLocked(nextSnap, false)
 	log.Printf("[signaling] owner transferred room=%s rev=%d old_owner=%d new_owner=%d hub=%d",
 		nextSnap.RoomCode, nextSnap.TopologyRev, peerID, nextSnap.OwnerPeerID, nextSnap.HubPeerID)
 }
 
-func (s *Server) applyTopologyTransition(snap *RoomTopologySnapshot, prevVoiceHubPeerID uint64, triggerPunches bool) {
+// applyTopologyTransitionLocked executes all control-plane side effects of a topology/ownership
+// change while holding s.topoMu so concurrent room transitions never interleave out of order.
+func (s *Server) applyTopologyTransitionLocked(snap *RoomTopologySnapshot, triggerPunches bool) {
 	if snap == nil {
 		return
 	}
 	relayAddr := s.advertisedRelayAddr()
+	subnetCIDR := s.subnetCIDR()
 
 	// 1. Sync wsClient.role and signalingHub host pointer for all connected members.
 	var ownerClient *wsClient
@@ -874,9 +966,24 @@ func (s *Server) applyTopologyTransition(snap *RoomTopologySnapshot, prevVoiceHu
 			ownerClient = cl
 		}
 	}
-	s.hub.setHost(snap.RoomCode, snap.RoomID, ownerClient)
+	s.hub.setHost(snap.RoomCode, snap.RoomID, snap.TopologyRev, snap.OwnerPeerID, ownerClient)
 
-	// 2. Broadcast tailored RoomTopologyUpdateEvent (with exact AllowedIPs per recipient).
+	// 2. Migrate room voice HostSFU BEFORE broadcasting MsgRoomTopologyUpdate (fixes P1-1!)
+	//    so a fast Stage 2 agent binding VirtualUDP HostSFU on MsgRoomTopologyUpdate cannot have
+	//    its HostReady=true report overwritten by a trailing onRoomVoiceHubChanged reset.
+	if snap.PrevVoiceHubPeerID != snap.VoiceHubPeerID {
+		s.onRoomVoiceHubChanged(
+			snap.RoomCode,
+			snap.RoomID,
+			snap.TopologyRev,
+			snap.VoiceHubPeerID,
+			snap.VoiceHubIP,
+			snap.VoiceHubOnline,
+			memberClients[snap.VoiceHubPeerID],
+		)
+	}
+
+	// 3. Broadcast tailored RoomTopologyUpdateEvent (with exact AllowedIPs per recipient).
 	for _, m := range snap.Members {
 		cl := memberClients[m.PeerID]
 		if cl == nil {
@@ -890,14 +997,17 @@ func (s *Server) applyTopologyTransition(snap *RoomTopologySnapshot, prevVoiceHu
 			HubPeerID:   snap.HubPeerID,
 			HubIP:       snap.HubIP,
 			Reason:      snap.Reason,
-			Peers:       PeerInfosForMember(snap, m.PeerID, s.cfg.SubnetCIDR, relayAddr),
+			Peers:       PeerInfosForMember(snap, m.PeerID, subnetCIDR, relayAddr),
 		})
 	}
 
-	// 3. Broadcast updated roster with fresh Role / IsOwner / IsHub flags.
+	// 4. Broadcast updated roster with fresh Role / IsOwner / IsHub flags (and recomputed StreamSync if active).
 	s.broadcastRoster(snap.RoomCode, snap.RoomID, 0)
+	if snap.StreamSync != nil {
+		s.broadcastStreamSync(snap.RoomCode, snap.RoomID, *snap.StreamSync)
+	}
 
-	// 4. Coordinate staggered simultaneous hole punching across active topology edges.
+	// 5. Coordinate staggered simultaneous hole punching across active topology edges.
 	if triggerPunches {
 		baseStartMs := time.Now().Add(100 * time.Millisecond).UnixMilli()
 		if snap.Mode == protocol.TopologyStar && snap.HubPeerID != 0 {
@@ -940,18 +1050,6 @@ func (s *Server) applyTopologyTransition(snap *RoomTopologySnapshot, prevVoiceHu
 			}
 		}
 	}
-
-	// 5. Migrate room voice HostSFU cleanly whenever the designated Voice Hub changed.
-	if prevVoiceHubPeerID != snap.VoiceHubPeerID {
-		s.onRoomVoiceHubChanged(
-			snap.RoomCode,
-			snap.RoomID,
-			snap.VoiceHubPeerID,
-			snap.VoiceHubIP,
-			snap.VoiceHubOnline,
-			memberClients[snap.VoiceHubPeerID],
-		)
-	}
 }
 
 func (s *Server) cleanupClient(client *wsClient, immediate bool) {
@@ -981,7 +1079,6 @@ func (s *Server) cleanupClient(client *wsClient, immediate bool) {
 		return
 	}
 
-	wasVoiceHub := s.lobby.IsRoomVoiceHub(roomCode, peerID)
 	s.hub.detachClient(roomCode, peerID, client)
 	gen, ok := s.lobby.MarkDisconnectedForConn(roomCode, peerID, connID)
 	if !ok {
@@ -990,8 +1087,8 @@ func (s *Server) cleanupClient(client *wsClient, immediate bool) {
 		}
 		return
 	}
-	if wasVoiceHub && s.lobby.IsMemberDisconnectedAtGen(roomCode, roomID, peerID, gen) {
-		s.onRoomHostOffline(roomCode, roomID)
+	if s.lobby.IsVoiceHubDisconnectedAtGen(roomCode, roomID, peerID, gen) {
+		s.onRoomHostOffline(roomCode, roomID, peerID)
 	}
 	if s.lobby.IsMemberDisconnectedAtGen(roomCode, roomID, peerID, gen) {
 		if shelfEvt, changed := s.lobby.MarkShelfOwnerOnline(roomCode, peerID, false); changed {
@@ -1017,20 +1114,16 @@ func (s *Server) cleanupClient(client *wsClient, immediate bool) {
 }
 
 func (s *Server) finalizeLeave(roomCode string, roomID, connID, peerID uint64, virtIP, wgPubKey string, fromGrace bool, expectedGen uint64) {
-	prevTopo, _ := s.lobby.RoomTopologySnapshot(roomCode)
+	s.topoMu.Lock()
+	defer s.topoMu.Unlock()
 
-	var (
-		left           *Member
-		evictedPeerIDs []uint64
-		roomClosed     bool
-		nextTopo       *RoomTopologySnapshot
-	)
+	var res LeaveResult
 	if fromGrace {
-		left, evictedPeerIDs, roomClosed, nextTopo = s.lobby.ExpireDisconnectedWithTopology(roomCode, peerID, expectedGen)
+		res = s.lobby.ExpireDisconnectedWithTopology(roomCode, peerID, expectedGen)
 	} else {
-		left, evictedPeerIDs, roomClosed, nextTopo = s.lobby.LeaveDetailed(roomCode, peerID, connID)
+		res = s.lobby.LeaveDetailed(roomCode, peerID, connID)
 	}
-	if left == nil {
+	if res.Left == nil {
 		// If the peer is no longer in this room instance (e.g., room already closed
 		// concurrently), ensure no orphaned relay/hub state remains for (peerID, roomID).
 		if roomID != 0 && peerID != 0 && !s.lobby.HasMemberInRoom(roomCode, roomID, peerID, 0) {
@@ -1039,27 +1132,32 @@ func (s *Server) finalizeLeave(roomCode string, roomID, connID, peerID uint64, v
 		}
 		return
 	}
-	if left.RoomID != 0 {
-		roomID = left.RoomID
+	if res.Left.RoomID != 0 {
+		roomID = res.Left.RoomID
 	}
 
-	if roomClosed {
-		s.relay.UnregisterPeers(evictedPeerIDs)
+	if res.RoomClosed {
+		s.relay.UnregisterPeers(res.EvictedPeerIDs)
+		if roomID != 0 {
+			s.topoRateMu.Lock()
+			delete(s.lastTopoSwitch, roomID)
+			s.topoRateMu.Unlock()
+		}
 	} else {
 		s.relay.UnregisterSessionInRoom(peerID, roomID)
 	}
 
-	_, others := s.hub.unregisterPeers(roomCode, roomID, peerID, evictedPeerIDs, roomClosed)
+	_, others := s.hub.unregisterPeers(roomCode, roomID, peerID, res.EvictedPeerIDs, res.RoomClosed)
 
 	leftEvt := protocol.PeerLeftEvent{
 		RoomCode:   roomCode,
 		PeerID:     peerID,
 		VirtualIP:  virtIP,
 		WGPubKey:   wgPubKey,
-		RoomClosed: roomClosed,
+		RoomClosed: res.RoomClosed,
 	}
 
-	if roomClosed {
+	if res.RoomClosed {
 		for _, cl := range others {
 			cl.mu.Lock()
 			if cl.roomCode == roomCode && (roomID == 0 || cl.roomID == roomID) {
@@ -1077,7 +1175,7 @@ func (s *Server) finalizeLeave(roomCode string, roomID, connID, peerID uint64, v
 		}
 		// Keep any active room voice channel alive on VPS SFU until the last voice member leaves.
 		s.onRoomClosedVoice(roomCode, roomID)
-		log.Printf("[signaling] room closed (empty) room=%s last_peer=%d", roomCode, peerID)
+		log.Printf("[signaling] room closed room=%s last_or_host_peer=%d", roomCode, peerID)
 		return
 	}
 
@@ -1088,23 +1186,19 @@ func (s *Server) finalizeLeave(roomCode string, roomID, connID, peerID uint64, v
 		s.broadcastStreamSync(roomCode, roomID, streamEvt)
 	}
 
-	// Notify peers that held a WireGuard edge to the leaving peer.
-	if prevTopo != nil && (prevTopo.Mode == protocol.TopologyMesh || prevTopo.HubPeerID == peerID) {
+	// Notify peers that held a WireGuard edge to the leaving peer using the atomic pre-leave mode/hub.
+	if res.PrevMode == protocol.TopologyMesh || res.PrevHubPeerID == peerID {
 		for _, cl := range s.hub.membersOfRoom(roomCode, roomID, 0) {
 			_ = cl.send(protocol.MsgPeerLeft, leftEvt)
 		}
-	} else if prevTopo != nil && prevTopo.HubPeerID != 0 {
-		if hubCl := s.hub.memberInRoomID(roomCode, roomID, prevTopo.HubPeerID); hubCl != nil {
+	} else if res.PrevHubPeerID != 0 {
+		if hubCl := s.hub.memberInRoomID(roomCode, roomID, res.PrevHubPeerID); hubCl != nil {
 			_ = hubCl.send(protocol.MsgPeerLeft, leftEvt)
 		}
 	}
 
-	if nextTopo != nil {
-		var prevVoiceHub uint64
-		if prevTopo != nil {
-			prevVoiceHub = prevTopo.VoiceHubPeerID
-		}
-		s.applyTopologyTransition(nextTopo, prevVoiceHub, nextTopo.Reason == "hub_left")
+	if res.NextTopo != nil {
+		s.applyTopologyTransitionLocked(res.NextTopo, res.NextTopo.Reason == "hub_left")
 	} else {
 		s.broadcastRoster(roomCode, roomID, 0)
 	}
@@ -1253,8 +1347,8 @@ func (s *Server) onEndpointsUpdate(client *wsClient, env protocol.Envelope) {
 		return
 	}
 
-	member, peers, ok := s.lobby.UpdateEndpoints(roomCode, peerID, req.Endpoints)
-	if !ok || (roomID != 0 && member.RoomID != 0 && member.RoomID != roomID) {
+	member, peers, topoMode, hubPeerID, ok := s.lobby.UpdateEndpointsWithTopology(roomCode, roomID, peerID, req.Endpoints)
+	if !ok {
 		return
 	}
 	if member.RoomID != 0 {
@@ -1262,8 +1356,8 @@ func (s *Server) onEndpointsUpdate(client *wsClient, env protocol.Envelope) {
 	}
 	s.broadcastRoster(roomCode, roomID, 0)
 
-	topoSnap, _ := s.lobby.RoomTopologySnapshot(roomCode)
 	relayAddr := s.advertisedRelayAddr()
+	subnetCIDR := s.subnetCIDR()
 	baseStartMs := time.Now().Add(100 * time.Millisecond).UnixMilli()
 	staggerMs := int64(0)
 	if len(peers) > 4 {
@@ -1271,7 +1365,7 @@ func (s *Server) onEndpointsUpdate(client *wsClient, env protocol.Envelope) {
 	}
 
 	// Push fresh PeerSync (with exact AllowedIPs for this topology) & coordinated PunchStart
-	// to every connected topology neighbor returned by UpdateEndpoints.
+	// to every connected topology neighbor returned atomically by UpdateEndpointsWithTopology.
 	for idx, p := range peers {
 		nClient := s.hub.memberInRoomID(roomCode, roomID, p.PeerID)
 		if nClient == nil {
@@ -1282,8 +1376,8 @@ func (s *Server) onEndpointsUpdate(client *wsClient, env protocol.Envelope) {
 		nClient.mu.RUnlock()
 
 		info := memberToPeerInfo(member, relayAddr)
-		if topoSnap != nil && topoSnap.Mode == protocol.TopologyStar && topoSnap.HubPeerID == member.PeerID && p.PeerID != member.PeerID {
-			info.AllowedIPs = []string{s.cfg.SubnetCIDR}
+		if topoMode == protocol.TopologyStar && hubPeerID == member.PeerID && p.PeerID != member.PeerID {
+			info.AllowedIPs = []string{subnetCIDR}
 		} else if member.VirtualIP != "" {
 			info.AllowedIPs = []string{member.VirtualIP + "/32"}
 		}
@@ -1360,6 +1454,8 @@ func errorCodeFor(err error) string {
 		return "stream_not_found"
 	case errors.Is(err, ErrStreamFull):
 		return "stream_full"
+	case errors.Is(err, ErrUpgradeRequired):
+		return "upgrade_required"
 	default:
 		return "join_failed"
 	}

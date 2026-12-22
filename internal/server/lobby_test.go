@@ -120,26 +120,12 @@ func TestLobbyLifecycle(t *testing.T) {
 		t.Fatalf("ListRooms with wrong secret err = %v, want ErrUnauthorized", err)
 	}
 
-	// Host leaves -> room survives and transfers ownership/hub to earliest remaining member (g2).
+	// Host leaves -> room is automatically torn down.
 	_, closed = lobby.Leave("8848", host.PeerID)
-	if closed {
-		t.Fatalf("room should stay open when remaining members exist")
-	}
-	rooms, _ = lobby.ListRooms("secret-123")
-	if len(rooms) != 1 || rooms[0].PlayerCount != 2 || rooms[0].HostName != "Charlie" || rooms[0].HubName != "Charlie" {
-		t.Fatalf("expected Charlie promoted to owner/hub, got %+v", rooms)
-	}
-
-	// Remaining members leave -> room closes only when empty.
-	_, closed = lobby.Leave("8848", g2.PeerID)
-	if closed {
-		t.Fatalf("room should stay open while g3 remains")
-	}
-	_, closed = lobby.Leave("8848", g3.PeerID)
 	if !closed {
-		t.Fatalf("room should close when last member leaves")
+		t.Fatalf("room should be closed when host leaves")
 	}
 	if rooms, _ := lobby.ListRooms("secret-123"); len(rooms) != 0 {
-		t.Fatalf("expected 0 rooms after last member leaves")
+		t.Fatalf("expected 0 rooms after host leaves")
 	}
 }

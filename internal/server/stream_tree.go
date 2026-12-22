@@ -187,7 +187,7 @@ func (l *Lobby) StartStream(roomCode string, peerID uint64, req protocol.StreamS
 	}
 
 	if room.Stream != nil && room.Stream.info.StreamerPeerID != peerID {
-		if !req.ForceTakeover || member.Role != protocol.RoleHost {
+		if !req.ForceTakeover || peerID != room.OwnerPeerID {
 			return protocol.StreamSyncEvent{}, ErrStreamAlreadyActive
 		}
 	}
@@ -247,7 +247,7 @@ func (l *Lobby) StartStream(roomCode string, peerID uint64, req protocol.StreamS
 	return l.streamSyncLocked(room), nil
 }
 
-// StopStream ends the room's active stream. Allowed for the broadcaster or room host.
+// StopStream ends the room's active stream. Allowed for the broadcaster or room owner.
 func (l *Lobby) StopStream(roomCode string, peerID uint64, streamID string) (protocol.StreamSyncEvent, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -256,8 +256,7 @@ func (l *Lobby) StopStream(roomCode string, peerID uint64, streamID string) (pro
 	if !exists {
 		return protocol.StreamSyncEvent{}, ErrRoomNotFound
 	}
-	member, ok := room.Members[peerID]
-	if !ok {
+	if _, ok := room.Members[peerID]; !ok {
 		return protocol.StreamSyncEvent{}, ErrNotInRoom
 	}
 	if room.Stream == nil {
@@ -267,7 +266,7 @@ func (l *Lobby) StopStream(roomCode string, peerID uint64, streamID string) (pro
 	if streamID != "" && room.Stream.info.StreamID != streamID {
 		return protocol.StreamSyncEvent{}, ErrStreamNotFound
 	}
-	if room.Stream.info.StreamerPeerID != peerID && member.Role != protocol.RoleHost {
+	if room.Stream.info.StreamerPeerID != peerID && peerID != room.OwnerPeerID {
 		return protocol.StreamSyncEvent{}, ErrForbidden
 	}
 

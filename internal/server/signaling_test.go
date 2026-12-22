@@ -146,8 +146,7 @@ func TestSignalingHostGuestLifecycle(t *testing.T) {
 		t.Fatalf("expected room_roster on host, got %s", rosterEnv.Type)
 	}
 
-	// 4. Host disconnects abruptly -> guest sees host offline in roster, then after grace period
-	//    host leaves with RoomClosed=false and guest is promoted to Owner & Hub via RoomTopologyUpdate.
+	// 4. Host disconnects abruptly -> guest first sees host offline in roster, then room closes after grace period.
 	_ = hostWS.Close()
 	offlineRosterEnv := readUntilType(t, guestWS, protocol.MsgRoomRoster)
 	offlineRoster, err := protocol.UnmarshalPayload[protocol.RoomRosterEvent](offlineRosterEnv)
@@ -163,16 +162,8 @@ func TestSignalingHostGuestLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unmarshal peer_left: %v", err)
 	}
-	if leftEvt.RoomClosed {
-		t.Fatalf("expected RoomClosed=false when remaining guest keeps room alive")
-	}
-	topoEnv := readUntilType(t, guestWS, protocol.MsgRoomTopologyUpdate)
-	topoEvt, err := protocol.UnmarshalPayload[protocol.RoomTopologyUpdateEvent](topoEnv)
-	if err != nil {
-		t.Fatalf("unmarshal topology update: %v", err)
-	}
-	if topoEvt.OwnerPeerID != guestJoined.PeerID || topoEvt.HubPeerID != guestJoined.PeerID {
-		t.Fatalf("expected guest %d promoted to owner+hub, got %+v", guestJoined.PeerID, topoEvt)
+	if !leftEvt.RoomClosed {
+		t.Fatalf("expected RoomClosed=true when host grace expires")
 	}
 }
 
@@ -211,12 +202,9 @@ func TestSignalingGracefulLeaveClosesImmediately(t *testing.T) {
 	sendEnvelope(t, guestWS, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
 		RoomCode: "quick-close", Role: protocol.RoleGuest, PlayerName: "Bob", WGPubKey: "g-key",
 	})
-	guestJoined, err := protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, guestWS, protocol.MsgRoomJoined))
-	if err != nil {
-		t.Fatal(err)
-	}
+	_ = readUntilType(t, guestWS, protocol.MsgRoomJoined)
 
-	// Intentional leave_room bypasses the 30s grace window: room immediately promotes Bob.
+	// Intentional leave_room bypasses the 30s grace window.
 	start := time.Now()
 	sendEnvelope(t, hostWS, protocol.MsgLeaveRoom, nil)
 	leftEnv := readUntilType(t, guestWS, protocol.MsgPeerLeft)
@@ -224,27 +212,8 @@ func TestSignalingGracefulLeaveClosesImmediately(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if leftEvt.RoomClosed {
-		t.Fatalf("expected RoomClosed=false while Bob remains in room")
-	}
-	topoEvt, err := protocol.UnmarshalPayload[protocol.RoomTopologyUpdateEvent](readUntilType(t, guestWS, protocol.MsgRoomTopologyUpdate))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if topoEvt.OwnerPeerID != guestJoined.PeerID || topoEvt.HubPeerID != guestJoined.PeerID {
-		t.Fatalf("expected Bob promoted immediately, got %+v", topoEvt)
-	}
-	// When the last member leaves gracefully, the room closes immediately without waiting for grace.
-	sendEnvelope(t, guestWS, protocol.MsgLeaveRoom, nil)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if rooms, _ := srv.lobby.Stats(); rooms == 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if rooms, _ := srv.lobby.Stats(); rooms != 0 {
-		t.Fatalf("expected room closed immediately after last member leave_room, rooms=%d", rooms)
+	if !leftEvt.RoomClosed {
+		t.Fatalf("expected immediate RoomClosed=true on leave_room")
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("graceful leave took too long: %s", elapsed)

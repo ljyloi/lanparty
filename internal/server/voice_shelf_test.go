@@ -490,25 +490,17 @@ func TestRoomVoiceHostSFUAndHostDisconnectResilience(t *testing.T) {
 		t.Fatalf("unexpected failover route on host disconnect: %+v (want coord=%d)", failoverRoute, wantCoord)
 	}
 
-	// Wait for game room grace window to expire: room stays alive (RoomClosed=false) and promotes GuestA!
+	// Wait for game room grace window to expire and RoomClosed=true to arrive.
 	leftEvt, err := protocol.UnmarshalPayload[protocol.PeerLeftEvent](readUntilType(t, guestAWS, protocol.MsgPeerLeft))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if leftEvt.RoomClosed {
-		t.Fatalf("expected RoomClosed=false after host grace expiry while guests remain")
-	}
-	topoEvt, err := protocol.UnmarshalPayload[protocol.RoomTopologyUpdateEvent](readUntilType(t, guestAWS, protocol.MsgRoomTopologyUpdate))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if topoEvt.OwnerPeerID != guestAJoined.PeerID || topoEvt.HubPeerID != guestAJoined.PeerID {
-		t.Fatalf("expected GuestA %d promoted to owner+hub, got %+v", guestAJoined.PeerID, topoEvt)
+	if !leftEvt.RoomClosed {
+		t.Fatalf("expected RoomClosed=true after host grace expiry")
 	}
 	_ = readUntilType(t, guestBWS, protocol.MsgPeerLeft)
-	_ = readUntilType(t, guestBWS, protocol.MsgRoomTopologyUpdate)
 
-	// 7. While new Hub has not started HostSFU yet (and even after game room closes), Guest A and Guest B MUST still be able to exchange UDP voice over VPS SFU!
+	// 7. Even after game room closed, Guest A and Guest B MUST still be able to exchange UDP voice over VPS SFU!
 	relayUDP, err := net.ResolveUDPAddr("udp4", udpAddr)
 	if err != nil {
 		t.Fatal(err)
@@ -557,21 +549,14 @@ func TestRoomVoiceHostSFUAndHostDisconnectResilience(t *testing.T) {
 	}
 
 	// 8. When Guest A leaves voice, Guest B sees roster shrink to 1; when Guest B leaves,
-	//    the empty room voice channel is hidden from /api/voice-channels listing.
+	//    the surviving voice channel is auto-destroyed.
 	sendEnvelope(t, guestAWS, protocol.MsgVoiceLeave, protocol.VoiceLeaveRequest{ChannelID: "mc-voice"})
-	var rosterAfterA protocol.VoiceRosterEvent
-	for {
-		var err error
-		rosterAfterA, err = protocol.UnmarshalPayload[protocol.VoiceRosterEvent](readUntilType(t, guestBWS, protocol.MsgVoiceRoster))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(rosterAfterA.Members) == 1 {
-			break
-		}
+	rosterAfterA, err := protocol.UnmarshalPayload[protocol.VoiceRosterEvent](readUntilType(t, guestBWS, protocol.MsgVoiceRoster))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if rosterAfterA.Members[0].PeerID != guestBVoice.PeerID {
-		t.Fatalf("expected only Guest B remaining in voice channel, got %+v", rosterAfterA.Members)
+	if len(rosterAfterA.Members) != 1 || rosterAfterA.Members[0].PeerID != guestBVoice.PeerID {
+		t.Fatalf("expected only Guest B remaining in surviving voice channel, got %+v", rosterAfterA.Members)
 	}
 
 	sendEnvelope(t, guestBWS, protocol.MsgVoiceLeave, protocol.VoiceLeaveRequest{ChannelID: "mc-voice"})
@@ -1000,29 +985,15 @@ func TestVoicePasswordProtectedRoomSurvivalWithTokenAndGrace(t *testing.T) {
 		t.Fatalf("expected secret-party in /api/voice-channels, got %+v", summaries)
 	}
 
-	// Host leaves room -> room survives with GuestA & GuestB promoted; then GuestA & GuestB also
-	// leave the game room (while remaining in voice) -> room closes (0 members), triggering
-	// onRoomClosedVoice which sets SurviveUntil = now + 30s while GuestA & GuestB are still in voice.
+	// Host leaves room and disconnects -> game room closes immediately, triggering onRoomClosedVoice
+	// which sets SurviveUntil = now + 30s while GuestA & GuestB are still in voice.
 	sendEnvelope(t, hostWS, protocol.MsgLeaveRoom, nil)
 	leftA, _ := protocol.UnmarshalPayload[protocol.PeerLeftEvent](readUntilType(t, guestAWS, protocol.MsgPeerLeft))
-	if leftA.RoomClosed {
-		t.Fatalf("expected RoomClosed=false on GuestA while guests remain")
+	if !leftA.RoomClosed {
+		t.Fatalf("expected RoomClosed=true on GuestA")
 	}
 	_ = readUntilType(t, guestBWS, protocol.MsgPeerLeft)
 	_ = hostWS.Close()
-
-	sendEnvelope(t, guestAWS, protocol.MsgLeaveRoom, nil)
-	sendEnvelope(t, guestBWS, protocol.MsgLeaveRoom, nil)
-	closeDeadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(closeDeadline) {
-		if rooms, _ := srv.lobby.Stats(); rooms == 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if rooms, _ := srv.lobby.Stats(); rooms != 0 {
-		t.Fatalf("expected room closed after all members sent MsgLeaveRoom, rooms=%d", rooms)
-	}
 
 	// Simulate Race 2 & 3: BOTH guests close their game-room WS connections before either
 	// opens a standalone voice WS, dropping ch.Members temporarily to 0 inside SurviveUntil.
@@ -1130,17 +1101,9 @@ func TestVoiceSurvivalGraceCleanupTimerDeletesEmptyChannel(t *testing.T) {
 	sendEnvelope(t, guestWS, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{ChannelID: "ephemeral-voice", VoicePubKey: "g-vpk"})
 	guestVoice, _ := protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](readUntilType(t, guestWS, protocol.MsgVoiceJoined))
 
-	// Host and Guest both leave game room (Guest stays in voice) -> room closes -> SurviveUntil = now + 80ms + cleanup timer scheduled.
+	// Host leaves room -> room closes -> SurviveUntil = now + 80ms + cleanup timer scheduled.
 	sendEnvelope(t, hostWS, protocol.MsgLeaveRoom, nil)
 	_ = readUntilType(t, guestWS, protocol.MsgPeerLeft)
-	sendEnvelope(t, guestWS, protocol.MsgLeaveRoom, nil)
-	closeDeadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(closeDeadline) {
-		if rooms, _ := srv.lobby.Stats(); rooms == 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
 
 	// Guest disconnects immediately -> channel becomes empty during grace window.
 	_ = guestWS.Close()
@@ -1908,23 +1871,11 @@ func TestRoomCodeReuseIsolatesVoiceChannelAndHostRosterSync(t *testing.T) {
 		t.Fatalf("non-voice HostA did not receive GuestA voice roster: %+v", hostARoster)
 	}
 
-	// 2. Host A disconnects -> after grace Guest A is promoted (RoomClosed=false); Guest A then
-	//    leaves the game room while remaining in detached voice -> Room A closes.
+	// 2. Host A disconnects -> Room A closes after grace while Guest A survives in detached voice.
 	_ = hostAWS.Close()
 	leftEvt, err := protocol.UnmarshalPayload[protocol.PeerLeftEvent](readUntilType(t, guestAWS, protocol.MsgPeerLeft))
-	if err != nil || leftEvt.RoomClosed {
-		t.Fatalf("expected RoomClosed=false for GuestA while GuestA remains, got %+v err=%v", leftEvt, err)
-	}
-	sendEnvelope(t, guestAWS, protocol.MsgLeaveRoom, nil)
-	closeDeadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(closeDeadline) {
-		if rooms, _ := srv.lobby.Stats(); rooms == 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if rooms, _ := srv.lobby.Stats(); rooms != 0 {
-		t.Fatalf("expected Room A closed after GuestA left game room, rooms=%d", rooms)
+	if err != nil || !leftEvt.RoomClosed {
+		t.Fatalf("expected RoomClosed=true for GuestA, got %+v err=%v", leftEvt, err)
 	}
 
 	// 3. Host B creates a NEW password-protected Room B reusing room code "reuse-room".

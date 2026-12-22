@@ -98,13 +98,13 @@ func (l *Lobby) PublishShelfItem(roomCode string, peerID uint64, item protocol.S
 	if !exists {
 		return protocol.ShelfSyncEvent{}, ErrRoomNotFound
 	}
-	member, ok := room.Members[peerID]
-	if !ok {
+	if _, ok := room.Members[peerID]; !ok {
 		return protocol.ShelfSyncEvent{}, ErrNotInRoom
 	}
-	if room.ShelfHostOnly && member.Role != protocol.RoleHost {
+	if room.ShelfHostOnly && peerID != room.OwnerPeerID {
 		return protocol.ShelfSyncEvent{}, ErrForbidden
 	}
+	member := room.Members[peerID]
 	if room.Shelf == nil {
 		room.Shelf = make(map[string]*protocol.ShelfItem)
 	}
@@ -134,7 +134,7 @@ func (l *Lobby) PublishShelfItem(roomCode string, peerID uint64, item protocol.S
 	return l.shelfSyncLocked(room), nil
 }
 
-// UnpublishShelfItem removes a shelf item if called by its owner or the room host.
+// UnpublishShelfItem removes a shelf item if called by its owner or the room owner.
 func (l *Lobby) UnpublishShelfItem(roomCode string, peerID uint64, shareID string) (protocol.ShelfSyncEvent, error) {
 	shareID = strings.TrimSpace(shareID)
 	if shareID == "" {
@@ -148,15 +148,14 @@ func (l *Lobby) UnpublishShelfItem(roomCode string, peerID uint64, shareID strin
 	if !exists {
 		return protocol.ShelfSyncEvent{}, ErrRoomNotFound
 	}
-	member, ok := room.Members[peerID]
-	if !ok {
+	if _, ok := room.Members[peerID]; !ok {
 		return protocol.ShelfSyncEvent{}, ErrNotInRoom
 	}
 	existing, found := room.Shelf[shareID]
 	if !found {
 		return protocol.ShelfSyncEvent{}, ErrShelfItemNotFound
 	}
-	if existing.OwnerPeerID != peerID && member.Role != protocol.RoleHost {
+	if existing.OwnerPeerID != peerID && peerID != room.OwnerPeerID {
 		return protocol.ShelfSyncEvent{}, ErrForbidden
 	}
 
@@ -164,7 +163,7 @@ func (l *Lobby) UnpublishShelfItem(roomCode string, peerID uint64, shareID strin
 	return l.shelfSyncLocked(room), nil
 }
 
-// SetShelfPolicy lets the room host toggle whether only the host can publish to the shelf.
+// SetShelfPolicy lets the room owner toggle whether only the owner can publish to the shelf.
 func (l *Lobby) SetShelfPolicy(roomCode string, peerID uint64, hostOnly bool) (protocol.ShelfSyncEvent, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -173,11 +172,10 @@ func (l *Lobby) SetShelfPolicy(roomCode string, peerID uint64, hostOnly bool) (p
 	if !exists {
 		return protocol.ShelfSyncEvent{}, ErrRoomNotFound
 	}
-	member, ok := room.Members[peerID]
-	if !ok {
+	if _, ok := room.Members[peerID]; !ok {
 		return protocol.ShelfSyncEvent{}, ErrNotInRoom
 	}
-	if member.Role != protocol.RoleHost {
+	if peerID != room.OwnerPeerID {
 		return protocol.ShelfSyncEvent{}, ErrForbidden
 	}
 
