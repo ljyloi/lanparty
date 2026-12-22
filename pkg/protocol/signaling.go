@@ -16,23 +16,34 @@ const (
 	RoleGuest Role = "guest"
 )
 
+// TopologyMode defines the active WireGuard routing topology inside a room.
+type TopologyMode string
+
+const (
+	TopologyStar TopologyMode = "star" // Hub-and-spoke centered on HubPeerID (default)
+	TopologyMesh TopologyMode = "mesh" // Full-mesh direct peering between all room members
+)
+
 // MessageType identifies WebSocket signaling envelope types.
 type MessageType string
 
 const (
-	MsgJoinRoom        MessageType = "join_room"
-	MsgLeaveRoom       MessageType = "leave_room"
-	MsgRoomJoined      MessageType = "room_joined"
-	MsgPeerSync        MessageType = "peer_sync"
-	MsgPeerLeft        MessageType = "peer_left"
-	MsgRoomRoster      MessageType = "room_roster"
-	MsgPunchStart      MessageType = "punch_start"
-	MsgEndpointsUpdate MessageType = "endpoints_update"
-	MsgListRooms       MessageType = "list_rooms"
-	MsgRoomList        MessageType = "room_list"
-	MsgError           MessageType = "error"
-	MsgPing            MessageType = "ping"
-	MsgPong            MessageType = "pong"
+	MsgJoinRoom           MessageType = "join_room"
+	MsgLeaveRoom          MessageType = "leave_room"
+	MsgRoomJoined         MessageType = "room_joined"
+	MsgPeerSync           MessageType = "peer_sync"
+	MsgPeerLeft           MessageType = "peer_left"
+	MsgRoomRoster         MessageType = "room_roster"
+	MsgRoomSetTopology    MessageType = "room_set_topology"
+	MsgRoomTransferOwner  MessageType = "room_transfer_owner"
+	MsgRoomTopologyUpdate MessageType = "room_topology_update"
+	MsgPunchStart         MessageType = "punch_start"
+	MsgEndpointsUpdate    MessageType = "endpoints_update"
+	MsgListRooms          MessageType = "list_rooms"
+	MsgRoomList           MessageType = "room_list"
+	MsgError              MessageType = "error"
+	MsgPing               MessageType = "ping"
+	MsgPong               MessageType = "pong"
 
 	// On-demand Guest<->Guest P2P shortcut signaling.
 	MsgShortcutRequest  MessageType = "shortcut_request"
@@ -163,25 +174,30 @@ func (e Endpoints) CandidateList() []string {
 // JoinRoomRequest is sent by a host creating a room or a guest joining one.
 // Setting ResumeToken reclaims an existing session during the server's reconnect grace window.
 type JoinRoomRequest struct {
-	RoomCode    string    `json:"room_code"`
-	GroupSecret string    `json:"group_secret,omitempty"`
-	RoomPass    string    `json:"room_password,omitempty"`
-	Role        Role      `json:"role"`
-	PlayerName  string    `json:"player_name,omitempty"`
-	Game        string    `json:"game,omitempty"`
-	Title       string    `json:"title,omitempty"`
-	GamePort    uint16    `json:"game_port,omitempty"`
-	WGPubKey    string    `json:"wg_pubkey"`
-	Endpoints   Endpoints `json:"endpoints"`
-	ResumeToken string    `json:"resume_token,omitempty"`
+	RoomCode                string       `json:"room_code"`
+	GroupSecret             string       `json:"group_secret,omitempty"`
+	RoomPass                string       `json:"room_password,omitempty"`
+	Role                    Role         `json:"role"`
+	PlayerName              string       `json:"player_name,omitempty"`
+	Game                    string       `json:"game,omitempty"`
+	Title                   string       `json:"title,omitempty"`
+	GamePort                uint16       `json:"game_port,omitempty"`
+	Topology                TopologyMode `json:"topology,omitempty"`                  // Optional initial topology when creating a room ("star" | "mesh")
+	SupportsDynamicTopology bool         `json:"supports_dynamic_topology,omitempty"` // True for Stage 2+ clients able to hot-switch topology & survive owner exit
+	WGPubKey                string       `json:"wg_pubkey"`
+	Endpoints               Endpoints    `json:"endpoints"`
+	ResumeToken             string       `json:"resume_token,omitempty"`
 }
 
 // RoomMember describes a participant in the room for live roster display,
-// including their detected IPv6/IPv4 reachability and IPv4 NAT classification.
+// including their detected IPv6/IPv4 reachability, IPv4 NAT classification,
+// and decoupled Room Owner / Star Hub indicators.
 type RoomMember struct {
 	PeerID     uint64  `json:"peer_id"`
 	PlayerName string  `json:"player_name,omitempty"`
 	Role       Role    `json:"role"`
+	IsOwner    bool    `json:"is_owner,omitempty"`
+	IsHub      bool    `json:"is_hub,omitempty"`
 	VirtualIP  string  `json:"virtual_ip"`
 	Online     bool    `json:"online"`
 	HasIPv6    bool    `json:"has_ipv6,omitempty"`
@@ -190,7 +206,7 @@ type RoomMember struct {
 	PortStride int     `json:"port_stride,omitempty"`
 }
 
-// RoomJoinedResponse confirms room entry and delivers virtual IP, relay credentials, and roster.
+// RoomJoinedResponse confirms room entry and delivers virtual IP, relay credentials, topology, and roster.
 type RoomJoinedResponse struct {
 	RoomCode    string       `json:"room_code"`
 	PeerID      uint64       `json:"peer_id"`
@@ -202,6 +218,11 @@ type RoomJoinedResponse struct {
 	Echo2Addr   string       `json:"echo2_addr,omitempty"`
 	RelayToken  uint64       `json:"relay_token"`
 	ResumeToken string       `json:"resume_token,omitempty"`
+	Topology    TopologyMode `json:"topology,omitempty"`
+	TopologyRev uint64       `json:"topology_rev,omitempty"`
+	OwnerPeerID uint64       `json:"owner_peer_id,omitempty"`
+	HubPeerID   uint64       `json:"hub_peer_id,omitempty"`
+	HubIP       string       `json:"hub_ip,omitempty"`
 	Peers       []PeerInfo   `json:"peers,omitempty"`
 	Members     []RoomMember `json:"members,omitempty"`
 }
@@ -213,6 +234,7 @@ type PeerInfo struct {
 	Role       Role     `json:"role"`
 	VirtualIP  string   `json:"virtual_ip"`
 	WGPubKey   string   `json:"wg_pubkey"`
+	AllowedIPs []string `json:"allowed_ips,omitempty"`
 	Candidates []string `json:"candidates,omitempty"`
 	Relay      string   `json:"relay,omitempty"`
 }
@@ -224,7 +246,7 @@ type PeerSyncEvent struct {
 	Peer       PeerInfo `json:"peer"`
 }
 
-// PeerLeftEvent notifies an agent that a peer disconnected (or the host closed the room).
+// PeerLeftEvent notifies an agent that a peer disconnected (or the room closed when empty).
 type PeerLeftEvent struct {
 	RoomCode   string `json:"room_code"`
 	PeerID     uint64 `json:"peer_id"`
@@ -237,6 +259,32 @@ type PeerLeftEvent struct {
 type RoomRosterEvent struct {
 	RoomCode string       `json:"room_code"`
 	Members  []RoomMember `json:"members"`
+}
+
+// RoomSetTopologyRequest is sent by the current room owner to switch between star and mesh
+// topologies or reassign the star-topology forwarding hub to any online member.
+type RoomSetTopologyRequest struct {
+	Mode      TopologyMode `json:"mode"`                  // "star" | "mesh"
+	HubPeerID uint64       `json:"hub_peer_id,omitempty"` // Only for star mode; 0 keeps current hub or auto-selects best
+}
+
+// RoomTransferOwnerRequest is sent by the current room owner to transfer room management
+// privileges to another member without changing virtual IPs or disconnecting anyone.
+type RoomTransferOwnerRequest struct {
+	TargetPeerID uint64 `json:"target_peer_id"`
+}
+
+// RoomTopologyUpdateEvent broadcasts an authoritative room topology / ownership change.
+// Each recipient receives a tailored Peers slice with exact AllowedIPs for zero-restart reconciliation.
+type RoomTopologyUpdateEvent struct {
+	RoomCode    string       `json:"room_code"`
+	TopologyRev uint64       `json:"topology_rev"`
+	Mode        TopologyMode `json:"mode"`
+	OwnerPeerID uint64       `json:"owner_peer_id"`
+	HubPeerID   uint64       `json:"hub_peer_id,omitempty"`
+	HubIP       string       `json:"hub_ip,omitempty"`
+	Reason      string       `json:"reason,omitempty"` // "topology_changed" | "owner_changed" | "owner_left" | "hub_left"
+	Peers       []PeerInfo   `json:"peers"`
 }
 
 // PunchStartEvent coordinates simultaneous UDP hole punching between two peers,
@@ -269,14 +317,16 @@ const GroupSecretHeader = "X-LANParty-Secret"
 
 // RoomSummary represents a public room entry shown in the lobby.
 type RoomSummary struct {
-	RoomCode    string `json:"room_code"`
-	Game        string `json:"game"`
-	Title       string `json:"title"`
-	HostName    string `json:"host_name"`
-	GamePort    uint16 `json:"game_port"`
-	PlayerCount int    `json:"player_count"`
-	MaxPlayers  int    `json:"max_players"`
-	HasPassword bool   `json:"has_password"`
+	RoomCode    string       `json:"room_code"`
+	Game        string       `json:"game"`
+	Title       string       `json:"title"`
+	HostName    string       `json:"host_name"`
+	HubName     string       `json:"hub_name,omitempty"`
+	Topology    TopologyMode `json:"topology,omitempty"`
+	GamePort    uint16       `json:"game_port"`
+	PlayerCount int          `json:"player_count"`
+	MaxPlayers  int          `json:"max_players"`
+	HasPassword bool         `json:"has_password"`
 }
 
 // ErrorPayload carries structured signaling errors.

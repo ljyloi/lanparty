@@ -187,7 +187,7 @@ func (l *Lobby) StartStream(roomCode string, peerID uint64, req protocol.StreamS
 	}
 
 	if room.Stream != nil && room.Stream.info.StreamerPeerID != peerID {
-		if !req.ForceTakeover || member.Role != protocol.RoleHost {
+		if !req.ForceTakeover || peerID != room.OwnerPeerID {
 			return protocol.StreamSyncEvent{}, ErrStreamAlreadyActive
 		}
 	}
@@ -247,7 +247,7 @@ func (l *Lobby) StartStream(roomCode string, peerID uint64, req protocol.StreamS
 	return l.streamSyncLocked(room), nil
 }
 
-// StopStream ends the room's active stream. Allowed for the broadcaster or room host.
+// StopStream ends the room's active stream. Allowed for the broadcaster or room owner.
 func (l *Lobby) StopStream(roomCode string, peerID uint64, streamID string) (protocol.StreamSyncEvent, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -256,8 +256,7 @@ func (l *Lobby) StopStream(roomCode string, peerID uint64, streamID string) (pro
 	if !exists {
 		return protocol.StreamSyncEvent{}, ErrRoomNotFound
 	}
-	member, ok := room.Members[peerID]
-	if !ok {
+	if _, ok := room.Members[peerID]; !ok {
 		return protocol.StreamSyncEvent{}, ErrNotInRoom
 	}
 	if room.Stream == nil {
@@ -267,7 +266,7 @@ func (l *Lobby) StopStream(roomCode string, peerID uint64, streamID string) (pro
 	if streamID != "" && room.Stream.info.StreamID != streamID {
 		return protocol.StreamSyncEvent{}, ErrStreamNotFound
 	}
-	if room.Stream.info.StreamerPeerID != peerID && member.Role != protocol.RoleHost {
+	if room.Stream.info.StreamerPeerID != peerID && peerID != room.OwnerPeerID {
 		return protocol.StreamSyncEvent{}, ErrForbidden
 	}
 
@@ -540,8 +539,8 @@ func relayFanoutCapacity(sub *streamSubscriber, member *Member, bitrateKbps int,
 }
 
 // depth1CandidateScore ranks subscribers for Depth-1 placement.
-// Higher score = stronger Depth-1 parent (prefers non-host, relay-capable, LAN/IPv6/Cone, low RTT, sticky).
-func depth1CandidateScore(sub *streamSubscriber, member *Member, capChildren int, needRelays bool) int {
+// Higher score = stronger Depth-1 parent (prefers non-hub, relay-capable, LAN/IPv6/Cone, low RTT, sticky).
+func depth1CandidateScore(sub *streamSubscriber, member *Member, capChildren int, needRelays bool, isHubOrOwner bool) int {
 	score := 0
 	if needRelays {
 		if capChildren >= protocol.StreamMaxFanout {
@@ -552,8 +551,8 @@ func depth1CandidateScore(sub *streamSubscriber, member *Member, capChildren int
 	} else if capChildren > 0 {
 		score += 2000
 	}
-	// Prefer non-host nodes as Depth-1 relays so the game host's upload stays dedicated to gameplay.
-	if member != nil && member.Role != protocol.RoleHost {
+	// Prefer non-hub nodes as Depth-1 relays so the active forwarding hub's upload stays dedicated to gameplay.
+	if member != nil && !isHubOrOwner {
 		score += 4000
 	}
 	// Keep healthy existing Depth-1 nodes sticky to minimize viewer switchover churn.
@@ -694,11 +693,13 @@ func (l *Lobby) recomputeTreeLocked(room *Room, now time.Time) map[uint64]bool {
 	for pid, sub := range st.subscribers {
 		m := room.Members[pid]
 		capChildren := relayFanoutCapacity(sub, m, st.info.BitrateKbps, st.demotedUntil[pid], now)
+		isHubOrOwner := (room.TopologyMode == protocol.TopologyStar && pid == room.HubPeerID) ||
+			(room.TopologyMode != protocol.TopologyStar && pid == room.OwnerPeerID)
 		cands = append(cands, candidate{
 			sub:    sub,
 			member: m,
 			cap:    capChildren,
-			score:  depth1CandidateScore(sub, m, capChildren, needRelays),
+			score:  depth1CandidateScore(sub, m, capChildren, needRelays, isHubOrOwner),
 		})
 	}
 	sort.Slice(cands, func(i, j int) bool {
