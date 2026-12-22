@@ -26,6 +26,13 @@ func TestWindowsCOMStructABILayouts(t *testing.T) {
 	if waveFormatExtensibleSubFormatOffset != 24 {
 		t.Fatalf("waveFormatExtensibleSubFormatOffset = %d, want 24", waveFormatExtensibleSubFormatOffset)
 	}
+	// Windows Media Foundation mfobjects.h: METransformUnknown=600, METransformNeedInput=601, METransformHaveOutput=602.
+	if meTransformNeedInput != 601 {
+		t.Fatalf("meTransformNeedInput = %d, want 601", meTransformNeedInput)
+	}
+	if meTransformHaveOutput != 602 {
+		t.Fatalf("meTransformHaveOutput = %d, want 602", meTransformHaveOutput)
+	}
 }
 
 func TestWindowsListCaptureTargetsIdempotentNoCallbackLeak(t *testing.T) {

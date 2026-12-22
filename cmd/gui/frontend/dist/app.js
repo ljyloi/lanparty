@@ -224,9 +224,18 @@ function switchView(name) {
   updateTopHeading();
 }
 
+let settingsModalSnapshot = null;
+
 function showSettingsModal() {
   const modal = $('settingsModal');
   if (!modal) return;
+  settingsModalSnapshot = {
+    serverUrl: $('serverUrl') ? $('serverUrl').value : '',
+    groupSecret: $('groupSecret') ? $('groupSecret').value : '',
+    playerName: $('playerName') ? $('playerName').value : '',
+    relayAddr: $('relayAddr') ? $('relayAddr').value : '',
+    relayOnly: $('relayOnly') ? $('relayOnly').checked : false
+  };
   renderServerProfiles();
   modal.hidden = false;
   if ($('serverUrl') && !$('serverUrl').value.trim()) {
@@ -234,8 +243,17 @@ function showSettingsModal() {
   }
 }
 
-function hideSettingsModal() {
+function hideSettingsModal(revert) {
   const modal = $('settingsModal');
+  if (revert && settingsModalSnapshot) {
+    if ($('serverUrl')) $('serverUrl').value = settingsModalSnapshot.serverUrl;
+    if ($('groupSecret')) $('groupSecret').value = settingsModalSnapshot.groupSecret;
+    if ($('playerName')) $('playerName').value = settingsModalSnapshot.playerName;
+    if ($('relayAddr')) $('relayAddr').value = settingsModalSnapshot.relayAddr;
+    if ($('relayOnly')) $('relayOnly').checked = settingsModalSnapshot.relayOnly;
+    renderServerProfiles();
+  }
+  settingsModalSnapshot = null;
   if (modal) modal.hidden = true;
 }
 
@@ -1421,6 +1439,9 @@ async function refreshRooms() {
   try {
     const rooms = await backend().ListRooms(value('serverUrl'), rawValue('groupSecret'));
     signalingProbeState.connected = true;
+    signalingProbeState.unconfigured = false;
+    signalingProbeState.disconnectedByUser = false;
+    signalingProbeState.serverUrl = value('serverUrl');
     signalingProbeState.error = '';
     cachedRooms = rooms || [];
     renderSignalingOverview();
@@ -1441,6 +1462,12 @@ async function joinRoomDirect(roomCode, roomPass) {
     req.game_port = 0;
     if (!req.room_code) {
       toast('请输入房间号或粘贴邀请口令');
+      return;
+    }
+    if (!req.server_url) {
+      toast('请先配置信令服务器地址，或粘贴完整邀请口令（LP1-...）');
+      switchView('session');
+      if ($('quickServerUrl')) $('quickServerUrl').focus();
       return;
     }
     await backend().StartAgent(req);
@@ -1590,13 +1617,14 @@ async function applyImportedNodeConfig(cfg, connectNow) {
   if ($('quickGroupSecret')) $('quickGroupSecret').value = typeof cfg.k === 'string' ? cfg.k : '';
   if (cfg.n) {
     const profiles = loadServerProfiles();
-    const exists = profiles.some(function (p) { return p.serverUrl === cfg.s && (p.relayAddr || '') === (cfg.l || ''); });
+    const relay = typeof cfg.l === 'string' ? cfg.l : '';
+    const exists = profiles.some(function (p) { return p.server_url === cfg.s && (p.relay_addr || '') === relay; });
     if (!exists) {
       profiles.unshift({
         name: cfg.n,
-        serverUrl: cfg.s,
-        groupSecret: typeof cfg.k === 'string' ? cfg.k : '',
-        relayAddr: typeof cfg.l === 'string' ? cfg.l : ''
+        server_url: cfg.s,
+        group_secret: typeof cfg.k === 'string' ? cfg.k : '',
+        relay_addr: relay
       });
       writeServerProfiles(profiles.slice(0, 12));
     }
@@ -1866,7 +1894,23 @@ function loadServerProfiles() {
     const raw = localStorage.getItem(PROFILES_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    let migrated = false;
+    const norm = parsed.map(function (p) {
+      if (!p || typeof p !== 'object') return null;
+      if (!p.server_url && p.serverUrl) {
+        migrated = true;
+        return {
+          name: p.name || defaultProfileName(p.serverUrl),
+          server_url: p.serverUrl,
+          group_secret: typeof p.groupSecret === 'string' ? p.groupSecret : (p.group_secret || ''),
+          relay_addr: typeof p.relayAddr === 'string' ? p.relayAddr : (p.relay_addr || '')
+        };
+      }
+      return p;
+    }).filter(function (p) { return p && p.server_url; });
+    if (migrated) writeServerProfiles(norm);
+    return norm;
   } catch (_) {
     return [];
   }
@@ -2187,12 +2231,18 @@ function loadForm() {
   });
   if ($('quickServerUrl')) $('quickServerUrl').value = value('serverUrl');
   if ($('quickGroupSecret')) $('quickGroupSecret').value = rawValue('groupSecret');
-  document.querySelectorAll('input').forEach(function (input) {
+  ['hostGame', 'hostTitle', 'hostGamePort'].forEach(function (id) {
+    const input = $(id);
+    if (!input) return;
     input.addEventListener('change', function () {
       saveForm();
-      if (input.id === 'serverUrl' || input.id === 'relayAddr' || input.id === 'groupSecret') {
-        renderServerProfiles();
-      }
+    });
+  });
+  ['serverUrl', 'relayAddr', 'groupSecret'].forEach(function (id) {
+    const input = $(id);
+    if (!input) return;
+    input.addEventListener('change', function () {
+      renderServerProfiles();
     });
   });
 }
@@ -2250,8 +2300,12 @@ async function handleDeepLinkAction(act) {
       if (!window.confirm('当前正在房间 #' + currentStatus.room_code + ' 中，是否退出当前房间并加入房间 #' + targetRoom + '？')) {
         return;
       }
-      try { await backend().StopAgent(); } catch (_) {}
-      await new Promise(function (r) { setTimeout(r, 350); });
+      if (typeof backend().StopAgentAndWait === 'function') {
+        try { await backend().StopAgentAndWait(); } catch (_) {}
+      } else {
+        try { await backend().StopAgent(); } catch (_) {}
+        await new Promise(function (r) { setTimeout(r, 350); });
+      }
     }
     if (act.invite && act.invite.s) {
       $('serverUrl').value = act.invite.s;
@@ -2312,10 +2366,10 @@ function init() {
   $('openSettingsModal').addEventListener('click', showSettingsModal);
   $('openSettingsQuick').addEventListener('click', showSettingsModal);
   $('openFullSettingsBtn').addEventListener('click', showSettingsModal);
-  $('closeSettingsModal').addEventListener('click', hideSettingsModal);
-  $('cancelSettingsModal').addEventListener('click', hideSettingsModal);
+  $('closeSettingsModal').addEventListener('click', function () { hideSettingsModal(true); });
+  $('cancelSettingsModal').addEventListener('click', function () { hideSettingsModal(true); });
   $('settingsModal').addEventListener('click', function (e) {
-    if (e.target === $('settingsModal')) hideSettingsModal();
+    if (e.target === $('settingsModal')) hideSettingsModal(true);
   });
   $('openDiagQuick').addEventListener('click', function () { switchView('diagnostics'); });
   $('recheckNetQuick').addEventListener('click', function () { runNetCheck(); });
@@ -2506,7 +2560,7 @@ function init() {
   document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape') {
       if ($('createRoomModal') && !$('createRoomModal').hidden) setCreateDrawerOpen(false);
-      if ($('settingsModal') && !$('settingsModal').hidden) hideSettingsModal();
+      if ($('settingsModal') && !$('settingsModal').hidden) hideSettingsModal(true);
       if ($('joinPassModal') && !$('joinPassModal').hidden) hideJoinPassModal();
       if ($('closeGuardModal') && !$('closeGuardModal').hidden) hideCloseGuard();
       if ($('updateModal') && !$('updateModal').hidden) hideUpdateModal();
@@ -2686,7 +2740,12 @@ function init() {
       addLog('sys', '已退出房间，虚拟局域网已断开');
     }
     setTimeout(function () {
-      refreshRooms();
+      const curUrl = value('serverUrl');
+      if (curUrl && (!lastNetworkResult || signalingProbeState.serverUrl !== curUrl || signalingProbeState.unconfigured || signalingProbeState.disconnectedByUser)) {
+        connectSignalingAndRefresh(false);
+      } else {
+        refreshRooms();
+      }
       if (window.LPVoiceUI && typeof window.LPVoiceUI.refreshLobbyChannels === 'function') {
         window.LPVoiceUI.refreshLobbyChannels();
       }

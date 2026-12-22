@@ -150,7 +150,7 @@ func (s Settings) Normalized() Settings {
 
 // PeerAudioState describes per-peer voice telemetry and local mixing controls.
 type PeerAudioState struct {
-	PeerID     uint64  `json:"peer_id"`
+	PeerID     uint64  `json:"peer_id,string"`
 	PlayerName string  `json:"player_name"`
 	Muted      bool    `json:"muted"`
 	Deafened   bool    `json:"deafened"`

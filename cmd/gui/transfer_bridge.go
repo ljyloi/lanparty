@@ -17,10 +17,118 @@ import (
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
+// ShelfItemView is a JS-safe DTO for protocol.ShelfItem with stringified uint64 peer ID
+// (preventing IEEE-754 53-bit precision loss in WebView2 JSON deserialization).
+type ShelfItemView struct {
+	ShareID     string `json:"share_id"`
+	OwnerPeerID string `json:"owner_peer_id"`
+	OwnerName   string `json:"owner_name"`
+	OwnerIP     string `json:"owner_virtual_ip"`
+	Name        string `json:"name"`
+	Kind        string `json:"kind"`
+	Category    string `json:"category,omitempty"`
+	Note        string `json:"note,omitempty"`
+	TotalBytes  int64  `json:"total_bytes"`
+	FileCount   int    `json:"file_count"`
+	RootHash    string `json:"root_hash"`
+	RequireAck  bool   `json:"require_ack,omitempty"`
+	OwnerOnline bool   `json:"owner_online"`
+	PublishedAt int64  `json:"published_at_ms"`
+}
+
+// TransferOfferView is a JS-safe DTO for protocol.TransferOffer with stringified uint64 peer IDs.
+type TransferOfferView struct {
+	TransferID string `json:"transfer_id"`
+	FromPeerID string `json:"from_peer_id,omitempty"`
+	FromName   string `json:"from_name,omitempty"`
+	TargetID   string `json:"target_peer_id"`
+	Name       string `json:"name"`
+	Kind       string `json:"kind"`
+	TotalBytes int64  `json:"total_bytes"`
+	FileCount  int    `json:"file_count"`
+	RootHash   string `json:"root_hash,omitempty"`
+}
+
+// ShelfPullRequestView is a JS-safe DTO for protocol.ShelfPullRequest with stringified uint64 peer IDs.
+type ShelfPullRequestView struct {
+	PullID      string `json:"pull_id"`
+	ShareID     string `json:"share_id"`
+	OwnerPeerID string `json:"owner_peer_id"`
+	FromPeerID  string `json:"from_peer_id,omitempty"`
+	FromName    string `json:"from_name,omitempty"`
+}
+
+func toShelfItemView(it protocol.ShelfItem) ShelfItemView {
+	return ShelfItemView{
+		ShareID:     it.ShareID,
+		OwnerPeerID: strconv.FormatUint(it.OwnerPeerID, 10),
+		OwnerName:   it.OwnerName,
+		OwnerIP:     it.OwnerIP,
+		Name:        it.Name,
+		Kind:        it.Kind,
+		Category:    it.Category,
+		Note:        it.Note,
+		TotalBytes:  it.TotalBytes,
+		FileCount:   it.FileCount,
+		RootHash:    it.RootHash,
+		RequireAck:  it.RequireAck,
+		OwnerOnline: it.OwnerOnline,
+		PublishedAt: it.PublishedAt,
+	}
+}
+
+func toShelfItemViews(items []protocol.ShelfItem) []ShelfItemView {
+	out := make([]ShelfItemView, 0, len(items))
+	for _, it := range items {
+		out = append(out, toShelfItemView(it))
+	}
+	return out
+}
+
+func toTransferOfferView(o protocol.TransferOffer) TransferOfferView {
+	fromStr := ""
+	if o.FromPeerID != 0 {
+		fromStr = strconv.FormatUint(o.FromPeerID, 10)
+	}
+	return TransferOfferView{
+		TransferID: o.TransferID,
+		FromPeerID: fromStr,
+		FromName:   o.FromName,
+		TargetID:   strconv.FormatUint(o.TargetID, 10),
+		Name:       o.Name,
+		Kind:       o.Kind,
+		TotalBytes: o.TotalBytes,
+		FileCount:  o.FileCount,
+		RootHash:   o.RootHash,
+	}
+}
+
+func toTransferOfferViews(list []protocol.TransferOffer) []TransferOfferView {
+	out := make([]TransferOfferView, 0, len(list))
+	for _, o := range list {
+		out = append(out, toTransferOfferView(o))
+	}
+	return out
+}
+
+func toShelfPullRequestView(req protocol.ShelfPullRequest) ShelfPullRequestView {
+	fromStr := ""
+	if req.FromPeerID != 0 {
+		fromStr = strconv.FormatUint(req.FromPeerID, 10)
+	}
+	return ShelfPullRequestView{
+		PullID:      req.PullID,
+		ShareID:     req.ShareID,
+		OwnerPeerID: strconv.FormatUint(req.OwnerPeerID, 10),
+		FromPeerID:  fromStr,
+		FromName:    req.FromName,
+	}
+}
+
 // ShelfStateView represents the room shared shelf state exposed to the Wails frontend.
 type ShelfStateView struct {
-	HostOnly bool                 `json:"host_only"`
-	Items    []protocol.ShelfItem `json:"items"`
+	HostOnly bool            `json:"host_only"`
+	Items    []ShelfItemView `json:"items"`
 }
 
 // ShortcutView represents an active on-demand Guest<->Guest /32 shortcut for Topology SVG rendering.
@@ -203,7 +311,7 @@ func (a *App) RespondTransferOffer(transferID string, accept bool, saveDir strin
 	}
 	if !accept {
 		err := tm.RejectOffer(transferID, "对方拒绝接收")
-		a.emit("transfer:offers", tm.PendingOffers())
+		a.emit("transfer:offers", toTransferOfferViews(tm.PendingOffers()))
 		return err
 	}
 	saveDir = strings.TrimSpace(saveDir)
@@ -222,34 +330,34 @@ func (a *App) RespondTransferOffer(transferID string, accept bool, saveDir strin
 	if err != nil {
 		return err
 	}
-	a.emit("transfer:offers", tm.PendingOffers())
+	a.emit("transfer:offers", toTransferOfferViews(tm.PendingOffers()))
 	a.emit("transfer:list", tm.ActiveTransfers())
 	return nil
 }
 
 // PublishToShelf scans a local file or game directory and publishes its metadata to the room shared shelf.
-func (a *App) PublishToShelf(localPath, category, note string, requireAck bool) (protocol.ShelfItem, error) {
+func (a *App) PublishToShelf(localPath, category, note string, requireAck bool) (ShelfItemView, error) {
 	localPath = strings.TrimSpace(localPath)
 	if localPath == "" {
-		return protocol.ShelfItem{}, errors.New("请先选择要上架的文件或游戏文件夹")
+		return ShelfItemView{}, errors.New("请先选择要上架的文件或游戏文件夹")
 	}
 	a.mu.Lock()
 	tm := a.transferMgr
 	a.mu.Unlock()
 	if tm == nil {
-		return protocol.ShelfItem{}, errors.New("请先进入游戏房间后再上架文件")
+		return ShelfItemView{}, errors.New("请先进入游戏房间后再上架文件")
 	}
 	ctx, cancel := context.WithCancel(a.transferParentContext())
 	defer cancel()
 	item, err := tm.PublishToShelf(ctx, localPath, category, note, requireAck)
 	if err != nil {
-		return protocol.ShelfItem{}, err
+		return ShelfItemView{}, err
 	}
 	a.emit("agent:log", LogEvent{
 		Tag:     "shelf",
 		Message: fmt.Sprintf("已上架到房间共享架：%s (%d 个文件)", item.Name, item.FileCount),
 	})
-	return item, nil
+	return toShelfItemView(item), nil
 }
 
 // UnpublishFromShelf removes a shared item from the room shelf.
@@ -285,15 +393,11 @@ func (a *App) ListShelf() ShelfStateView {
 	hostOnly := a.shelfHostOnly
 	a.mu.Unlock()
 	if tm == nil {
-		return ShelfStateView{Items: []protocol.ShelfItem{}}
-	}
-	items := tm.ListShelf()
-	if items == nil {
-		items = []protocol.ShelfItem{}
+		return ShelfStateView{Items: []ShelfItemView{}}
 	}
 	return ShelfStateView{
 		HostOnly: hostOnly,
-		Items:    items,
+		Items:    toShelfItemViews(tm.ListShelf()),
 	}
 }
 
@@ -488,18 +592,14 @@ func (a *App) ActiveTransfers() []transfer.TransferView {
 }
 
 // PendingTransferOffers returns direct 1-to-1 offers awaiting user acceptance.
-func (a *App) PendingTransferOffers() []protocol.TransferOffer {
+func (a *App) PendingTransferOffers() []TransferOfferView {
 	a.mu.Lock()
 	tm := a.transferMgr
 	a.mu.Unlock()
 	if tm == nil {
-		return []protocol.TransferOffer{}
+		return []TransferOfferView{}
 	}
-	list := tm.PendingOffers()
-	if list == nil {
-		return []protocol.TransferOffer{}
-	}
-	return list
+	return toTransferOfferViews(tm.PendingOffers())
 }
 
 // ActiveShortcuts returns live Guest<->Guest on-demand /32 direct shortcuts for Topology SVG rendering.

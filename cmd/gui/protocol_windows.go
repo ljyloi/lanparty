@@ -24,11 +24,13 @@ func registerOSProtocolHandler() error {
 
 	wantCmd := fmt.Sprintf(`"%s" "%%1"`, exe)
 	// If machine-wide HKLM registration (from Inno Setup) already points to this exact binary,
-	// avoid creating a redundant HKCU override that could outlive uninstall.
+	// remove any stale HKCU override (left over from an earlier portable run) because Windows
+	// merges HKCU\Software\Classes ahead of HKLM\Software\Classes.
 	if hklmCmd, err := registry.OpenKey(registry.LOCAL_MACHINE, `Software\Classes\lanparty\shell\open\command`, registry.QUERY_VALUE); err == nil {
 		existing, _, valErr := hklmCmd.GetStringValue("")
 		_ = hklmCmd.Close()
 		if valErr == nil && strings.EqualFold(strings.TrimSpace(existing), wantCmd) {
+			deleteHKCUProtocolOverride()
 			return nil
 		}
 	}
@@ -57,4 +59,18 @@ func registerOSProtocolHandler() error {
 	}
 	defer cmdKey.Close()
 	return cmdKey.SetStringValue("", wantCmd)
+}
+
+func deleteHKCUProtocolOverride() {
+	// Delete child keys before parent keys because RegDeleteKey only removes leaf keys.
+	subkeys := []string{
+		`Software\Classes\lanparty\shell\open\command`,
+		`Software\Classes\lanparty\shell\open`,
+		`Software\Classes\lanparty\shell`,
+		`Software\Classes\lanparty\DefaultIcon`,
+		`Software\Classes\lanparty`,
+	}
+	for _, k := range subkeys {
+		_ = registry.DeleteKey(registry.CURRENT_USER, k)
+	}
 }

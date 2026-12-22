@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -91,7 +92,7 @@ type TransferView struct {
 	ShareID          string            `json:"share_id,omitempty"`
 	Mode             TransferMode      `json:"mode"`
 	Direction        TransferDirection `json:"direction"`
-	PeerID           uint64            `json:"peer_id"`
+	PeerID           uint64            `json:"peer_id,string"`
 	PeerName         string            `json:"peer_name,omitempty"`
 	Name             string            `json:"name"`
 	Kind             string            `json:"kind"`
@@ -1733,6 +1734,10 @@ func (m *Manager) ResumeTransfer(transferID string) error {
 		m.mu.Unlock()
 		return fmt.Errorf("transfer %q is not paused (state=%s)", transferID, state)
 	}
+	if err := m.checkReceiveTargetConflictLocked(mt.destDir, mt.view.Kind, mt.view.Name, transferID); err != nil {
+		m.mu.Unlock()
+		return err
+	}
 
 	baseURL := mt.baseURL
 	token := mt.token
@@ -1931,27 +1936,46 @@ func (m *Manager) PendingShelfPullRequests() []protocol.ShelfPullRequest {
 }
 
 func (m *Manager) checkActiveReceiveTargetConflictLocked(destDir, kind, name string) error {
+	return m.checkReceiveTargetConflictLocked(destDir, kind, name, "")
+}
+
+func sameTransferPath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func hasTransferPathPrefix(path, prefix string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.HasPrefix(strings.ToLower(path), strings.ToLower(prefix))
+	}
+	return strings.HasPrefix(path, prefix)
+}
+
+func (m *Manager) checkReceiveTargetConflictLocked(destDir, kind, name, skipTransferID string) error {
 	cleanDest := filepath.Clean(destDir)
-	for _, mt := range m.transfers {
-		if mt == nil || mt.view.Direction != DirectionReceive {
+	for id, mt := range m.transfers {
+		if mt == nil || mt.view.Direction != DirectionReceive || (skipTransferID != "" && id == skipTransferID) {
 			continue
 		}
 		switch mt.view.State {
-		case StatePending, StateProbing, StateTransferring:
+		case StatePending, StateProbing, StateTransferring, StatePaused:
 		default:
 			continue
 		}
 		otherDest := filepath.Clean(mt.destDir)
 		if kind == "file" && mt.view.Kind == "file" {
-			if otherDest == cleanDest && mt.view.Name == name {
-				return fmt.Errorf("another active download is already writing %q in %s", name, cleanDest)
+			if sameTransferPath(otherDest, cleanDest) && sameTransferPath(mt.view.Name, name) {
+				return fmt.Errorf("another active or paused download is already writing %q in %s", name, cleanDest)
 			}
 			continue
 		}
-		if otherDest == cleanDest ||
-			strings.HasPrefix(otherDest, cleanDest+string(filepath.Separator)) ||
-			strings.HasPrefix(cleanDest, otherDest+string(filepath.Separator)) {
-			return fmt.Errorf("another active download is already writing to destination %s", cleanDest)
+		sep := string(filepath.Separator)
+		if sameTransferPath(otherDest, cleanDest) ||
+			hasTransferPathPrefix(otherDest, cleanDest+sep) ||
+			hasTransferPathPrefix(cleanDest, otherDest+sep) {
+			return fmt.Errorf("another active or paused download is already writing to destination %s", cleanDest)
 		}
 	}
 	return nil

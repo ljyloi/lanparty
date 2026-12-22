@@ -130,6 +130,14 @@ func (m *DualStackMux) BypassedInterfaces() (v4If, v6If string) {
 	return v4If, v6If
 }
 
+// HasV4InterfaceBypass reports whether the IPv4 socket is currently pinned to a physical NIC.
+func (m *DualStackMux) HasV4InterfaceBypass() bool {
+	m.v4SendMu.RLock()
+	has := m.v4BoundIfIdx != 0
+	m.v4SendMu.RUnlock()
+	return has
+}
+
 // ClearV4InterfaceBypass removes the IPv4 IP_UNICAST_IF pin so traffic falls back to the OS default route
 // (used automatically when the relay VPS is only reachable through the active proxy TUN).
 func (m *DualStackMux) ClearV4InterfaceBypass() error {

@@ -28,7 +28,7 @@ const (
 	levelsReportInterval               = 100 * time.Millisecond
 	maxLoopbackQueueFrames             = 6
 	maxFramesPerEpoch           uint64 = 25000 // strictly < roomcrypto.MaxEncryptFramesPerEpoch (30000 < 2^15)
-	maxEpochAge                        = 10 * time.Minute
+	maxEpochAge                        = 8 * time.Minute
 )
 
 // TunnelPathProvider returns the current WireGuard/MagicBind transport path to the room host
@@ -228,17 +228,18 @@ type VoiceEngine struct {
 	vpsAddrStr    string
 
 	// Dual-mode SFU state machine.
-	serverRoute       protocol.VoiceRouteUpdate
-	effectiveHub      protocol.VoiceHubMode
-	effectiveReason   string
-	localFailover     bool
-	hostProbeStarted  time.Time
-	hostHealthySince  time.Time
-	hostDegradedSince time.Time
-	hostHealth        hubHealth
-	vpsHealth         hubHealth
-	pendingPings      map[uint64]pendingPing
-	lastBadge         RouteBadge
+	serverRoute          protocol.VoiceRouteUpdate
+	effectiveHub         protocol.VoiceHubMode
+	effectiveReason      string
+	localFailover        bool
+	suppressHostRecovery bool
+	hostProbeStarted     time.Time
+	hostHealthySince     time.Time
+	hostDegradedSince    time.Time
+	hostHealth           hubHealth
+	vpsHealth            hubHealth
+	pendingPings         map[uint64]pendingPing
+	lastBadge            RouteBadge
 
 	// E2EE key distribution tracking: peerID -> last successfully sent (epoch, pubKey).
 	distributedKeys map[uint64]distributedKeyRecord
@@ -393,7 +394,13 @@ func (e *VoiceEngine) ApplyJoined(resp protocol.VoiceJoinedResponse) {
 	e.serverRoute = protocol.VoiceRouteUpdate{}
 	e.survivalToken = resp.SurvivalToken
 	clear(e.distributedKeys)
-	e.cipher.Reset()
+	// Reset cipher on channel switch or rejoin; only preserve an early MsgVoiceKeyDistribute
+	// that arrived before the initial ApplyJoined completed for the same pending channel & peer.
+	preserveEarlyKey := !e.connected && resp.ChannelID != "" && e.channelID == resp.ChannelID &&
+		(e.localPeerID == 0 || resp.PeerID == 0 || e.localPeerID == resp.PeerID)
+	if !preserveEarlyKey {
+		e.cipher.Reset()
+	}
 	e.mu.Unlock()
 
 	e.SetSessionCredentials(resp.PeerID, resp.RelayToken)
@@ -959,6 +966,12 @@ func (e *VoiceEngine) handleVoiceData(payload []byte, fromHost bool) {
 	} else {
 		e.vpsHealth.touchAlive(now)
 	}
+	if len(e.roster) > 0 {
+		if _, inRoster := e.roster[f.SenderPeerID]; !inRoster {
+			e.mu.Unlock()
+			return
+		}
+	}
 	tr := e.getOrCreatePeerLocked(f.SenderPeerID)
 	tr.speaking = speaking
 	tr.lastVoice = now
@@ -1266,9 +1279,25 @@ func (e *VoiceEngine) SetPeerVolume(peerID uint64, gain float32, localMute bool)
 		gain = 2.0
 	}
 	e.mu.Lock()
+	if len(e.roster) > 0 {
+		if _, inRoster := e.roster[peerID]; !inRoster {
+			if _, exists := e.peers[peerID]; !exists {
+				e.mu.Unlock()
+				return
+			}
+		}
+	}
 	tr := e.getOrCreatePeerLocked(peerID)
 	tr.gain = gain
 	tr.localMuted = localMute
+	e.mu.Unlock()
+}
+
+// SetSuppressHostRecovery disables automatic recovery back to Host SFU (used when a non-host
+// room member explicitly requests VPS fallback via MsgVoiceHostStatus without local split-brain).
+func (e *VoiceEngine) SetSuppressHostRecovery(suppress bool) {
+	e.mu.Lock()
+	e.suppressHostRecovery = suppress
 	e.mu.Unlock()
 }
 
@@ -1483,7 +1512,7 @@ func (e *VoiceEngine) levelsLoop(ctx context.Context) {
 }
 
 func (e *VoiceEngine) canRecoverToHostLocked() bool {
-	if !e.serverRoute.HostOnline || e.serverRoute.ForceVPS || e.settings.RoutePreference != "auto" || e.hostUDPAddr == nil {
+	if !e.serverRoute.HostOnline || e.serverRoute.ForceVPS || e.settings.RoutePreference != "auto" || e.suppressHostRecovery || e.hostUDPAddr == nil {
 		return false
 	}
 	if e.localFailover || e.serverRoute.ActiveHub == protocol.VoiceHubHost {

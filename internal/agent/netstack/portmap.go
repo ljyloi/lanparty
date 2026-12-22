@@ -185,6 +185,7 @@ func mapUDPPortNATPMP(ctx context.Context, gatewayIP, localIP net.IP, localPort 
 
 	if uplink.V4ProxyTUN && uplink.V4IfIndex != 0 {
 		_ = bindUDPSocketToInterfaceV4(conn, uplink.V4IfIndex)
+		_ = bindUDPSocketMulticastInterfaceV4(conn, uplink.V4IfIndex)
 	}
 
 	extIP, err := natPMPExternalAddress(ctx, conn, gwAddr)
@@ -225,6 +226,7 @@ func natPMPRequestOnce(ctx context.Context, gwIP net.IP, intPort, extPort uint16
 	defer conn.Close()
 	if uplink.V4ProxyTUN && uplink.V4IfIndex != 0 {
 		_ = bindUDPSocketToInterfaceV4(conn, uplink.V4IfIndex)
+		_ = bindUDPSocketMulticastInterfaceV4(conn, uplink.V4IfIndex)
 	}
 	_, _, err = natPMPMapUDP(ctx, conn, &net.UDPAddr{IP: gwIP, Port: natPMPPort}, intPort, extPort, leaseSec)
 	return err
@@ -342,6 +344,7 @@ func discoverUPnPIGDLocations(ctx context.Context, localIP net.IP, uplink Physic
 
 	if uplink.V4ProxyTUN && uplink.V4IfIndex != 0 {
 		_ = bindUDPSocketToInterfaceV4(conn, uplink.V4IfIndex)
+		_ = bindUDPSocketMulticastInterfaceV4(conn, uplink.V4IfIndex)
 	}
 
 	discCtx, cancel := context.WithTimeout(ctx, 550*time.Millisecond)

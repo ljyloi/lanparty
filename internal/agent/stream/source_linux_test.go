@@ -214,11 +214,32 @@ func TestLinuxSafeCodecDemotionX11DetectionAndAudioFallback(t *testing.T) {
 		t.Fatal("parec without monitor device must be refused to avoid microphone capture")
 	}
 	tool, args, ok := selectLinuxAudioCommand("/usr/bin/parec", "/usr/bin/pw-record", "")
-	if !ok || tool != "/usr/bin/pw-record" || !strings.Contains(strings.Join(args, " "), "stream.capture.sink=true") {
-		t.Fatalf("expected automatic fallback to pw-record sink capture, got ok=%v tool=%q args=%v", ok, tool, args)
+	if !ok || tool != "/usr/bin/pw-record" || !strings.Contains(strings.Join(args, " "), "stream.capture.sink=true") || !strings.Contains(strings.Join(args, " "), "--raw") {
+		t.Fatalf("expected automatic fallback to pw-record raw sink capture, got ok=%v tool=%q args=%v", ok, tool, args)
 	}
 	if sink := parsePactlDefaultSinkFromInfo("Server Name: pulseaudio\nDefault Sink: alsa_output.pci.analog-stereo\n"); sink != "alsa_output.pci.analog-stereo" {
 		t.Fatalf("unexpected parsed Default Sink from pactl info: %q", sink)
+	}
+
+	// Incremental +15% ABR step-ups must eventually trigger FFmpeg reconfig once cumulative delta >= 25% of appliedTarget.
+	src.mu.Lock()
+	src.appliedTarget = ABRTarget{Width: 1280, Height: 720, FPS: 30, BitrateKbps: 2000}
+	src.hasApplied = true
+	src.target = src.appliedTarget
+	src.drainReconfigLocked()
+	src.mu.Unlock()
+
+	src.SetTarget(ABRTarget{Width: 1280, Height: 720, FPS: 30, BitrateKbps: 2300}) // +15%
+	select {
+	case <-src.reconfigCh:
+		t.Fatal("15% delta should not trigger premature FFmpeg restart")
+	default:
+	}
+	src.SetTarget(ABRTarget{Width: 1280, Height: 720, FPS: 30, BitrateKbps: 2645}) // +32.25% cumulative vs applied 2000
+	select {
+	case <-src.reconfigCh:
+	default:
+		t.Fatal("cumulative >=25% bitrate step-up vs appliedTarget must trigger FFmpeg reconfig")
 	}
 }
 

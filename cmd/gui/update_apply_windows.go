@@ -115,17 +115,40 @@ func (a *App) applyVerifiedUpdate(tag, assetName, downloadedPath, stageDir strin
 
 	psScript := fmt.Sprintf(
 		`$ErrorActionPreference = 'SilentlyContinue'
-Wait-Process -Id %d -Timeout 30
+$targetPid = %d
+$stagedExe = %s
+$exePath = %s
+$exeDir = %s
+$stageDir = %s
+$backupExe = $exePath + '.old'
+Wait-Process -Id $targetPid -Timeout 30
 Start-Sleep -Milliseconds 300
-Move-Item -LiteralPath %s -Destination %s -Force
-if (-not (Test-Path -LiteralPath %s)) { Copy-Item -LiteralPath %s -Destination %s -Force }
-Start-Process -FilePath %s -WorkingDirectory %s
-Remove-Item -LiteralPath %s -Recurse -Force
+$replaced = $false
+for ($i = 0; $i -lt 20; $i++) {
+  if (Test-Path -LiteralPath $backupExe) { Remove-Item -LiteralPath $backupExe -Force }
+  if (Test-Path -LiteralPath $exePath) {
+    Move-Item -LiteralPath $exePath -Destination $backupExe -Force
+  }
+  Copy-Item -LiteralPath $stagedExe -Destination $exePath -Force
+  if ((Test-Path -LiteralPath $exePath) -and ((Get-Item -LiteralPath $exePath).Length -eq (Get-Item -LiteralPath $stagedExe).Length)) {
+    $replaced = $true
+    Remove-Item -LiteralPath $backupExe -Force
+    break
+  }
+  if ((-not (Test-Path -LiteralPath $exePath)) -and (Test-Path -LiteralPath $backupExe)) {
+    Move-Item -LiteralPath $backupExe -Destination $exePath -Force
+  }
+  Start-Sleep -Milliseconds 500
+}
+Start-Process -FilePath $exePath -WorkingDirectory $exeDir
+if ($replaced) {
+  Remove-Item -LiteralPath $stageDir -Recurse -Force
+}
 `,
 		os.Getpid(),
-		psQuote(stagedExe), psQuote(exePath),
-		psQuote(exePath), psQuote(stagedExe), psQuote(exePath),
-		psQuote(exePath), psQuote(exeDir),
+		psQuote(stagedExe),
+		psQuote(exePath),
+		psQuote(exeDir),
 		psQuote(stageDir),
 	)
 

@@ -27,6 +27,8 @@ type CutThroughRelay struct {
 	congestedSince time.Time
 	onCongested    func()
 	congestedSent  bool
+	bulkCongested  bool
+	childCongested bool
 	childStates    map[uint64]*relayChildState
 }
 
@@ -188,36 +190,57 @@ func (r *CutThroughRelay) OnChildReport(rep ReceiverReportPayload, activeChildCo
 		freshTotal = activeChildCount
 	}
 	majorityCongested := freshTotal > 0 && freshCongested*2 > freshTotal
+	r.childCongested = majorityCongested
+	effectiveCongested := r.bulkCongested || r.childCongested
+	fire := r.updateSelfCongestionLocked(effectiveCongested, now)
 	pacer := r.pacer
 	r.mu.Unlock()
 
 	if pacer != nil {
 		pacer.SetChildIsolation(rep.SenderPeerID, kfOnly, paused)
 	}
-	r.CheckSelfCongestion(majorityCongested, now)
+	if fire != nil {
+		fire()
+	}
+}
+
+// SetLocalBulkCongested updates the local P2 BulkDropped congestion signal independently of
+// downstream child ReceiverReports so healthy child reports cannot erase local upload saturation.
+func (r *CutThroughRelay) SetLocalBulkCongested(congested bool, now time.Time) {
+	r.mu.Lock()
+	r.bulkCongested = congested
+	fire := r.updateSelfCongestionLocked(r.bulkCongested || r.childCongested, now)
+	r.mu.Unlock()
+	if fire != nil {
+		fire()
+	}
 }
 
 // CheckSelfCongestion monitors whether local P2 drops or majority child loss persist for >=3s;
 // when triggered, notifies onCongested so the server demotes this Depth-1 relay to leaf-only.
 func (r *CutThroughRelay) CheckSelfCongestion(congested bool, now time.Time) {
 	r.mu.Lock()
-	var fire func()
-	if congested {
-		if r.congestedSince.IsZero() {
-			r.congestedSince = now
-		} else if !r.congestedSent && now.Sub(r.congestedSince) >= 3*time.Second {
-			r.congestedSent = true
-			fire = r.onCongested
-		}
-	} else {
-		r.congestedSince = time.Time{}
-		r.congestedSent = false
-	}
+	fire := r.updateSelfCongestionLocked(congested, now)
 	r.mu.Unlock()
 
 	if fire != nil {
 		fire()
 	}
+}
+
+func (r *CutThroughRelay) updateSelfCongestionLocked(congested bool, now time.Time) func() {
+	if congested {
+		if r.congestedSince.IsZero() {
+			r.congestedSince = now
+		} else if !r.congestedSent && now.Sub(r.congestedSince) >= 3*time.Second {
+			r.congestedSent = true
+			return r.onCongested
+		}
+	} else {
+		r.congestedSince = time.Time{}
+		r.congestedSent = false
+	}
+	return nil
 }
 
 // Stats returns relay forwarding and local NACK cache counters.

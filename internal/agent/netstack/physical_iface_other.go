@@ -12,6 +12,7 @@ func DetectPhysicalUplink() PhysicalUplink {
 	return detectUnixPhysicalUplink()
 }
 
-func bindUDPSocketToInterfaceV4(_ *net.UDPConn, _ uint32) error  { return nil }
-func bindUDPSocketToInterfaceV6(_ *net.UDPConn, _ uint32) error  { return nil }
-func bindRawConnToInterfaceV4(_ syscall.RawConn, _ uint32) error { return nil }
+func bindUDPSocketToInterfaceV4(_ *net.UDPConn, _ uint32) error        { return nil }
+func bindUDPSocketMulticastInterfaceV4(_ *net.UDPConn, _ uint32) error { return nil }
+func bindUDPSocketToInterfaceV6(_ *net.UDPConn, _ uint32) error        { return nil }
+func bindRawConnToInterfaceV4(_ syscall.RawConn, _ uint32) error       { return nil }

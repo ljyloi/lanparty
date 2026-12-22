@@ -456,7 +456,7 @@ func (c *winFrameCapturer) initDXGI() error {
 			comRelease(cand)
 		}
 	}
-	if output == 0 {
+	if output == 0 && (c.monW <= 0 || c.monH <= 0) {
 		output = fallbackOutput
 		fallbackOutput = 0
 	}
@@ -569,8 +569,13 @@ func (c *winFrameCapturer) releaseDIB() {
 func (c *winFrameCapturer) CaptureBGRA() (bgra []byte, width, height, stride int, err error) {
 	if c.kind == "monitor" && c.dxgiOK {
 		b, w, h, s, dxErr := c.captureDXGI()
-		if dxErr == nil && len(b) > 0 {
-			return b, w, h, s, nil
+		if dxErr == nil {
+			if len(b) > 0 {
+				return b, w, h, s, nil
+			}
+			// Initial DXGI_ERROR_WAIT_TIMEOUT on a static desktop before first DWM update:
+			// seed one frame via GDI BitBlt without tearing down healthy DXGI duplication.
+			return c.captureMonitorGDI()
 		}
 		// If DXGI lost access (UAC, fullscreen switch, RDP), tear down and fall back to BitBlt.
 		c.releaseDXGI()

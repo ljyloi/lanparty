@@ -250,6 +250,9 @@ func TestMobileSessionHostAndGuestWithListRoomsAndPing(t *testing.T) {
 		if evt.Error != "" {
 			t.Fatalf("unexpected stop error: %s", evt.Error)
 		}
+		if evt.Snapshot == nil || evt.Snapshot.VirtualIP != "" || evt.Snapshot.HostIP != "" || len(evt.Snapshot.Members) != 0 {
+			t.Fatalf("expected stopped snapshot to clear stale IP/members, got %+v", evt.Snapshot)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for guest stopped event")
 	}

@@ -273,9 +273,7 @@ func (r *RelayServer) allowEcho(ip net.IP, now time.Time) bool {
 				if b.tokens > burst {
 					b.tokens = burst
 				}
-				if b.tokens >= 1 {
-					b.lastRefill = now
-				}
+				b.lastRefill = now
 			}
 		}
 		if b.tokens < 1 {

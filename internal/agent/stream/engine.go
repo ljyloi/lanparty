@@ -23,6 +23,21 @@ type DirectEnsurer interface {
 	EnsureDirect(ctx context.Context, targetPeerID uint64, reason string) (bool, netstack.PathKind)
 }
 
+type directShortcutToucher interface {
+	Touch(peerID uint64)
+}
+
+type broadcasterPipelineSpec struct {
+	sourceID     string
+	sourceKind   string
+	sourcePID    uint32
+	width        int
+	height       int
+	fps          int
+	bitrateKbps  int
+	audioEnabled bool
+}
+
 // SignalingSender transmits control-plane signaling envelopes to the room server.
 type SignalingSender func(msgType protocol.MessageType, payload any) error
 
@@ -153,6 +168,7 @@ type Engine struct {
 	audioSeqCounter        atomic.Uint32
 	broadcasterTarget      ABRTarget
 	broadcasterActualCodec protocol.StreamCodec
+	broadcasterSpec        broadcasterPipelineSpec
 
 	// Viewer + Depth-1 Relay pipeline.
 	receiver   *FrameReceiver
@@ -674,6 +690,9 @@ func (e *Engine) applyTopologyLocked(topo protocol.StreamTopologyEvent, detached
 		detached.add(s, p)
 		detached.addAudio(a)
 		detached.add(nil, e.detachViewerLocked())
+		if !e.pausedByBg {
+			e.watchingDesired = false
+		}
 		e.mode = "idle"
 		e.depth = 0
 		e.parentPeerID = 0
@@ -711,7 +730,8 @@ func (e *Engine) applyTopologyLocked(topo protocol.StreamTopologyEvent, detached
 		e.parentName = ""
 		e.parentAddr = nil
 
-		if streamChanged || e.broadcasterPacer == nil {
+		wantSpec := e.currentBroadcasterSpecLocked()
+		if streamChanged || e.broadcasterPacer == nil || e.broadcasterSpec != wantSpec {
 			e.startBroadcasterLocked(detached, ops)
 		} else if topo.NegotiatedCodec != "" && e.source != nil {
 			ops.setCodecSrc = e.source
@@ -783,6 +803,27 @@ func (e *Engine) maybeEnsureDirectEdgeLocked(remotePeerID uint64) {
 	}()
 }
 
+func (e *Engine) currentBroadcasterSpecLocked() broadcasterPipelineSpec {
+	spec := broadcasterPipelineSpec{
+		sourceID:     e.lastStartReq.SourceID,
+		sourceKind:   e.lastStartReq.SourceKind,
+		sourcePID:    e.lastStartReq.SourcePID,
+		width:        e.lastStartReq.Width,
+		height:       e.lastStartReq.Height,
+		fps:          e.lastStartReq.FPS,
+		bitrateKbps:  e.lastStartReq.BitrateKbps,
+		audioEnabled: e.lastStartReq.AudioEnabled,
+	}
+	if e.roomStream != nil {
+		spec.width = e.roomStream.Width
+		spec.height = e.roomStream.Height
+		spec.fps = e.roomStream.FPS
+		spec.bitrateKbps = e.roomStream.BitrateKbps
+		spec.audioEnabled = e.roomStream.AudioEnabled
+	}
+	return spec
+}
+
 func (e *Engine) startBroadcasterLocked(detached *detachedPipelines, ops *pendingSourceOps) {
 	oldS, oldA, oldP := e.detachBroadcasterLocked()
 	detached.add(oldS, oldP)
@@ -823,6 +864,7 @@ func (e *Engine) startBroadcasterLocked(detached *detachedPipelines, ops *pendin
 	})
 	e.broadcasterTarget = e.abr.Target()
 	e.broadcasterActualCodec = ""
+	e.broadcasterSpec = e.currentBroadcasterSpecLocked()
 	e.broadcasterCache = NewRetransmitCache(defaultCacheSize, defaultCacheTTL)
 	e.broadcasterPacer = NewInterleavedPacer(e.sendUDPToPeer, e.cfg.PacerInterval, e.broadcasterTarget.BitrateKbps)
 	e.broadcasterPacer.Start()
@@ -1164,6 +1206,7 @@ func (e *Engine) handlePacket(srcAddr *net.UDPAddr, hdr PacketHeader, payload []
 	e.mu.Lock()
 	activeHash := e.activeStreamHash
 	mode := e.mode
+	parentPeerID := e.parentPeerID
 	parentAddr := e.parentAddr
 	receiver := e.receiver
 	relay := e.relay
@@ -1191,6 +1234,10 @@ func (e *Engine) handlePacket(srcAddr *net.UDPAddr, hdr PacketHeader, payload []
 	case PacketVideo, PacketAudio:
 		// Reject stray/spoofed media packets not originating from the authoritative topology parent.
 		if !udpAddrMatches(srcAddr, parentAddr) {
+			return
+		}
+		// Enforce VPS Relay zero-video-traffic on viewer/relay receive side as well.
+		if parentPeerID != 0 && e.isPeerRelayBlocked(parentPeerID) {
 			return
 		}
 		// Cut-Through first (<1ms fan-out) BEFORE local frame reassembly!
@@ -1329,6 +1376,20 @@ func (e *Engine) runWatchdogAndABR(now time.Time) {
 		rx.UpdateObservedRTT(parentRTTMs)
 	}
 
+	// 1b. Keep active Guest <-> Guest /32 direct shortcuts alive while streaming.
+	if mode != "idle" && e.cfg.DirectEnsurer != nil {
+		if toucher, ok := e.cfg.DirectEnsurer.(directShortcutToucher); ok {
+			if parentID != 0 && e.cfg.LocalRole != protocol.RoleHost && parentID != e.cfg.HostPeerID {
+				toucher.Touch(parentID)
+			}
+			for _, ch := range children {
+				if ch.PeerID != 0 && e.cfg.LocalRole != protocol.RoleHost && ch.PeerID != e.cfg.HostPeerID {
+					toucher.Touch(ch.PeerID)
+				}
+			}
+		}
+	}
+
 	// 2. Broadcaster ABR evaluation.
 	if mode == "broadcasting" && abr != nil {
 		target, isolations := abr.Evaluate(bulkDrops, now)
@@ -1352,9 +1413,7 @@ func (e *Engine) runWatchdogAndABR(now time.Time) {
 		bulkDelta := bulkDrops > e.lastBulkDropCheck
 		e.lastBulkDropCheck = bulkDrops
 		e.mu.Unlock()
-		if bulkDelta {
-			relay.CheckSelfCongestion(true, now)
-		}
+		relay.SetLocalBulkCongested(bulkDelta, now)
 	}
 
 	// 4. Update instantaneous send/relay rates & blocked flags.

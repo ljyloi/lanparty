@@ -142,3 +142,8 @@ func bindUDPSocketToInterfaceV6(conn *net.UDPConn, ifIndex uint32) error {
 	}
 	return bindRawConnToInterfaceV4(raw, ifIndex)
 }
+
+func bindUDPSocketMulticastInterfaceV4(_ *net.UDPConn, _ uint32) error {
+	// SO_BINDTODEVICE already covers multicast egress on Linux.
+	return nil
+}

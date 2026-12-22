@@ -134,25 +134,27 @@ func (p *PeerPathState) UpdateCandidate(kind PathKind, addr *net.UDPAddr, rtt ti
 	return &cp
 }
 
-// TouchCandidate refreshes a direct candidate's liveness timestamp on incoming data
-// packets without feeding synthetic duplicate RTT samples into the jitter estimator.
+// TouchCandidate refreshes an already-verified direct candidate's liveness timestamp on incoming
+// data packets without feeding synthetic duplicate RTT samples into the jitter estimator and
+// without promoting brand-new unverified addresses before WireGuard crypto/PunchPong verification.
 func (p *PeerPathState) TouchCandidate(kind PathKind, addr *net.UDPAddr, now time.Time) *Candidate {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	if c, ok := p.Candidates[kind]; ok && c != nil {
-		if addr != nil {
+		if addr != nil && c.Addr != nil && (!c.Addr.IP.Equal(addr.IP) || c.Addr.Port != addr.Port) {
+			// Address does not match the verified candidate for this path tier; do not hijack.
+			if p.Active == nil {
+				return nil
+			}
+			cp := *p.Active
+			return &cp
+		}
+		if addr != nil && c.Addr == nil {
 			c.Addr = addr
 		}
 		c.LastSeen = now
 		c.Jitter = p.jitter
-	} else {
-		p.Candidates[kind] = &Candidate{
-			Kind:     kind,
-			Addr:     addr,
-			Jitter:   p.jitter,
-			LastSeen: now,
-		}
 	}
 	p.Active = p.selectBestLocked(now)
 	if p.Active == nil {

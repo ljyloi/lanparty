@@ -863,6 +863,8 @@ func (c *Client) pullLargeFile(
 	if err := rejectIfSymlink(targetPath); err != nil {
 		return err
 	}
+	// Clear read-only attribute on existing target file so Windows os.Rename succeeds cleanly.
+	_ = os.Chmod(targetPath, 0o644)
 
 	if err := os.Rename(partPath, targetPath); err != nil {
 		return fmt.Errorf("finalize %q: %w", entry.Path, err)

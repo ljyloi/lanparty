@@ -74,14 +74,21 @@ func DetectPlatformCapabilities() PlatformCapabilities {
 	C.lp_darwin_probe_caps(&caps)
 
 	codecs := make([]protocol.StreamCodec, 0, 3)
-	if caps.has_hevc_hw != 0 {
-		codecs = append(codecs, protocol.StreamCodecHEVC)
+	if caps.has_sck != 0 {
+		if caps.has_hevc_hw != 0 {
+			codecs = append(codecs, protocol.StreamCodecHEVC)
+		}
+		codecs = append(codecs, protocol.StreamCodecH264)
 	}
-	codecs = append(codecs, protocol.StreamCodecH264, protocol.StreamCodecSynthetic)
+	codecs = append(codecs, protocol.StreamCodecSynthetic)
 
 	label := C.GoString(&caps.encoder_label[0])
 	if label == "" {
-		label = "Apple VideoToolbox 硬件编码 · H.264"
+		if caps.has_sck != 0 {
+			label = "Apple VideoToolbox 硬件编码 · H.264"
+		} else {
+			label = "需要 macOS 12.3+（ScreenCaptureKit）以启用原生画面采集"
+		}
 	}
 
 	return PlatformCapabilities{
@@ -138,6 +145,7 @@ type darwinVideoSource struct {
 	onAudio  func(AudioFrame)
 	frameSeq atomic.Uint32
 	closed   bool
+	stopCtx  func() bool
 	fallback *SyntheticSource
 	fbCancel context.CancelFunc
 	audioMu  sync.Mutex
@@ -232,13 +240,10 @@ func (s *darwinVideoSource) Start(ctx context.Context, onFrame func(EncodedFrame
 		return nil
 	}
 	s.cSession = cs
+	s.stopCtx = context.AfterFunc(ctx, s.Close)
 	s.mu.Unlock()
 	s.cOpMu.Unlock()
 
-	go func() {
-		<-ctx.Done()
-		s.Close()
-	}()
 	return nil
 }
 
@@ -324,10 +329,16 @@ func (s *darwinVideoSource) Close() {
 	s.fallback = nil
 	fbCancel := s.fbCancel
 	s.fbCancel = nil
+	stopCtx := s.stopCtx
+	s.stopCtx = nil
 	s.onFrame = nil
 	s.onAudio = nil
 	s.mu.Unlock()
 	s.cOpMu.Unlock()
+
+	if stopCtx != nil {
+		stopCtx()
+	}
 
 	darwinSessionMu.Lock()
 	delete(darwinSessions, s.sessionID)

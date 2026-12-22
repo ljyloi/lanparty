@@ -18,6 +18,7 @@ import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class SyntheticFrameUi(
     val frameId: Long = 0L,
@@ -53,6 +54,7 @@ private data class DecoderCandidate(
     val name: String,
     val isHardware: Boolean,
     val supportsLowLatency: Boolean,
+    val supportsAdaptivePlayback: Boolean,
 )
 
 /**
@@ -83,6 +85,7 @@ class AndroidStreamPlayer {
     private var videoHeight: Int = 720
 
     private val playbackActive = AtomicBoolean(false)
+    private val playbackEpoch = AtomicLong(0L)
     private val queueDropped = AtomicBoolean(false)
 
     private var codec: MediaCodec? = null
@@ -90,6 +93,9 @@ class AndroidStreamPlayer {
     private var waitingForKeyframe: Boolean = true
     private var configuredSurface: Surface? = null
     private var configuredMaxInputSize: Int = 0
+    private var configuredWidth: Int = 0
+    private var configuredHeight: Int = 0
+    private var configuredAdaptive: Boolean = false
     private var lastRawTsUs: Long = -1L
     private var tsWrapEpoch: Long = 0L
 
@@ -115,7 +121,9 @@ class AndroidStreamPlayer {
 
     fun setPlaybackActive(active: Boolean) {
         if (active) {
-            playbackActive.set(true)
+            if (playbackActive.compareAndSet(false, true)) {
+                playbackEpoch.incrementAndGet()
+            }
         } else {
             stopPlayback()
         }
@@ -182,18 +190,22 @@ class AndroidStreamPlayer {
 
     fun stopPlayback() {
         playbackActive.set(false)
+        val stopEpoch = playbackEpoch.incrementAndGet()
         videoQueue.clear()
         audioQueue.clear()
         queueDropped.set(false)
         _syntheticFrame.value = null
         _decodeStatus.value = ""
         videoExecutor.execute {
+            if (playbackEpoch.get() != stopEpoch) return@execute
             synchronized(videoLock) {
+                if (playbackEpoch.get() != stopEpoch) return@synchronized
                 waitingForKeyframe = true
                 releaseCodecLocked()
             }
         }
         audioExecutor.execute {
+            if (playbackEpoch.get() != stopEpoch) return@execute
             releaseAudioTrack()
         }
     }
@@ -333,68 +345,78 @@ class AndroidStreamPlayer {
             }
 
             val mime = codecToMime(frame.codec) ?: return
-            val needsReconfigure = codec == null ||
-                activeCodecName != frame.codec ||
-                configuredSurface !== targetSurface ||
-                (frame.isKey && frame.payload.size > configuredMaxInputSize)
+            for (attempt in 0..1) {
+                val resChanged = !configuredAdaptive &&
+                    configuredWidth > 0 &&
+                    configuredHeight > 0 &&
+                    (videoWidth != configuredWidth || videoHeight != configuredHeight)
+                val needsReconfigure = codec == null ||
+                    activeCodecName != frame.codec ||
+                    configuredSurface !== targetSurface ||
+                    (frame.isKey && (frame.payload.size > configuredMaxInputSize || resChanged))
 
-            if (needsReconfigure) {
-                if (!frame.isKey) {
-                    waitingForKeyframe = true
-                    return
-                }
-                if (!configureCodecLocked(frame.codec, mime, targetSurface, frame.payload)) {
-                    waitingForKeyframe = true
-                    return
-                }
-            } else if (waitingForKeyframe && !frame.isKey) {
-                return
-            }
-
-            var mc = codec ?: return
-            try {
-                // Drain ready outputs first so hardware buffer pools do not starve input dequeue.
-                drainCodecOutputsLocked(mc, 0L)
-
-                val waitUs = if (frame.isKey) 50_000L else 10_000L
-                var inIdx = mc.dequeueInputBuffer(waitUs)
-                if (inIdx < 0) {
-                    waitingForKeyframe = true
-                    return
-                }
-                var inBuf = mc.getInputBuffer(inIdx)
-                if (inBuf == null || frame.payload.size > inBuf.capacity()) {
-                    mc.queueInputBuffer(inIdx, 0, 0, 0L, 0)
-                    if (frame.isKey && configureCodecLocked(frame.codec, mime, targetSurface, frame.payload, frame.payload.size * 2)) {
-                        mc = codec ?: return
-                        inIdx = mc.dequeueInputBuffer(50_000L)
-                        inBuf = if (inIdx >= 0) mc.getInputBuffer(inIdx) else null
-                        if (inIdx < 0 || inBuf == null || frame.payload.size > inBuf.capacity()) {
-                            if (inIdx >= 0) mc.queueInputBuffer(inIdx, 0, 0, 0L, 0)
-                            waitingForKeyframe = true
-                            return
-                        }
-                    } else {
+                if (needsReconfigure) {
+                    if (!frame.isKey) {
                         waitingForKeyframe = true
                         return
                     }
-                }
-                inBuf.clear()
-                inBuf.put(frame.payload)
-                val flags = if (frame.isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                val ptsUs = unwrapTimestampUsLocked(frame.timestampUs)
-                mc.queueInputBuffer(inIdx, 0, frame.payload.size, ptsUs, flags)
-                if (frame.isKey) {
-                    waitingForKeyframe = false
+                    if (!configureCodecLocked(frame.codec, mime, targetSurface, frame.payload)) {
+                        waitingForKeyframe = true
+                        return
+                    }
+                } else if (waitingForKeyframe && !frame.isKey) {
+                    return
                 }
 
-                // Short 3ms wait lets fast HW decoders present this frame immediately instead of
-                // sitting until the next frame arrives 16-33ms later.
-                drainCodecOutputsLocked(mc, 3_000L)
-            } catch (e: Exception) {
-                _decodeStatus.value = "解码恢复中 (${e.javaClass.simpleName})"
-                waitingForKeyframe = true
-                releaseCodecLocked()
+                var mc = codec ?: return
+                try {
+                    // Drain ready outputs first so hardware buffer pools do not starve input dequeue.
+                    drainCodecOutputsLocked(mc, 0L)
+
+                    val waitUs = if (frame.isKey) 50_000L else 10_000L
+                    var inIdx = mc.dequeueInputBuffer(waitUs)
+                    if (inIdx < 0) {
+                        waitingForKeyframe = true
+                        return
+                    }
+                    var inBuf = mc.getInputBuffer(inIdx)
+                    if (inBuf == null || frame.payload.size > inBuf.capacity()) {
+                        mc.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+                        if (frame.isKey && configureCodecLocked(frame.codec, mime, targetSurface, frame.payload, frame.payload.size * 2)) {
+                            mc = codec ?: return
+                            inIdx = mc.dequeueInputBuffer(50_000L)
+                            inBuf = if (inIdx >= 0) mc.getInputBuffer(inIdx) else null
+                            if (inIdx < 0 || inBuf == null || frame.payload.size > inBuf.capacity()) {
+                                if (inIdx >= 0) mc.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+                                waitingForKeyframe = true
+                                return
+                            }
+                        } else {
+                            waitingForKeyframe = true
+                            return
+                        }
+                    }
+                    inBuf.clear()
+                    inBuf.put(frame.payload)
+                    val flags = if (frame.isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                    val ptsUs = unwrapTimestampUsLocked(frame.timestampUs)
+                    mc.queueInputBuffer(inIdx, 0, frame.payload.size, ptsUs, flags)
+                    if (frame.isKey) {
+                        waitingForKeyframe = false
+                    }
+
+                    // Short 3ms wait lets fast HW decoders present this frame immediately instead of
+                    // sitting until the next frame arrives 16-33ms later.
+                    drainCodecOutputsLocked(mc, 3_000L)
+                    return
+                } catch (e: Exception) {
+                    _decodeStatus.value = "解码恢复中 (${e.javaClass.simpleName})"
+                    waitingForKeyframe = true
+                    releaseCodecLocked()
+                    if (!frame.isKey || attempt == 1) {
+                        return
+                    }
+                }
             }
         }
     }
@@ -422,13 +444,25 @@ class AndroidStreamPlayer {
                 var mc: MediaCodec? = null
                 try {
                     mc = MediaCodec.createByCodecName(cand.name)
-                    val format = buildVideoFormat(codecName, mime, w, h, maxInput, keyframePayload, useLowLatency)
+                    val format = buildVideoFormat(
+                        codecName,
+                        mime,
+                        w,
+                        h,
+                        maxInput,
+                        keyframePayload,
+                        useLowLatency,
+                        cand.supportsAdaptivePlayback,
+                    )
                     mc.configure(format, targetSurface, null, 0)
                     mc.start()
                     codec = mc
                     activeCodecName = codecName
                     configuredSurface = targetSurface
                     configuredMaxInputSize = maxInput
+                    configuredWidth = w
+                    configuredHeight = h
+                    configuredAdaptive = cand.supportsAdaptivePlayback
                     val tier = if (cand.isHardware) "硬解" else "软解"
                     _decodeStatus.value = "MediaCodec ${codecName.uppercase()} $tier"
                     return true
@@ -442,13 +476,16 @@ class AndroidStreamPlayer {
         var mc: MediaCodec? = null
         return try {
             mc = MediaCodec.createDecoderByType(mime)
-            val format = buildVideoFormat(codecName, mime, w, h, maxInput, keyframePayload, false)
+            val format = buildVideoFormat(codecName, mime, w, h, maxInput, keyframePayload, false, false)
             mc.configure(format, targetSurface, null, 0)
             mc.start()
             codec = mc
             activeCodecName = codecName
             configuredSurface = targetSurface
             configuredMaxInputSize = maxInput
+            configuredWidth = w
+            configuredHeight = h
+            configuredAdaptive = false
             _decodeStatus.value = "MediaCodec ${codecName.uppercase()}"
             true
         } catch (e: Exception) {
@@ -467,9 +504,14 @@ class AndroidStreamPlayer {
         maxInputSize: Int,
         keyframePayload: ByteArray,
         useLowLatency: Boolean,
+        supportsAdaptive: Boolean,
     ): MediaFormat {
         val format = MediaFormat.createVideoFormat(mime, width, height)
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxInputSize)
+        if (supportsAdaptive) {
+            format.setInteger(MediaFormat.KEY_MAX_WIDTH, maxOf(width, 1920))
+            format.setInteger(MediaFormat.KEY_MAX_HEIGHT, maxOf(height, 1080))
+        }
         if (useLowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
         }
@@ -477,8 +519,10 @@ class AndroidStreamPlayer {
         // older API 24-29 OMX hardware decoders configure cleanly on first keyframe.
         if (codecName == "h264") {
             val (sps, pps) = extractH264ParameterSets(keyframePayload)
-            if (sps != null) format.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
-            if (pps != null) format.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+            if (sps != null && pps != null) {
+                format.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
+                format.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+            }
         } else if (codecName == "hevc") {
             val csd = extractHevcParameterSets(keyframePayload)
             if (csd != null) format.setByteBuffer("csd-0", ByteBuffer.wrap(csd))
@@ -492,6 +536,9 @@ class AndroidStreamPlayer {
         activeCodecName = ""
         configuredSurface = null
         configuredMaxInputSize = 0
+        configuredWidth = 0
+        configuredHeight = 0
+        configuredAdaptive = false
         lastRawTsUs = -1L
         tsWrapEpoch = 0L
         if (mc != null) {
@@ -506,8 +553,12 @@ class AndroidStreamPlayer {
                 val chunk = audioQueue.poll() ?: break
                 if (_muted.value) continue
                 val track = ensureAudioTrack(chunk.sampleRate, chunk.channels) ?: continue
-                runCatching {
+                val written = runCatching {
                     track.write(chunk.pcm16LE, 0, chunk.pcm16LE.size, AudioTrack.WRITE_NON_BLOCKING)
+                }.getOrDefault(AudioTrack.ERROR_INVALID_OPERATION)
+                if (written < 0) {
+                    // Device route changed (Bluetooth/USB) or AudioFlinger died; recreate on next chunk.
+                    releaseAudioTrack()
                 }
             }
         } finally {
@@ -526,6 +577,7 @@ class AndroidStreamPlayer {
             return audioTrack
         }
         releaseAudioTrack()
+        var track: AudioTrack? = null
         return try {
             val chMask = if (ch == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
             val minBuf = AudioTrack.getMinBufferSize(sr, chMask, AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(3840)
@@ -548,13 +600,18 @@ class AndroidStreamPlayer {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             }
-            val track = builder.build()
+            track = builder.build()
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
+                runCatching { track.release() }
+                return null
+            }
             track.play()
             audioTrack = track
             audioRate = sr
             audioChannels = ch
             track
         } catch (_: Exception) {
+            runCatching { track?.release() }
             null
         }
     }
@@ -597,15 +654,20 @@ class AndroidStreamPlayer {
                     if (info.isEncoder) continue
                     val matchedType = info.supportedTypes.firstOrNull { it.equals(mime, ignoreCase = true) } ?: continue
                     val isHw = isHardwareDecoder(info)
-                    val lowLat = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val caps = runCatching { info.getCapabilitiesForType(matchedType) }.getOrNull()
+                    val lowLat = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && caps != null) {
                         runCatching {
-                            info.getCapabilitiesForType(matchedType)
-                                .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+                            caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
                         }.getOrDefault(false)
                     } else {
                         false
                     }
-                    val cand = DecoderCandidate(info.name, isHw, lowLat)
+                    val adaptive = caps?.let {
+                        runCatching {
+                            it.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_AdaptivePlayback)
+                        }.getOrDefault(false)
+                    } ?: false
+                    val cand = DecoderCandidate(info.name, isHw, lowLat, adaptive)
                     if (isHw) hw.add(cand) else sw.add(cand)
                 }
             } catch (_: Exception) {

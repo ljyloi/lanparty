@@ -664,7 +664,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		wanted := make(map[uint64]struct{}, len(peers))
 		for _, p := range peers {
 			wanted[p.PeerID] = struct{}{}
-			syncPeer(p, true)
+			// Let the server's coordinated MsgPunchStart drive strategy-aware punching
+			// so NATSymmetricSeq clients do not waste a port stride on premature PunchStandard.
+			syncPeer(p, false)
 		}
 		peersMu.Lock()
 		var stale []struct {
@@ -688,8 +690,25 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 
 	// Apply initial peers (for Guest, this is the Host hub with AllowedIPs = 10.10.0.0/24).
+	// Do not trigger premature PunchStandard before RunLoop dispatches the server's strategy-aware
+	// MsgPunchStart (buffered across JoinRoom); keep a fallback punch only if no MsgPunchStart arrives.
 	for _, p := range joined.Peers {
-		syncPeer(p, true)
+		syncPeer(p, false)
+		if len(p.Candidates) > 0 {
+			peerSnap := p
+			go func() {
+				t := time.NewTimer(1500 * time.Millisecond)
+				defer t.Stop()
+				select {
+				case <-runCtx.Done():
+					return
+				case <-t.C:
+				}
+				if path := bind.PeerPath(peerSnap.PeerID); path == nil || !path.Kind.IsDirect() {
+					bind.StartPunch(runCtx, peerSnap.PeerID, peerSnap.Candidates, 0)
+				}
+			}()
+		}
 	}
 
 	sendActiveSig := func(msgType protocol.MessageType, payload any) error {

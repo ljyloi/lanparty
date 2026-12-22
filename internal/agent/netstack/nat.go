@@ -189,16 +189,24 @@ func ProbeLocalIPv4NATWithSTUN(ctx context.Context, uplink PhysicalUplink) (prot
 	targets := resolveSTUNTargetsParallel(ctx, defaultFallbackSTUNServers, nil, uplink)
 	var first netip.AddrPort
 	var firstServerIP net.IP
+	var anyFirst netip.AddrPort
 	for _, target := range targets {
 		if ctx.Err() != nil {
-			return protocol.NATUnknown, 0, netip.AddrPort{}
+			return protocol.NATUnknown, 0, anyFirst
 		}
 		if firstServerIP != nil && target.IP.Equal(firstServerIP) {
 			continue
 		}
 		ap, err := probeSTUNAddrOnConn(ctx, conn, target, stunPerServerTimeout)
 		if err != nil || !ap.IsValid() || !ap.Addr().Is4() {
+			// A timed-out STUN probe still allocates a NAT port on sequential symmetric NAT;
+			// reset consecutive baseline so stride is computed across back-to-back responses.
+			first = netip.AddrPort{}
+			firstServerIP = nil
 			continue
+		}
+		if !anyFirst.IsValid() {
+			anyFirst = ap
 		}
 		if !first.IsValid() {
 			first = ap
@@ -212,7 +220,7 @@ func ProbeLocalIPv4NATWithSTUN(ctx context.Context, uplink PhysicalUplink) (prot
 		natType, stride := ClassifyNAT(first.Port(), ap.Port())
 		return natType, stride, first
 	}
-	return protocol.NATUnknown, 0, first
+	return protocol.NATUnknown, 0, anyFirst
 }
 
 func measureIPv4NATOnInterface(ctx context.Context, p1Addr *net.UDPAddr, secondaryTarget string, uplink PhysicalUplink) (UDPMeasurement, protocol.NATType, int, bool) {
@@ -257,11 +265,33 @@ func measureIPv4NATWithConn(ctx context.Context, conn *net.UDPConn, p1Addr *net.
 	}
 
 	// Fallback: when server Echo2 (UDP 3479) is disabled or blocked by VPS firewall,
-	// send a single RFC 5389 STUN Binding Request from this exact same udp4 socket
-	// to a secondary public STUN server to classify Cone vs Symmetric NAT.
+	// prefer two consecutive responsive RFC 5389 STUN servers on this exact same udp4 socket
+	// so failed Echo2/STUN probes do not skew sequential symmetric NAT stride.
 	if !p1Addr.IP.IsLoopback() {
-		if stunObs, ok := probeFallbackSTUNOnConn(ctx, conn, p1Addr.IP, uplink); ok {
-			natType, stride := ClassifyNAT(m1.Observed.Port(), stunObs.Port())
+		targets := resolveSTUNTargetsParallel(ctx, defaultFallbackSTUNServers, p1Addr.IP, uplink)
+		var prev netip.AddrPort
+		var anyResp netip.AddrPort
+		for _, target := range targets {
+			if ctx.Err() != nil {
+				break
+			}
+			ap, err := probeSTUNAddrOnConn(ctx, conn, target, stunPerServerTimeout)
+			if err != nil || !ap.IsValid() || !ap.Addr().Is4() {
+				prev = netip.AddrPort{}
+				continue
+			}
+			if !anyResp.IsValid() {
+				anyResp = ap
+			}
+			if !prev.IsValid() {
+				prev = ap
+				continue
+			}
+			natType, stride := ClassifyNAT(prev.Port(), ap.Port())
+			return m1, natType, stride
+		}
+		if anyResp.IsValid() {
+			natType, stride := ClassifyNAT(m1.Observed.Port(), anyResp.Port())
 			return m1, natType, stride
 		}
 	}

@@ -43,8 +43,8 @@ const (
 	mfETransformStreamChange    = 0xC00D6D61
 	mfENoEventsAvailable        = 0xC00D3E80
 	mfEventFlagNoWait           = 0x00000001
-	meTransformNeedInput        = 600
-	meTransformHaveOutput       = 601
+	meTransformNeedInput        = 601 // METransformNeedInput (METransformUnknown = 600)
+	meTransformHaveOutput       = 602 // METransformHaveOutput
 	vtBool                      = 11
 	vtUI4                       = 19
 	avEncRateControlCBR         = 0
@@ -741,14 +741,14 @@ func (e *winMFH264Encoder) drainOutputLocked() ([]byte, bool, error) {
 		}
 		switch e.codec {
 		case protocol.StreamCodecHEVC:
-			norm, isKey := e.hevcCache.ProcessAccessUnit(raw)
-			return norm, isKey || cleanPoint, nil
+			norm, isKey := e.hevcCache.ProcessAccessUnitWithHint(raw, cleanPoint)
+			return norm, isKey, nil
 		case protocol.StreamCodecAV1:
 			norm, isKey := e.av1Cache.ProcessAccessUnit(raw, cleanPoint)
 			return norm, isKey, nil
 		default:
-			norm, isIDR := e.paramCache.ProcessAccessUnit(raw)
-			return norm, isIDR || cleanPoint, nil
+			norm, isIDR := e.paramCache.ProcessAccessUnitWithHint(raw, cleanPoint)
+			return norm, isIDR, nil
 		}
 	}
 	return nil, false, nil

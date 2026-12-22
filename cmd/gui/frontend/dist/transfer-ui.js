@@ -324,7 +324,7 @@
 
       const ctrls = document.createElement('div');
       ctrls.className = 'transfer-ctrls';
-      if (tr.state === 'transferring' || tr.state === 'probing') {
+      if (tr.direction === 'receive' && (tr.state === 'transferring' || tr.state === 'probing')) {
         const pauseBtn = document.createElement('button');
         pauseBtn.type = 'button';
         pauseBtn.className = 'btn btn-xs';

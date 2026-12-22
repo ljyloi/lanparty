@@ -13,6 +13,7 @@
   let selectedPreset = { width: 1280, height: 720, fps: 30, bitrate_kbps: 2500 };
   let streamWS = null;
   let streamWSUrl = '';
+  let bridgeEpoch = 0;
   let demoRaf = 0;
   let demoFrameSeq = 0;
   let probedCodecs = { hw: ['h264'], sw: ['h264'] };
@@ -20,6 +21,8 @@
   let webDecoderCodec = '';
   let waitingForKeyframe = true;
   let preferSoftwareDecode = false;
+  let decoderErrorText = '';
+  let decoderFailedCodec = '';
   let canvasCtx = null;
   let lastRawTsUs = -1;
   let tsWrapEpoch = 0;
@@ -257,6 +260,71 @@
     );
   }
 
+  function drawDecoderNotice(title, detail) {
+    const canvas = $('streamCanvas');
+    const ctx = ensureCanvasCtx();
+    if (!canvas || !ctx) return;
+
+    const w = canvas.width || 1280;
+    const h = canvas.height || 720;
+    const grad = ctx.createLinearGradient(0, 0, w, h);
+    grad.addColorStop(0, '#090e1a');
+    grad.addColorStop(1, '#111827');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+
+    const boxW = Math.min(820, w - 80);
+    const boxH = 196;
+    const bx = (w - boxW) / 2;
+    const by = (h - boxH) / 2;
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+    ctx.strokeStyle = 'rgba(245, 158, 11, 0.55)';
+    ctx.lineWidth = 2;
+    ctx.fillRect(bx, by, boxW, boxH);
+    ctx.strokeRect(bx, by, boxW, boxH);
+
+    ctx.fillStyle = '#fbbf24';
+    ctx.font = '700 26px system-ui, -apple-system, sans-serif';
+    ctx.fillText(title || '当前环境无法解码该视频流', bx + 32, by + 64);
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '500 18px system-ui, -apple-system, sans-serif';
+    const lines = String(detail || '').split('\n');
+    lines.forEach((line, idx) => {
+      ctx.fillText(line, bx + 32, by + 110 + idx * 32);
+    });
+  }
+
+  function syncDecodeOverlayBadge(snap) {
+    const ovDecode = $('streamOverlayDecode');
+    if (!ovDecode) return;
+    if (decoderErrorText) {
+      ovDecode.textContent = decoderErrorText;
+      return;
+    }
+    const dh = (snap && snap.decode_hint) || (snap && snap.codec === 'synthetic' ? 'synthetic' : 'hw');
+    if (dh === 'synthetic') {
+      ovDecode.textContent = 'Stage-1 测试画面';
+    } else if (preferSoftwareDecode || dh !== 'hw') {
+      ovDecode.textContent = '软件解码兜底 (CPU)';
+    } else {
+      ovDecode.textContent = '硬件解码 (GPU)';
+    }
+  }
+
+  function reportDecoderFailure(codecId, codecStr) {
+    const names = { 1: 'H.264', 2: 'HEVC (H.265)', 3: 'AV1' };
+    const label = names[codecId] || codecStr || '视频';
+    decoderFailedCodec = codecStr || String(codecId);
+    decoderErrorText = `${label} 解码不可用`;
+    syncDecodeOverlayBadge(latestState);
+    const tip =
+      codecId === 2
+        ? '当前 WebView/浏览器未启用 HEVC 解码（Windows 需安装 HEVC 视频扩展）。\n建议主播在开播设置中切换为 H.264，或安装系统 HEVC 扩展后重试。'
+        : `当前 WebView/浏览器不支持 ${label} WebCodecs 解码，画面无法渲染。\n请确认系统 WebView2 运行时完整，或让主播切换其他编码格式。`;
+    drawDecoderNotice(`无法解码 ${label} 直播画面`, tip);
+  }
+
   function unwrapTimestampUs(rawTsUs) {
     if (lastRawTsUs >= 0 && lastRawTsUs - rawTsUs > 0x80000000) {
       tsWrapEpoch += 0x100000000;
@@ -266,10 +334,21 @@
   }
 
   function decodeWebCodecsFrame(codecId, isKey, tsUs, payload) {
-    if (typeof window.VideoDecoder !== 'function') return;
+    if (typeof window.VideoDecoder !== 'function') {
+      if (!decoderErrorText) {
+        decoderErrorText = '环境不支持 WebCodecs';
+        syncDecodeOverlayBadge(latestState);
+        drawDecoderNotice('当前运行环境不支持 WebCodecs 解码', '请更新系统 WebView2 / 浏览器内核后再观看原生视频直播。');
+      }
+      return;
+    }
     const codecMap = { 1: 'avc1.4D002A', 2: 'hev1.1.6.L123.B0', 3: 'av01.0.09M.08' };
     const codecStr = codecMap[codecId];
     if (!codecStr) return;
+
+    if (decoderFailedCodec === codecStr) {
+      return;
+    }
 
     if (!webDecoder || webDecoder.state === 'closed' || webDecoderCodec !== codecStr) {
       if (webDecoder) {
@@ -277,6 +356,8 @@
       }
       if (webDecoderCodec !== codecStr) {
         preferSoftwareDecode = false;
+        decoderErrorText = '';
+        decoderFailedCodec = '';
         lastRawTsUs = -1;
         tsWrapEpoch = 0;
       }
@@ -287,6 +368,11 @@
         output: (videoFrame) => {
           try {
             if (webDecoder === dec) {
+              if (decoderErrorText || decoderFailedCodec) {
+                decoderErrorText = '';
+                decoderFailedCodec = '';
+                syncDecodeOverlayBadge(latestState);
+              }
               const canvas = $('streamCanvas');
               const ctx = ensureCanvasCtx();
               if (canvas && ctx) {
@@ -303,15 +389,16 @@
         },
         error: () => {
           if (webDecoder !== dec) return;
-          // If hardware acceleration failed asynchronously, latch software decode fallback for the next IDR.
-          if (tryingHardware) {
-            preferSoftwareDecode = true;
-            const ovDecode = $('streamOverlayDecode');
-            if (ovDecode) ovDecode.textContent = '软件解码兜底 (CPU)';
-          }
           try { dec.close(); } catch (_) {}
           webDecoder = null;
           waitingForKeyframe = true;
+          // If hardware acceleration failed asynchronously, latch software decode fallback for the next IDR.
+          if (tryingHardware) {
+            preferSoftwareDecode = true;
+            syncDecodeOverlayBadge(latestState);
+          } else {
+            reportDecoderFailure(codecId, codecStr);
+          }
         },
       });
       webDecoder = dec;
@@ -331,9 +418,11 @@
         preferSoftwareDecode = true;
         try {
           dec.configure(Object.assign({}, baseCfg, { hardwareAcceleration: 'prefer-software' }));
+          syncDecodeOverlayBadge(latestState);
         } catch (_) {
           try { dec.close(); } catch (__) {}
           webDecoder = null;
+          reportDecoderFailure(codecId, codecStr);
           return;
         }
       }
@@ -405,6 +494,7 @@
   function handleBinaryAudioFrame(buf) {
     if (buf.byteLength < 12) return;
     if (latestState && latestState.mode === 'broadcasting') return;
+    if (audioMuted || audioVolume <= 0) return;
     const view = new DataView(buf);
     const channels = Math.max(1, Math.min(2, view.getUint8(1) || 2));
     const sampleRate = view.getUint16(2, false) || 48000;
@@ -413,7 +503,7 @@
     if (frames <= 0) return;
 
     const ctx = ensureAudioContext(sampleRate);
-    if (!ctx || !audioGain) return;
+    if (!ctx || !audioGain || ctx.state !== 'running') return;
 
     const audioBuf = ctx.createBuffer(channels, frames, sampleRate);
     const left = audioBuf.getChannelData(0);
@@ -469,6 +559,7 @@
   }
 
   function stopMediaBridge() {
+    bridgeEpoch++;
     if (demoRaf) {
       cancelAnimationFrame(demoRaf);
       demoRaf = 0;
@@ -485,6 +576,8 @@
       waitingForKeyframe = true;
     }
     preferSoftwareDecode = false;
+    decoderErrorText = '';
+    decoderFailedCodec = '';
     lastRawTsUs = -1;
     tsWrapEpoch = 0;
     if (audioCtx) {
@@ -526,8 +619,12 @@
   async function ensureMediaBridge() {
     const api = appApi();
     if (!api || typeof api.StreamBridgeInfo !== 'function') return;
+    const myEpoch = ++bridgeEpoch;
     try {
       const info = await api.StreamBridgeInfo();
+      if (myEpoch !== bridgeEpoch) return;
+      const mode = latestState && latestState.mode;
+      if (mode !== 'broadcasting' && mode !== 'watching' && mode !== 'relaying') return;
       const url = info && info.url;
       if (!url) return;
       if (url === 'demo://synthetic') {
@@ -538,6 +635,7 @@
         return;
       }
       stopMediaBridge();
+      const connectEpoch = bridgeEpoch;
       streamWSUrl = url;
       const ws = new WebSocket(url);
       ws.binaryType = 'arraybuffer';
@@ -548,6 +646,10 @@
           streamWSUrl = '';
         }
       };
+      if (connectEpoch !== bridgeEpoch) {
+        try { ws.close(); } catch (_) {}
+        return;
+      }
       streamWS = ws;
     } catch (_) {}
   }
@@ -691,16 +793,7 @@
           ovRoute.textContent = `观众 Depth-${snap.depth || 1} (${snap.parent_path_label || 'P2P'})`;
         }
       }
-      if (ovDecode) {
-        const dh = snap.decode_hint || (snap.codec === 'synthetic' ? 'synthetic' : 'hw');
-        if (dh === 'synthetic') {
-          ovDecode.textContent = 'Stage-1 测试画面';
-        } else if (preferSoftwareDecode || dh !== 'hw') {
-          ovDecode.textContent = '软件解码兜底 (CPU)';
-        } else {
-          ovDecode.textContent = '硬件解码 (GPU)';
-        }
-      }
+      syncDecodeOverlayBadge(snap);
       if (blockedBanner) {
         blockedBanner.hidden = !snap.relay_blocked;
         blockedBanner.textContent = snap.relay_blocked_reason || '检测到链路降级为 VPS 中继，已自动阻断视频流量';
