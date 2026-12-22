@@ -1342,8 +1342,8 @@ func (m *Manager) runReceiveTransfer(transferID, baseURL, token string) {
 					return
 				}
 				// Direct shortcut dropped mid-transfer (either path drop or topology hot-switch to Mesh/Hub)
-				// -> clear shortcutActiveFlag and re-resolve live route so Mesh/Hub direct peers stay full-speed.
-				fallbackRoute, fbPolicy, _ := m.resolveLiveRoute(remotePeerID, gp)
+				// -> re-resolve live route so Mesh/Hub direct peers stay full-speed and concurrent re-mounts stay tracked.
+				fallbackRoute, fbPolicy, fbIsShortcut := m.resolveLiveRoute(remotePeerID, gp)
 				var (
 					changed  bool
 					newRoute RouteKind
@@ -1351,8 +1351,8 @@ func (m *Manager) runReceiveTransfer(transferID, baseURL, token string) {
 					newWarn  string
 				)
 				routeMu.Lock()
-				shortcutActiveFlag = false
-				if currentRoute == RouteShortcutDirect {
+				shortcutActiveFlag = fbIsShortcut
+				if currentRoute == RouteShortcutDirect && !fbIsShortcut {
 					currentRoute = fallbackRoute
 					currentBadge = fbPolicy.FullBadge
 					currentWarn = fbPolicy.Warning

@@ -720,7 +720,7 @@ func (m *Manager) watchResponderProbe(ctx context.Context, peerID, gen uint64, p
 // Returns (directActive, pathKind, doneWaiting).
 func (m *Manager) tryCompleteProbe(peerID, gen uint64) (bool, netstack.PathKind, bool) {
 	if !m.allowShortcut(peerID) {
-		m.abortProbeIfUnmounted(peerID, gen, false)
+		m.unmountEntry(peerID, gen, false)
 		return false, netstack.PathUnknown, true
 	}
 
@@ -754,17 +754,24 @@ func (m *Manager) tryCompleteProbe(peerID, gen uint64) (bool, netstack.PathKind,
 
 	if !m.allowShortcut(peerID) {
 		m.mu.Lock()
-		var cancelWatch context.CancelFunc
+		var (
+			cancelWatch context.CancelFunc
+			deleted     bool
+		)
 		if cur, still := m.entries[peerID]; still && cur.gen == gen && !cur.tornDown {
 			cur.tornDown = true
 			cancelWatch = cur.cancelWatch
 			cur.cancelWatch = nil
 			delete(m.entries, peerID)
 			signalProbe(cur.probeCh)
+			deleted = true
 		}
 		m.mu.Unlock()
 		if cancelWatch != nil {
 			cancelWatch()
+		}
+		if deleted && m.bind != nil && m.ownsPeerInDataplane(peerID) {
+			m.bind.RemovePeer(peerID)
 		}
 		return false, netstack.PathUnknown, true
 	}

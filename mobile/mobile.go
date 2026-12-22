@@ -347,10 +347,21 @@ func startSessionWithOptions(configJSON string, cb Callback, customTUN tun.Devic
 			s.emitSnapshotEvent("topology", "")
 		}),
 		agent.WithOnSignalingError(func(ep protocol.ErrorPayload) {
-			msg := strings.TrimSpace(ep.Message)
-			if ep.Code == "upgrade_required" {
+			rawMsg := strings.TrimSpace(ep.Message)
+			lowerMsg := strings.ToLower(rawMsg)
+			if strings.Contains(lowerMsg, "shortcut") {
+				if rawMsg != "" {
+					s.emitLog("sys", rawMsg)
+				}
+				return
+			}
+			msg := rawMsg
+			switch {
+			case ep.Code == "upgrade_required":
 				msg = "房间内存在旧版本客户端，需全员升级后才能切换拓扑或转让房主"
-			} else if msg == "" {
+			case strings.Contains(lowerMsg, "topology switch cooldown"):
+				msg = "拓扑切换过于频繁，请稍候再试"
+			case msg == "":
 				msg = ep.Code
 			}
 			if msg != "" {
@@ -361,8 +372,31 @@ func startSessionWithOptions(configJSON string, cb Callback, customTUN tun.Devic
 		agent.WithOnRosterChange(func(members []protocol.RoomMember) {
 			s.mu.Lock()
 			s.roster = append([]protocol.RoomMember(nil), members...)
-			if host := findHostIP(members, nil, s.localRole, s.virtualIP); host != "" {
+			ownerIP := ""
+			if s.ownerPeerID != 0 {
+				if s.ownerPeerID == s.localPeerID && s.virtualIP != "" {
+					ownerIP = s.virtualIP
+				} else {
+					for _, m := range members {
+						if m.PeerID == s.ownerPeerID && m.VirtualIP != "" {
+							ownerIP = m.VirtualIP
+							break
+						}
+					}
+				}
+			}
+			if ownerIP != "" {
+				s.hostIP = ownerIP
+			} else if host := findHostIP(members, nil, s.localRole, s.virtualIP); host != "" {
 				s.hostIP = host
+			}
+			if s.topologyMode == protocol.TopologyStar && s.hubPeerID != 0 && s.hubIP == "" {
+				for _, m := range members {
+					if m.PeerID == s.hubPeerID && m.VirtualIP != "" {
+						s.hubIP = m.VirtualIP
+						break
+					}
+				}
 			}
 			s.mu.Unlock()
 			s.emitSnapshotEvent("roster", "")

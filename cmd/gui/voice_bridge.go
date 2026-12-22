@@ -1244,6 +1244,18 @@ func (a *App) localVoiceRolesLocked() (isOwner, isVoiceHub bool) {
 // or surfaces asynchronous room-level signaling rejections (such as upgrade_required on topology
 // switch or owner transfer) to the GUI log and error toast.
 func (a *App) handleRoomSignalingError(ep protocol.ErrorPayload) {
+	rawMsg := strings.TrimSpace(ep.Message)
+	lowerMsg := strings.ToLower(rawMsg)
+	// Ignore expected background shortcut race rejections (e.g. shortcut request racing with
+	// Star->Mesh switch, Hub migration, or 500ms cooldown) so they never fail a concurrent
+	// voice_join or spam error toasts.
+	if strings.Contains(lowerMsg, "shortcut") {
+		if rawMsg != "" {
+			a.emit("agent:log", LogEvent{Tag: "sys", Message: rawMsg})
+		}
+		return
+	}
+
 	a.voice.mu.Lock()
 	errCh := a.voice.joinErrCh
 	if errCh != nil {
@@ -1253,12 +1265,15 @@ func (a *App) handleRoomSignalingError(ep protocol.ErrorPayload) {
 	}
 	a.voice.mu.Unlock()
 
-	msg := strings.TrimSpace(ep.Message)
-	if ep.Code == "upgrade_required" {
+	msg := rawMsg
+	switch {
+	case ep.Code == "upgrade_required":
 		msg = "房间内存在旧版本客户端，需全员升级后才能切换拓扑或转让房主"
-	} else if msg == "" {
+	case strings.Contains(lowerMsg, "topology switch cooldown"):
+		msg = "拓扑切换过于频繁，请稍候再试"
+	case msg == "":
 		msg = ep.Code
-	} else if ep.Code != "" && errCh != nil {
+	case ep.Code != "" && errCh != nil:
 		msg = fmt.Sprintf("%s (%s)", msg, ep.Code)
 	}
 

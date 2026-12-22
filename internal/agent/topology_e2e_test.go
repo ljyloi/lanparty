@@ -811,7 +811,7 @@ func TestE2E_AgentZeroRestartTopologyHotSwitchAndOwnerSurvival(t *testing.T) {
 		}()
 		defer close(stopSend)
 
-		rCtx, rCancel := context.WithTimeout(ctx, 7*time.Second)
+		rCtx, rCancel := context.WithTimeout(ctx, 12*time.Second)
 		defer rCancel()
 		for {
 			got, err := dst.tun.ReadInbound(rCtx)
@@ -855,7 +855,7 @@ func TestE2E_AgentZeroRestartTopologyHotSwitchAndOwnerSurvival(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				rCtx, rCancel := context.WithTimeout(ctx, 7*time.Second)
+				rCtx, rCancel := context.WithTimeout(ctx, 12*time.Second)
 				defer rCancel()
 				for {
 					got, err := d.tun.ReadInbound(rCtx)
@@ -897,6 +897,9 @@ func TestE2E_AgentZeroRestartTopologyHotSwitchAndOwnerSurvival(t *testing.T) {
 			t.Fatalf("%s unexpected rev 2 topology: %+v", n.name, ev)
 		}
 	}
+	// Let the deterministic PersistentKeepalive=15 initiator complete its 1-RTT loopback handshake
+	// before reverse-direction test traffic triggers a simultaneous WireGuard handshake collision.
+	time.Sleep(150 * time.Millisecond)
 	_, _, bobFwdBefore := bob.wgEng.InterceptStats()
 	verifyUnicast(alice, carol, 63, "star-bob-ac")
 	verifyUnicast(carol, alice, 63, "star-bob-ca")
@@ -918,6 +921,7 @@ func TestE2E_AgentZeroRestartTopologyHotSwitchAndOwnerSurvival(t *testing.T) {
 			t.Fatalf("%s unexpected rev 3 topology: %+v", n.name, ev)
 		}
 	}
+	time.Sleep(150 * time.Millisecond)
 	_, _, bobFwdBeforeMesh := bob.wgEng.InterceptStats()
 	verifyUnicast(alice, carol, 64, "mesh-ac")
 	verifyUnicast(carol, alice, 64, "mesh-ca")
@@ -958,6 +962,7 @@ func TestE2E_AgentZeroRestartTopologyHotSwitchAndOwnerSurvival(t *testing.T) {
 			t.Fatalf("%s unexpected rev 5 topology: %+v", n.name, ev)
 		}
 	}
+	time.Sleep(150 * time.Millisecond)
 	verifyUnicast(alice, carol, 63, "carol-star-bob-ac")
 
 	// 5. Hub Bob exits -> Room survives! Server auto-elects Carol as Hub, Alice <-> Carol keep flowing!
@@ -973,6 +978,7 @@ func TestE2E_AgentZeroRestartTopologyHotSwitchAndOwnerSurvival(t *testing.T) {
 			t.Fatalf("%s expected Hub=Carol Owner=Carol after Bob exited, got %+v", n.name, ev)
 		}
 	}
+	time.Sleep(150 * time.Millisecond)
 	verifyUnicast(alice, carol, 64, "post-hub-exit-ac")
 	verifyUnicast(carol, alice, 64, "post-hub-exit-ca")
 

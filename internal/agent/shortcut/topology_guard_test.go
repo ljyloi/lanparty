@@ -54,7 +54,13 @@ func TestManager_MainPeerGuardProtectsBindAndEngine(t *testing.T) {
 		t.Fatalf("expected EnsureDirect to fail once peer became main peer")
 	}
 
-	// 3. Verify abortProbeIfUnmounted did NOT delete peer 3 from MagicBind.
+	// 3. Verify cleanup removed the probing entry from mgr.entries without deleting peer 3 from MagicBind.
+	mgr.mu.Lock()
+	leakedEntries := len(mgr.entries)
+	mgr.mu.Unlock()
+	if leakedEntries != 0 {
+		t.Fatalf("expected 0 remaining shortcut entries after main-peer abort, got %d", leakedEntries)
+	}
 	bind.mu.Lock()
 	_, stillRegistered := bind.registered[3]
 	removedCount := bind.removed[3]

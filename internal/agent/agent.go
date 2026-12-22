@@ -1728,9 +1728,6 @@ func (a *Agent) Run(ctx context.Context) error {
 					present[m.PeerID] = true
 				}
 				sm.PruneMissingPeers(present)
-				if a.onRosterChange != nil {
-					a.onRosterChange(rejoined.Members)
-				}
 			}
 			reconcileTopology(protocol.RoomTopologyUpdateEvent{
 				RoomCode:    rejoined.RoomCode,
@@ -1742,6 +1739,9 @@ func (a *Agent) Run(ctx context.Context) error {
 				Reason:      "reconnected",
 				Peers:       rejoined.Peers,
 			}, true)
+			if a.onRosterChange != nil && len(rejoined.Members) > 0 {
+				a.onRosterChange(rejoined.Members)
+			}
 			if a.onSignalingState != nil {
 				a.onSignalingState(SignalingState{
 					Connected: true,
