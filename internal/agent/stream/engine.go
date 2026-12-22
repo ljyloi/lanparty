@@ -56,6 +56,8 @@ type EngineConfig struct {
 	LocalVirtualIP   string
 	LocalRole        protocol.Role
 	HostPeerID       uint64
+	TopologyMode     protocol.TopologyMode
+	HubPeerID        uint64
 	ListenPort       uint16     // 0 = ephemeral (tests); production uses protocol.DefaultStreamUDPPort (48200)
 	PacketConn       PacketConn // optional pre-bound virtual-IP UDP socket (e.g. InterceptTUN VirtualUDPConn on Android)
 	AllowRelay       bool
@@ -124,6 +126,11 @@ type Engine struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+
+	topoMu       sync.RWMutex
+	topologyMode protocol.TopologyMode
+	ownerPeerID  uint64
+	hubPeerID    uint64
 
 	mu               sync.Mutex
 	closed           bool
@@ -233,6 +240,8 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		localPort:        actualPort,
 		ctx:              ctx,
 		cancel:           cancel,
+		topologyMode:     cfg.TopologyMode,
+		hubPeerID:        cfg.HubPeerID,
 		sendSig:          cfg.SendSignaling,
 		allowRelay:       cfg.AllowRelay,
 		uploadBudgetMbps: cfg.UploadBudgetMbps,
@@ -249,6 +258,37 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 	go e.readLoop()
 	go e.maintenanceLoop()
 	return e, nil
+}
+
+// SetTopology dynamically updates the room's active topology (Star vs Mesh) and designated
+// Star Hub / Room Owner so direct shortcut decisions stay accurate without restarting the stream.
+func (e *Engine) SetTopology(mode protocol.TopologyMode, ownerPeerID, hubPeerID uint64) {
+	e.topoMu.Lock()
+	if mode != "" {
+		e.topologyMode = mode
+	}
+	if ownerPeerID != 0 {
+		e.ownerPeerID = ownerPeerID
+	}
+	e.hubPeerID = hubPeerID
+	e.topoMu.Unlock()
+}
+
+func (e *Engine) needsShortcut(remotePeerID uint64) bool {
+	if remotePeerID == 0 {
+		return false
+	}
+	e.topoMu.RLock()
+	mode := e.topologyMode
+	hubID := e.hubPeerID
+	e.topoMu.RUnlock()
+	if mode == protocol.TopologyMesh {
+		return false
+	}
+	if hubID != 0 {
+		return e.cfg.LocalPeerID != hubID && remotePeerID != hubID
+	}
+	return e.cfg.LocalRole != protocol.RoleHost && remotePeerID != e.cfg.HostPeerID
 }
 
 // LocalPort returns the actual bound virtual-IP UDP port (e.g. 48200, or ephemeral in tests).
@@ -789,9 +829,10 @@ func (e *Engine) maybeEnsureDirectEdgeLocked(remotePeerID uint64) {
 	if remotePeerID == 0 || e.cfg.DirectEnsurer == nil {
 		return
 	}
-	// Star topology already maintains a direct/punched tunnel with the room host;
-	// Guest <-> Guest tree edges request an on-demand /32 direct WireGuard shortcut.
-	if e.cfg.LocalRole == protocol.RoleHost || remotePeerID == e.cfg.HostPeerID {
+	// Mesh topology already maintains direct/punched tunnels with all peers, and Star topology
+	// already maintains a direct/punched tunnel with the designated Star Hub. Only non-Hub <-> non-Hub
+	// tree edges in Star topology request an on-demand /32 direct WireGuard shortcut.
+	if !e.needsShortcut(remotePeerID) {
 		return
 	}
 	ensurer := e.cfg.DirectEnsurer
@@ -1376,14 +1417,14 @@ func (e *Engine) runWatchdogAndABR(now time.Time) {
 		rx.UpdateObservedRTT(parentRTTMs)
 	}
 
-	// 1b. Keep active Guest <-> Guest /32 direct shortcuts alive while streaming.
+	// 1b. Keep active non-Hub <-> non-Hub /32 direct shortcuts alive while streaming in Star topology.
 	if mode != "idle" && e.cfg.DirectEnsurer != nil {
 		if toucher, ok := e.cfg.DirectEnsurer.(directShortcutToucher); ok {
-			if parentID != 0 && e.cfg.LocalRole != protocol.RoleHost && parentID != e.cfg.HostPeerID {
+			if e.needsShortcut(parentID) {
 				toucher.Touch(parentID)
 			}
 			for _, ch := range children {
-				if ch.PeerID != 0 && e.cfg.LocalRole != protocol.RoleHost && ch.PeerID != e.cfg.HostPeerID {
+				if e.needsShortcut(ch.PeerID) {
 					toucher.Touch(ch.PeerID)
 				}
 			}

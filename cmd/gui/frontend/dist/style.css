@@ -886,19 +886,146 @@ tbody tr[data-room]:hover {
 .invite-bar input { flex: 1; min-width: 180px; }
 
 .role-chip {
-  display: inline-block;
-  margin-left: 5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 4px;
   padding: 1px 5px;
   border-radius: 4px;
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 700;
   color: var(--text-muted);
   border: 1px solid var(--border);
   background: var(--surface);
   vertical-align: middle;
+  white-space: nowrap;
 }
-.role-chip.hub { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
+.role-chip.owner {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--border));
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface));
+}
+.role-chip.hub {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+}
+.role-chip.owner-hub {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--accent));
+  background: linear-gradient(90deg, color-mix(in srgb, var(--warn) 14%, var(--surface)), color-mix(in srgb, var(--accent) 14%, var(--surface)));
+}
+.role-chip.mesh {
+  color: var(--v4);
+  border-color: color-mix(in srgb, var(--v4) 36%, var(--border));
+}
+
+.topo-control-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+.topo-panel.collapsed .topo-control-bar,
+.topo-panel.collapsed .topo-mesh-tip,
+.topo-hub-picker[hidden],
+.topo-mesh-tip[hidden],
+.topo-control-hint[hidden] {
+  display: none;
+}
+.topo-seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.topo-seg-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.topo-seg-btn:hover:not(:disabled) {
+  color: var(--text);
+}
+.topo-seg-btn.active {
+  background: color-mix(in srgb, var(--accent) 20%, var(--surface));
+  color: var(--accent);
+}
+.topo-seg-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.topo-hub-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+}
+.topo-hub-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.topo-hub-select {
+  height: 24px;
+  max-width: 175px;
+  padding: 0 6px;
+  font-size: 11px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+.topo-control-hint {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.topo-mesh-tip {
+  padding: 7px 10px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface));
+  border-bottom: 1px solid color-mix(in srgb, var(--warn) 30%, var(--border));
+}
+.member-id-wrap {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.member-action-group {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.member-role-btn {
+  font-size: 10.5px;
+  padding: 2px 5px;
+  white-space: nowrap;
+}
+.member-role-btn.owner-btn {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 35%, var(--border));
+}
+.member-role-btn.hub-btn {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+}
+.field-hint {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
 
 .traffic-cell {
   display: inline-flex;

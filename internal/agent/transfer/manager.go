@@ -118,6 +118,8 @@ type ManagerConfig struct {
 	LocalPeerID        uint64
 	LocalName          string
 	LocalRole          protocol.Role
+	TopologyMode       protocol.TopologyMode
+	HubPeerID          uint64
 	BindIP             string
 	Send               SignalingSender
 	Shortcut           ShortcutController
@@ -184,6 +186,11 @@ type Manager struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	topoMu       sync.RWMutex
+	topologyMode protocol.TopologyMode
+	ownerPeerID  uint64
+	hubPeerID    uint64
+
 	mu              sync.Mutex
 	send            SignalingSender
 	userRateLimit   int64
@@ -219,6 +226,8 @@ func NewManager(cfg ManagerConfig) *Manager {
 		client:          NewClient(),
 		ctx:             ctx,
 		cancel:          cancel,
+		topologyMode:    cfg.TopologyMode,
+		hubPeerID:       cfg.HubPeerID,
 		send:            cfg.Send,
 		gameProtect:     cfg.GameProtect,
 		transfers:       make(map[string]*managedTransfer),
@@ -229,6 +238,20 @@ func NewManager(cfg ManagerConfig) *Manager {
 	}
 	m.server.SetActivityHook(m.handleServerActivity)
 	return m
+}
+
+// SetTopology dynamically updates the room's active topology (Star vs Mesh) and designated
+// Star Hub / Room Owner without restarting active transfers.
+func (m *Manager) SetTopology(mode protocol.TopologyMode, ownerPeerID, hubPeerID uint64) {
+	m.topoMu.Lock()
+	if mode != "" {
+		m.topologyMode = mode
+	}
+	if ownerPeerID != 0 {
+		m.ownerPeerID = ownerPeerID
+	}
+	m.hubPeerID = hubPeerID
+	m.topoMu.Unlock()
 }
 
 // handleServerActivity runs whenever the local transfer server serves a manifest, chunk, or bundle:
@@ -1555,12 +1578,29 @@ func (m *Manager) runReceiveTransfer(transferID, baseURL, token string) {
 	}()
 }
 
+func (m *Manager) isSpokeToSpoke(remotePeerID uint64, remoteRole protocol.Role, hasPeer bool) bool {
+	if !hasPeer || remotePeerID == 0 {
+		return false
+	}
+	m.topoMu.RLock()
+	mode := m.topologyMode
+	hubID := m.hubPeerID
+	m.topoMu.RUnlock()
+	if mode == protocol.TopologyMesh {
+		return false
+	}
+	if hubID != 0 {
+		return m.cfg.LocalPeerID != hubID && remotePeerID != hubID
+	}
+	return m.cfg.LocalRole == protocol.RoleGuest && remoteRole == protocol.RoleGuest
+}
+
 func (m *Manager) negotiateRoute(ctx context.Context, transferID string, remotePeerID uint64, totalBytes int64) (RouteKind, PathPolicy) {
 	gameProtect := m.isGameProtect()
 	remoteRole, pathKind, hasPeer := m.lookupPeer(remotePeerID)
 
-	isGuestToGuest := m.cfg.LocalRole == protocol.RoleGuest && hasPeer && remoteRole == protocol.RoleGuest
-	if isGuestToGuest {
+	isSpokePair := m.isSpokeToSpoke(remotePeerID, remoteRole, hasPeer)
+	if isSpokePair {
 		// Reuse an already-active /32 direct shortcut regardless of file size so small files
 		// never display as HostForward/VPSRelay or get throttled while traversing direct P2P.
 		if m.cfg.Shortcut != nil {
@@ -1601,8 +1641,8 @@ func (m *Manager) negotiateRoute(ctx context.Context, transferID string, remoteP
 
 func (m *Manager) resolveLiveRoute(remotePeerID uint64, gameProtect bool) (RouteKind, PathPolicy, bool) {
 	remoteRole, pathKind, hasPeer := m.lookupPeer(remotePeerID)
-	isGuestToGuest := m.cfg.LocalRole == protocol.RoleGuest && hasPeer && remoteRole == protocol.RoleGuest
-	if isGuestToGuest {
+	isSpokePair := m.isSpokeToSpoke(remotePeerID, remoteRole, hasPeer)
+	if isSpokePair {
 		if m.cfg.Shortcut != nil {
 			if active, directKind := m.cfg.Shortcut.IsDirectActive(remotePeerID); active && directKind.IsDirect() {
 				return RouteShortcutDirect, PolicyForRoute(RouteShortcutDirect, gameProtect), true

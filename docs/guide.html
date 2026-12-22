@@ -172,6 +172,14 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
           <li><strong>万能输入框快速识别</strong>：在大厅底部输入框粘贴 <code>LP1-...</code> 邀请口令、<code>LPN1-...</code> 节点口令、<code>lanparty://...</code>、<code>go.html#...</code> 链接或直接输入 4 位房间号，客户端自动识别并一键执行。</li>
         </ol>
 
+        <h3>动态网络拓扑（星形 Star ↔ 网状 Mesh）、指定中心与房主转让</h3>
+        <ul>
+          <li><strong>零断线热切换拓扑</strong>：建房时可选「<strong>星形 Star（推荐）</strong>」或「<strong>网状 Mesh（全员直连）</strong>」；进房后 👑 房主可在「虚拟局域网拓扑」面板随时热切换，<strong>无需重启虚拟网卡，所有成员的 <code>10.10.0.x</code> 虚拟 IP 保持不变</strong>。</li>
+          <li><strong>👑 房主与 ⭐ 转发中心解耦</strong>：星形模式下，房主可将任意网络条件更佳的在线队友设为 ⭐ 转发中心（成员行点「设为中心」或拓扑栏下拉选择），房主权限与流量转发互不绑定。</li>
+          <li><strong>网状 Mesh 大房间温和提示</strong>：2–8 人小队用 Mesh 可获得全员直连最低延迟；超过 8 人使用 Mesh 时界面会提示连接数与 NAT 开销并自动分批错峰打洞，随时可热切回 Star。</li>
+          <li><strong>房主转让与房间强保活</strong>：房主可随时点「<strong>👑 转房主</strong>」移交管理权；即使房主或转发中心主动退出/掉线，只要房内仍有在线成员，系统会自动平滑移交并维持房间在线，直到全员退出（0 人）后自动回收。</li>
+        </ul>
+
         <h3>断线重连保护</h3>
         <p>
           若 Wi-Fi 或运营商线路短时闪断，客户端会保持现有 WireGuard 隧道不断开，并在服务端 <strong>25 秒宽限期</strong>内自动指数退避重连，恢复原来的虚拟 IP 与房间成员关系，不会打断正在进行的游戏对局。

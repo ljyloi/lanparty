@@ -71,6 +71,8 @@ type Config struct {
 	Bind         BindController
 	Engine       TunnelController
 	Send         SignalingSender
+	CanShortcut  func(peerID uint64) bool
+	IsMainPeer   func(peerID uint64) bool
 	ProbeTimeout time.Duration
 	IdleTTL      time.Duration
 	PollInterval time.Duration
@@ -108,6 +110,8 @@ type shortcutEntry struct {
 type Manager struct {
 	bind         BindController
 	engine       TunnelController
+	canShortcut  func(peerID uint64) bool
+	isMainPeer   func(peerID uint64) bool
 	probeTimeout time.Duration
 	idleTTL      time.Duration
 	pollInterval time.Duration
@@ -156,6 +160,8 @@ func NewManager(cfg Config) *Manager {
 	m := &Manager{
 		bind:         cfg.Bind,
 		engine:       cfg.Engine,
+		canShortcut:  cfg.CanShortcut,
+		isMainPeer:   cfg.IsMainPeer,
 		send:         cfg.Send,
 		probeTimeout: probeTimeout,
 		idleTTL:      idleTTL,
@@ -172,6 +178,23 @@ func NewManager(cfg Config) *Manager {
 	return m
 }
 
+func (m *Manager) allowShortcut(peerID uint64) bool {
+	if peerID == 0 {
+		return false
+	}
+	if m.isMainPeer != nil && m.isMainPeer(peerID) {
+		return false
+	}
+	if m.canShortcut != nil && !m.canShortcut(peerID) {
+		return false
+	}
+	return true
+}
+
+func (m *Manager) ownsPeerInDataplane(peerID uint64) bool {
+	return m.isMainPeer == nil || !m.isMainPeer(peerID)
+}
+
 // SetSignalingSender replaces the signaling sender (e.g. after WebSocket reconnect).
 func (m *Manager) SetSignalingSender(fn SignalingSender) {
 	m.mu.Lock()
@@ -183,7 +206,7 @@ func (m *Manager) SetSignalingSender(fn SignalingSender) {
 // Returns (true, directPathKind) if direct connectivity was verified and /32 is mounted,
 // or (false, netstack.PathUnknown) if direct probing failed (traffic stays safely on Star path).
 func (m *Manager) EnsureDirect(ctx context.Context, targetPeerID uint64, reason string) (bool, netstack.PathKind) {
-	if targetPeerID == 0 || m.bind == nil || m.engine == nil {
+	if targetPeerID == 0 || m.bind == nil || m.engine == nil || !m.allowShortcut(targetPeerID) {
 		return false, netstack.PathUnknown
 	}
 	if ctx == nil {
@@ -313,7 +336,7 @@ func (m *Manager) checkExistingActive(targetPeerID uint64) (bool, netstack.PathK
 // WITHOUT mounting the /32 peer into WireGuard until a direct path is verified.
 func (m *Manager) HandleShortcutSync(evt protocol.ShortcutSyncEvent) {
 	p := evt.Peer
-	if p.PeerID == 0 || m.bind == nil {
+	if p.PeerID == 0 || m.bind == nil || !m.allowShortcut(p.PeerID) {
 		return
 	}
 
@@ -357,12 +380,24 @@ func (m *Manager) HandleShortcutSync(evt protocol.ShortcutSyncEvent) {
 	m.mu.Unlock()
 
 	// Serialize bind registration under opMu and re-verify entry liveness so concurrent
-	// Close()/unmountEntry() cannot be raced and leave a zombie peer registered in MagicBind.
+	// Close()/unmountEntry() or topology promotion to main peer cannot be raced.
 	m.opMu.Lock()
+	allowed := m.allowShortcut(p.PeerID)
 	m.mu.Lock()
 	live, okLive := m.entries[p.PeerID]
-	stillLive := okLive && live.gen == gen && !live.tornDown && !m.closed
+	stillLive := allowed && okLive && live.gen == gen && !live.tornDown && !m.closed
+	var cancelWatch context.CancelFunc
+	if !stillLive && okLive && live.gen == gen {
+		live.tornDown = true
+		cancelWatch = live.cancelWatch
+		live.cancelWatch = nil
+		delete(m.entries, p.PeerID)
+		signalProbe(live.probeCh)
+	}
 	m.mu.Unlock()
+	if cancelWatch != nil {
+		cancelWatch()
+	}
 	if stillLive {
 		// Strict No-Relay Guardrail: atomically register in MagicBind with noRelay=true so
 		// the peer is never visible with VPS Relay enabled.
@@ -392,7 +427,7 @@ func (m *Manager) HandleShortcutSync(evt protocol.ShortcutSyncEvent) {
 // HandlePunchStart starts coordinated hole punching for a tracked shortcut peer.
 // Returns true if targetPeerID is tracked as a shortcut peer.
 func (m *Manager) HandlePunchStart(evt protocol.PunchStartEvent) bool {
-	if evt.TargetID == 0 || m.bind == nil {
+	if evt.TargetID == 0 || m.bind == nil || !m.ownsPeerInDataplane(evt.TargetID) {
 		return false
 	}
 
@@ -581,6 +616,12 @@ func (m *Manager) PruneMissingPeers(onlinePeerIDs map[uint64]bool) {
 	}
 }
 
+// ResetForTopologyChange tears down all active and probing /32 shortcuts before reconciling
+// a room topology or Star Hub transition, preventing overlapping AllowedIPs in WireGuard.
+func (m *Manager) ResetForTopologyChange() {
+	m.PruneMissingPeers(nil)
+}
+
 // Close shuts down the background reaper, sends best-effort MsgShortcutTeardown for all active
 // direct shortcuts, and cleanly unmounts all /32 WireGuard peers and Bind entries.
 func (m *Manager) Close() error {
@@ -634,11 +675,13 @@ func (m *Manager) Close() error {
 				TargetPeerID: it.peerID,
 			})
 		}
-		if it.mounted && it.pubKey != "" && m.engine != nil {
-			_ = m.engine.RemovePeer(it.pubKey)
-		}
-		if m.bind != nil {
-			m.bind.RemovePeer(it.peerID)
+		if m.ownsPeerInDataplane(it.peerID) {
+			if it.mounted && it.pubKey != "" && m.engine != nil {
+				_ = m.engine.RemovePeer(it.pubKey)
+			}
+			if m.bind != nil {
+				m.bind.RemovePeer(it.peerID)
+			}
 		}
 	}
 	m.opMu.Unlock()
@@ -703,6 +746,23 @@ func (m *Manager) tryCompleteProbe(peerID, gen uint64) (bool, netstack.PathKind,
 	// Serialize WireGuard/Bind mount & unmount operations across generations.
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+
+	if !m.allowShortcut(peerID) {
+		m.mu.Lock()
+		var cancelWatch context.CancelFunc
+		if cur, still := m.entries[peerID]; still && cur.gen == gen && !cur.tornDown {
+			cur.tornDown = true
+			cancelWatch = cur.cancelWatch
+			cur.cancelWatch = nil
+			delete(m.entries, peerID)
+			signalProbe(cur.probeCh)
+		}
+		m.mu.Unlock()
+		if cancelWatch != nil {
+			cancelWatch()
+		}
+		return false, netstack.PathUnknown, true
+	}
 
 	// Re-acquire lock to claim exclusive mounting responsibility.
 	m.mu.Lock()
@@ -770,7 +830,7 @@ func (m *Manager) tryCompleteProbe(peerID, gen uint64) (bool, netstack.PathKind,
 		}
 		newerExists := stillExists && cur.gen != gen
 		m.mu.Unlock()
-		if !newerExists {
+		if !newerExists && m.ownsPeerInDataplane(peerID) {
 			m.bind.RemovePeer(peerID)
 		}
 		return false, netstack.PathUnknown, true
@@ -790,7 +850,7 @@ func (m *Manager) tryCompleteProbe(peerID, gen uint64) (bool, netstack.PathKind,
 		newerExists := stillExists && cur.gen != gen
 		m.mu.Unlock()
 		// Entry was torn down or path dropped concurrently while mounting; roll back cleanly.
-		if !newerExists {
+		if !newerExists && m.ownsPeerInDataplane(peerID) {
 			_ = m.engine.RemovePeer(peer.WGPubKey)
 			m.bind.RemovePeer(peerID)
 		}
@@ -852,7 +912,7 @@ func (m *Manager) abortProbeIfUnmounted(peerID, gen uint64, fromWaiter bool) {
 	if cancelWatch != nil {
 		cancelWatch()
 	}
-	if m.bind != nil {
+	if m.bind != nil && m.ownsPeerInDataplane(peerID) {
 		m.bind.RemovePeer(peerID)
 	}
 }
@@ -881,11 +941,13 @@ func (m *Manager) unmountEntry(peerID, gen uint64, notifyPeer bool) {
 	if cancelWatch != nil {
 		cancelWatch()
 	}
-	if mounted && pubKey != "" && m.engine != nil {
-		_ = m.engine.RemovePeer(pubKey)
-	}
-	if m.bind != nil {
-		m.bind.RemovePeer(peerID)
+	if m.ownsPeerInDataplane(peerID) {
+		if mounted && pubKey != "" && m.engine != nil {
+			_ = m.engine.RemovePeer(pubKey)
+		}
+		if m.bind != nil {
+			m.bind.RemovePeer(peerID)
+		}
 	}
 	m.opMu.Unlock()
 

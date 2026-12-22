@@ -190,9 +190,12 @@ function getViewMeta(name) {
   if (name === 'session') {
     if (currentStatus && currentStatus.running) {
       const code = currentStatus.room_code ? (' #' + currentStatus.room_code) : '';
+      const isMesh = currentTopologyMode() === 'mesh';
       return {
         title: '房间' + code + ' · 联机工作台',
-        subtitle: '星型 Hub-and-Spoke 虚拟局域网 · 实时路径与拓扑遥测'
+        subtitle: isMesh
+          ? '网状全互联 Mesh 虚拟局域网 · 实时路径与拓扑遥测'
+          : '星形 Star 虚拟局域网 · 实时路径与拓扑遥测'
       };
     }
     return {
@@ -398,45 +401,292 @@ function tierColor(tier) {
   }
 }
 
+let topologySwitchPending = false;
+
+function currentTopologyMode() {
+  return (currentStatus && currentStatus.topology_mode === 'mesh') ? 'mesh' : 'star';
+}
+
+function isLocalRoomOwner() {
+  if (!currentStatus || !currentStatus.running) return false;
+  if (typeof currentStatus.is_owner === 'boolean') return currentStatus.is_owner;
+  return currentStatus.role === 'host';
+}
+
+function renderTopologyControls() {
+  const running = !!(currentStatus && currentStatus.running);
+  const mode = currentTopologyMode();
+  const isOwner = isLocalRoomOwner();
+  const starBtn = $('topoModeStarBtn');
+  const meshBtn = $('topoModeMeshBtn');
+  const hubWrap = $('topoHubPickerWrap');
+  const hubSelect = $('topoHubSelect');
+  const hint = $('topoControlHint');
+  const tip = $('topoMeshTipBanner');
+  const kicker = $('topoPanelKicker');
+
+  if (kicker) {
+    kicker.textContent = mode === 'mesh' ? 'FULL MESH · P2P' : 'STAR · HUB + /32';
+  }
+  if (starBtn) {
+    starBtn.classList.toggle('active', mode !== 'mesh');
+    starBtn.disabled = !running || !isOwner || topologySwitchPending;
+  }
+  if (meshBtn) {
+    meshBtn.classList.toggle('active', mode === 'mesh');
+    meshBtn.disabled = !running || !isOwner || topologySwitchPending;
+  }
+  if (hint) {
+    hint.hidden = !running || isOwner;
+  }
+
+  const onlineMembers = (currentMembers || []).filter(function (m) { return m.online && m.peer_id; });
+  if (hubWrap && hubSelect) {
+    const showHubPicker = running && isOwner && mode === 'star' && onlineMembers.length > 0;
+    hubWrap.hidden = !showHubPicker;
+    if (showHubPicker) {
+      const currentHubID = (currentStatus && currentStatus.hub_peer_id) ||
+        ((onlineMembers.find(function (m) { return m.is_hub; }) || {}).peer_id) || '';
+      const prevHTML = hubSelect.dataset.renderSig || '';
+      const sig = onlineMembers.map(function (m) { return m.peer_id + ':' + m.player_name + ':' + (m.is_hub ? '1' : '0'); }).join('|') + '=>' + currentHubID;
+      if (sig !== prevHTML) {
+        hubSelect.textContent = '';
+        onlineMembers.forEach(function (m) {
+          const opt = document.createElement('option');
+          opt.value = String(m.peer_id);
+          opt.textContent = (m.player_name || 'Player') + (m.is_self ? ' (我)' : '') + ' (' + (m.virtual_ip || '-') + ')';
+          if (String(m.peer_id) === String(currentHubID)) opt.selected = true;
+          hubSelect.appendChild(opt);
+        });
+        hubSelect.dataset.renderSig = sig;
+      }
+      hubSelect.value = String(currentHubID);
+      hubSelect.disabled = topologySwitchPending;
+    }
+  }
+
+  if (tip) {
+    tip.hidden = !(running && mode === 'mesh' && (currentMembers || []).length > 8);
+  }
+}
+
+async function switchRoomTopology(mode, hubPeerID) {
+  if (!isLocalRoomOwner()) {
+    toast('只有当前房主才能切换房间网络拓扑');
+    return;
+  }
+  if (topologySwitchPending) return;
+  topologySwitchPending = true;
+  renderTopologyControls();
+  try {
+    await backend().SetRoomTopology(mode, hubPeerID ? String(hubPeerID) : '');
+    if (mode === 'mesh') {
+      toast('已请求热切换为网状 Mesh（全员直连）', true);
+    } else if (hubPeerID) {
+      const target = (currentMembers || []).find(function (m) { return String(m.peer_id) === String(hubPeerID); });
+      toast('已请求将星形转发中心切换为 ' + (target ? target.player_name : '指定成员'), true);
+    } else {
+      toast('已请求热切换为星形 Star 拓扑', true);
+    }
+  } catch (err) {
+    toast(errorText(err));
+  } finally {
+    setTimeout(function () {
+      topologySwitchPending = false;
+      renderTopologyControls();
+    }, 420);
+  }
+}
+
+async function transferRoomOwnerTo(peerID, playerName) {
+  if (!isLocalRoomOwner()) {
+    toast('只有当前房主才能转让房主权限');
+    return;
+  }
+  const ok = window.confirm('确定将房主权限转让给「' + (playerName || '该成员') + '」吗？\n转让后对方将获得切换拓扑与管理房间的权限，现有连接不会中断。');
+  if (!ok) return;
+  try {
+    await backend().TransferRoomOwner(String(peerID));
+    toast('已将房主权限转让给 ' + (playerName || '指定成员'), true);
+  } catch (err) {
+    toast(errorText(err));
+  }
+}
+
 function renderTopology(members) {
   currentMembers = members || [];
+  renderTopologyControls();
+
   const svg = $('topologySvg');
   if (!svg) return;
   svg.setAttribute('viewBox', '0 0 320 232');
   while (svg.firstChild) svg.removeChild(svg.firstChild);
 
+  const mode = currentTopologyMode();
+  svg.setAttribute('aria-label', mode === 'mesh' ? '网状全互联网络拓扑图' : '星形网络拓扑图');
+
   const style = getComputedStyle(document.documentElement);
   const cSurface = style.getPropertyValue('--surface').trim() || '#131822';
   const cBorder = style.getPropertyValue('--border-strong').trim() || '#313c50';
   const cText = style.getPropertyValue('--text').trim() || '#edf1f7';
+  const cTextSec = style.getPropertyValue('--text-secondary').trim() || '#9aa8be';
   const cMuted = style.getPropertyValue('--text-muted').trim() || '#677389';
   const cOk = style.getPropertyValue('--ok').trim() || '#10b981';
   const cWarn = style.getPropertyValue('--warn').trim() || '#f59e0b';
   const cAccent = style.getPropertyValue('--accent').trim() || '#38bdf8';
 
   const cx = 160;
-  const cy = 120;
+  const cy = 122;
 
   if (!currentMembers.length) {
     svg.appendChild(svgEl('circle', { cx: cx, cy: cy, r: 58, fill: 'none', stroke: cBorder, 'stroke-dasharray': '3 4', 'stroke-width': 1.2 }));
     svg.appendChild(svgEl('circle', { cx: cx, cy: cy, r: 22, fill: cSurface, stroke: cBorder, 'stroke-width': 1.5 }));
-    const t1 = svgEl('text', { x: cx, y: cy + 4, 'text-anchor': 'middle', fill: cMuted, 'font-size': 11, 'font-family': 'var(--font-mono)' });
-    t1.textContent = 'HUB';
+    const t1 = svgEl('text', { x: cx, y: cy + 4, 'text-anchor': 'middle', fill: cTextSec, 'font-size': 11, 'font-family': 'var(--font-mono)' });
+    t1.textContent = mode === 'mesh' ? 'MESH' : 'HUB';
     svg.appendChild(t1);
-    const t2 = svgEl('text', { x: cx, y: cy + 84, 'text-anchor': 'middle', fill: cMuted, 'font-size': 12 });
+    const t2 = svgEl('text', { x: cx, y: cy + 84, 'text-anchor': 'middle', fill: cTextSec, 'font-size': 12 });
     t2.textContent = '等待成员加入...';
     svg.appendChild(t2);
     return;
   }
 
-  let host = currentMembers.find(function (m) { return m.role === 'host'; }) || currentMembers[0];
-  const guests = currentMembers.filter(function (m) { return m !== host; });
+  // FULL MESH MODE: circular ring with pairwise mesh chords and live RTT on self-incident edges
+  if (mode === 'mesh') {
+    const nCount = currentMembers.length;
+    const rx = nCount <= 4 ? 102 : 108;
+    const ry = nCount <= 4 ? 68 : 72;
+    const startAngle = -Math.PI / 2;
+    const ringNodes = currentMembers.map(function (m, i) {
+      const angle = startAngle + (2 * Math.PI * i) / Math.max(nCount, 1);
+      return {
+        member: m,
+        x: nCount === 1 ? cx : (cx + Math.cos(angle) * rx),
+        y: nCount === 1 ? cy : (cy + Math.sin(angle) * ry)
+      };
+    });
 
-  const rx = guests.length <= 2 ? 98 : 96;
-  const ry = guests.length <= 2 ? 72 : 72;
-  const startAngle = guests.length === 2 ? Math.PI : (-Math.PI / 2);
-  const nodes = guests.map(function (g, i) {
-    const angle = startAngle + (2 * Math.PI * i) / Math.max(guests.length, 1);
+    // Subtle background chords between remote peers
+    for (let i = 0; i < ringNodes.length; i++) {
+      for (let j = i + 1; j < ringNodes.length; j++) {
+        const a = ringNodes[i];
+        const b = ringNodes[j];
+        if (a.member.is_self || b.member.is_self) continue;
+        const bothOnline = a.member.online && b.member.online;
+        svg.appendChild(svgEl('line', {
+          x1: a.x, y1: a.y, x2: b.x, y2: b.y,
+          stroke: cBorder,
+          'stroke-width': 1,
+          'stroke-opacity': bothOnline ? 0.42 : 0.18,
+          'stroke-dasharray': bothOnline ? '' : '3 3'
+        }));
+      }
+    }
+
+    // Top-left mesh summary badge (avoids colliding with RTT pills on center/diagonal chords)
+    if (nCount >= 2) {
+      const meshLabel = svgEl('text', {
+        x: 8, y: 14, 'text-anchor': 'start',
+        fill: cTextSec, 'fill-opacity': 0.85,
+        'font-size': 9.5, 'font-family': 'var(--font-mono)', 'font-weight': 700
+      });
+      meshLabel.textContent = 'FULL MESH · ' + (nCount * (nCount - 1) / 2) + ' 链路';
+      svg.appendChild(meshLabel);
+    }
+
+    // Active self-incident mesh edges (live RTT & path color)
+    const selfNode = ringNodes.find(function (n) { return n.member.is_self; });
+    if (selfNode) {
+      ringNodes.forEach(function (n) {
+        if (n === selfNode) return;
+        const m = n.member;
+        const stroke = tierColor(m.path_tier);
+        const attrs = {
+          x1: selfNode.x, y1: selfNode.y, x2: n.x, y2: n.y,
+          stroke: stroke,
+          'stroke-width': 1.9,
+          'stroke-opacity': m.online ? 0.92 : 0.4
+        };
+        if (m.path_tier === 'relay' || !m.online) attrs['stroke-dasharray'] = '4 3';
+        const line = svgEl('line', attrs);
+        const lineTip = svgEl('title', {});
+        lineTip.textContent = (m.player_name || 'Player') + ' · ' + (m.path_kind || '-') + (m.has_rtt ? (' · ' + m.rtt_ms.toFixed(1) + 'ms') : '');
+        line.appendChild(lineTip);
+        svg.appendChild(line);
+
+        if (m.has_rtt && nCount <= 6) {
+          const mx = selfNode.x + (n.x - selfNode.x) * 0.55;
+          const my = selfNode.y + (n.y - selfNode.y) * 0.55;
+          svg.appendChild(svgEl('rect', {
+            x: mx - 19, y: my - 7, width: 38, height: 14, rx: 4,
+            fill: cSurface, stroke: cBorder, 'stroke-width': 0.8
+          }));
+          const lbl = svgEl('text', {
+            x: mx, y: my + 3, 'text-anchor': 'middle',
+            fill: stroke, 'font-size': 9, 'font-family': 'var(--font-mono)', 'font-weight': 600
+          });
+          lbl.textContent = m.rtt_ms.toFixed(1) + 'ms';
+          svg.appendChild(lbl);
+        }
+      });
+    }
+
+    // Draw mesh member nodes
+    ringNodes.forEach(function (n) {
+      const m = n.member;
+      const dotColor = m.online ? (m.is_self ? cAccent : cOk) : cWarn;
+      const isTopHalf = n.y < cy - 18;
+      const g = svgEl('g', {});
+      const tip = svgEl('title', {});
+      tip.textContent = (m.is_owner ? '👑 房主 · ' : '') + (m.player_name || 'Player') + ' (' + m.virtual_ip + ')' + (m.network_label ? (' · ' + m.network_label) : '');
+      g.appendChild(tip);
+
+      g.appendChild(svgEl('circle', {
+        cx: n.x, cy: n.y, r: m.is_self ? 17 : 15,
+        fill: cSurface,
+        stroke: m.is_owner ? cWarn : (m.is_self ? cAccent : cBorder),
+        'stroke-width': (m.is_self || m.is_owner) ? 2 : 1.4
+      }));
+      g.appendChild(svgEl('circle', {
+        cx: n.x + 11, cy: n.y - 11, r: 3.2,
+        fill: dotColor
+      }));
+      const octet = (m.virtual_ip || '').split('.').pop() || '?';
+      const ipTxt = svgEl('text', {
+        x: n.x, y: n.y + 3.5, 'text-anchor': 'middle',
+        fill: cText, 'font-size': 9.5, 'font-family': 'var(--font-mono)', 'font-weight': 600
+      });
+      ipTxt.textContent = '.' + octet;
+      g.appendChild(ipTxt);
+
+      const rawName = (m.is_owner ? '👑' : '') + (m.player_name || 'Player');
+      const dispName = (rawName.length > 10 ? (rawName.slice(0, 9) + '…') : rawName) + (m.is_self ? '(我)' : '');
+      const nameY = isTopHalf ? (n.y - 22) : (n.y + 26);
+      const nameTxt = svgEl('text', {
+        x: n.x, y: nameY, 'text-anchor': 'middle',
+        fill: m.is_self ? cText : cTextSec,
+        'font-size': 9.5,
+        'font-weight': m.is_self ? 600 : 500
+      });
+      nameTxt.textContent = dispName;
+      g.appendChild(nameTxt);
+      svg.appendChild(g);
+    });
+    return;
+  }
+
+  // STAR MODE: dynamically centered on designated HubPeerID (decoupled from Room Owner!)
+  const hubPeerID = (currentStatus && currentStatus.hub_peer_id) || '';
+  const hub = currentMembers.find(function (m) { return m.is_hub; }) ||
+    (hubPeerID ? currentMembers.find(function (m) { return String(m.peer_id) === String(hubPeerID); }) : null) ||
+    currentMembers.find(function (m) { return m.is_owner || m.role === 'host'; }) ||
+    currentMembers[0];
+  const spokes = currentMembers.filter(function (m) { return m !== hub; });
+
+  const rx = spokes.length <= 2 ? 98 : 96;
+  const ry = 68;
+  const startAngle = spokes.length === 2 ? Math.PI : (-Math.PI / 2);
+  const nodes = spokes.map(function (g, i) {
+    const angle = startAngle + (2 * Math.PI * i) / Math.max(spokes.length, 1);
     return {
       member: g,
       x: cx + Math.cos(angle) * rx,
@@ -448,15 +698,15 @@ function renderTopology(members) {
     const m = n.member;
     let edgeTier = m.path_tier;
     let rttLabel = m.has_rtt ? (m.rtt_ms.toFixed(1) + 'ms') : '';
-    if (m.is_self && host && !host.is_self) {
-      edgeTier = host.path_tier;
-      rttLabel = host.has_rtt ? (host.rtt_ms.toFixed(1) + 'ms') : '';
+    if (m.is_self && hub && !hub.is_self) {
+      edgeTier = hub.path_tier;
+      rttLabel = hub.has_rtt ? (hub.rtt_ms.toFixed(1) + 'ms') : '';
     }
     const stroke = tierColor(edgeTier);
     const lineAttrs = {
       x1: cx, y1: cy, x2: n.x, y2: n.y,
       stroke: stroke,
-      'stroke-width': m.is_self || host.is_self ? 2 : 1.4,
+      'stroke-width': m.is_self || hub.is_self ? 2 : 1.4,
       'stroke-opacity': m.online ? 0.9 : 0.45
     };
     if (edgeTier === 'relay' || !m.online) {
@@ -480,34 +730,47 @@ function renderTopology(members) {
     }
   });
 
-  svg.appendChild(svgEl('circle', {
-    cx: cx, cy: cy, r: 22,
+  // Hub center circle with actual last octet and ⭐/👑 marker
+  const hubG = svgEl('g', {});
+  const hubTip = svgEl('title', {});
+  hubTip.textContent = '⭐ 转发中心' + (hub.is_owner ? ' · 👑 房主' : '') + ' · ' + (hub.player_name || 'Hub') + ' (' + (hub.virtual_ip || '-') + ')';
+  hubG.appendChild(hubTip);
+  hubG.appendChild(svgEl('circle', {
+    cx: cx, cy: cy, r: 23,
     fill: cSurface,
-    stroke: host.online ? cAccent : cWarn,
-    'stroke-width': 2
+    stroke: hub.online ? cAccent : cWarn,
+    'stroke-width': 2.2
   }));
+  const hubOctet = (hub.virtual_ip || '').split('.').pop() || '1';
   const hubIp = svgEl('text', {
     x: cx, y: cy - 2, 'text-anchor': 'middle',
     fill: cText, 'font-size': 10, 'font-family': 'var(--font-mono)', 'font-weight': 600
   });
-  hubIp.textContent = '.1';
-  svg.appendChild(hubIp);
+  hubIp.textContent = '⭐ .' + hubOctet;
+  hubG.appendChild(hubIp);
 
   const hubName = svgEl('text', {
     x: cx, y: cy + 10, 'text-anchor': 'middle',
-    fill: cMuted, 'font-size': 9
+    fill: cTextSec, 'font-size': 8.8, 'font-weight': 500
   });
-  hubName.textContent = (host.player_name || 'Host').slice(0, 8);
-  svg.appendChild(hubName);
+  hubName.textContent = ((hub.is_owner ? '👑' : '') + (hub.player_name || 'Hub')).slice(0, 9);
+  hubG.appendChild(hubName);
 
-  if (host.network_label) {
+  if (hub.network_label) {
+    const natText = String(hub.network_label);
+    const pillW = Math.min(110, Math.max(46, natText.length * 5.6 + 10));
+    hubG.appendChild(svgEl('rect', {
+      x: cx - pillW / 2, y: cy + 25, width: pillW, height: 12, rx: 3,
+      fill: cSurface, 'fill-opacity': 0.92
+    }));
     const hubNat = svgEl('text', {
-      x: cx, y: cy + 33, 'text-anchor': 'middle',
-      fill: cMuted, 'font-size': 8.5, 'font-family': 'var(--font-mono)'
+      x: cx, y: cy + 34, 'text-anchor': 'middle',
+      fill: cTextSec, 'font-size': 8.2, 'font-family': 'var(--font-mono)'
     });
-    hubNat.textContent = host.network_label;
-    svg.appendChild(hubNat);
+    hubNat.textContent = natText;
+    hubG.appendChild(hubNat);
   }
+  svg.appendChild(hubG);
 
   nodes.forEach(function (n) {
     const m = n.member;
@@ -515,14 +778,14 @@ function renderTopology(members) {
     const isTopHalf = n.y < cy - 24;
     const g = svgEl('g', {});
     const tip = svgEl('title', {});
-    tip.textContent = (m.player_name || 'Player') + ' (' + m.virtual_ip + ')' + (m.network_label ? (' · ' + m.network_label) : '');
+    tip.textContent = (m.is_owner ? '👑 房主 · ' : '') + (m.player_name || 'Player') + ' (' + m.virtual_ip + ')' + (m.network_label ? (' · ' + m.network_label) : '');
     g.appendChild(tip);
 
     g.appendChild(svgEl('circle', {
       cx: n.x, cy: n.y, r: 16,
       fill: cSurface,
-      stroke: m.is_self ? cAccent : cBorder,
-      'stroke-width': m.is_self ? 2 : 1.4
+      stroke: m.is_owner ? cWarn : (m.is_self ? cAccent : cBorder),
+      'stroke-width': (m.is_self || m.is_owner) ? 2 : 1.4
     }));
     g.appendChild(svgEl('circle', {
       cx: n.x + 11.5, cy: n.y - 11.5, r: 3.3,
@@ -536,16 +799,16 @@ function renderTopology(members) {
     ipTxt.textContent = '.' + octet;
     g.appendChild(ipTxt);
 
-    const rawName = (m.player_name || 'Player');
+    const rawName = (m.is_owner ? '👑' : '') + (m.player_name || 'Player');
     const dispName = (rawName.length > 11 ? (rawName.slice(0, 10) + '…') : rawName) + (m.is_self ? ' (我)' : '');
-    const nameY = isTopHalf ? (n.y - 23) : (n.y + 27);
-    const natY = isTopHalf ? (n.y - 34) : (n.y + 38);
+    const nameY = isTopHalf ? (n.y - 22) : (n.y + 27);
+    const natY = isTopHalf ? (n.y - 35) : (n.y + 38);
 
     const nameTxt = svgEl('text', {
       x: n.x, y: nameY, 'text-anchor': 'middle',
-      fill: m.is_self ? cText : cMuted,
+      fill: m.is_self ? cText : cTextSec,
       'font-size': 10,
-      'font-weight': m.is_self ? 600 : 400
+      'font-weight': m.is_self ? 600 : 500
     });
     nameTxt.textContent = dispName;
     g.appendChild(nameTxt);
@@ -553,7 +816,7 @@ function renderTopology(members) {
     if (m.network_label) {
       const natTxt = svgEl('text', {
         x: n.x, y: natY, 'text-anchor': 'middle',
-        fill: cMuted, 'font-size': 8.2, 'font-family': 'var(--font-mono)'
+        fill: cTextSec, 'font-size': 8.2, 'font-family': 'var(--font-mono)'
       });
       natTxt.textContent = m.network_label;
       g.appendChild(natTxt);
@@ -562,7 +825,7 @@ function renderTopology(members) {
   });
 
   if (window.LPTransferUI && typeof window.LPTransferUI.decorateTopology === 'function') {
-    window.LPTransferUI.decorateTopology(svg, nodes, { cx: cx, cy: cy, host: host });
+    window.LPTransferUI.decorateTopology(svg, nodes, { cx: cx, cy: cy, host: hub });
   }
 }
 
@@ -668,11 +931,17 @@ function renderMembers(members) {
     return;
   }
 
+  const topoMode = currentTopologyMode();
+  const canManage = isLocalRoomOwner();
+
   currentMembers.forEach(function (m) {
     const row = document.createElement('tr');
     if (m.peer_id) row.setAttribute('data-peer-id', String(m.peer_id));
 
-    // Col 1: Online dot + Player name + Role chip (+ Voice speaking/volume decoration)
+    const memberIsOwner = typeof m.is_owner === 'boolean' ? m.is_owner : (m.role === 'host');
+    const memberIsHub = topoMode === 'star' && (typeof m.is_hub === 'boolean' ? m.is_hub : memberIsOwner);
+
+    // Col 1: Online dot + Player name + Decoupled Owner / Hub / Mesh chips (+ Voice decoration)
     const nameTd = document.createElement('td');
     const idWrap = document.createElement('div');
     idWrap.className = 'member-id-wrap';
@@ -688,10 +957,30 @@ function renderMembers(members) {
     nameSpan.title = m.player_name + (m.online ? ' · 在线' : ' · 重连中');
     idWrap.appendChild(nameSpan);
 
-    const roleChip = document.createElement('span');
-    roleChip.className = 'role-chip' + (m.role === 'host' ? ' hub' : '');
-    roleChip.textContent = m.role === 'host' ? 'HUB' : 'SPK';
-    idWrap.appendChild(roleChip);
+    if (memberIsOwner && memberIsHub) {
+      const bothChip = document.createElement('span');
+      bothChip.className = 'role-chip owner-hub';
+      bothChip.textContent = '👑⭐ 房主·中心';
+      bothChip.title = '房间管理员兼当前星形拓扑转发中心';
+      idWrap.appendChild(bothChip);
+    } else if (memberIsOwner) {
+      const ownerChip = document.createElement('span');
+      ownerChip.className = 'role-chip owner';
+      ownerChip.textContent = '👑 房主';
+      ownerChip.title = '房间管理员（可切换星形/网状拓扑、指定转发中心与转让房主）';
+      idWrap.appendChild(ownerChip);
+    } else if (memberIsHub) {
+      const hubChip = document.createElement('span');
+      hubChip.className = 'role-chip hub';
+      hubChip.textContent = '⭐ 中心';
+      hubChip.title = '当前星形拓扑转发中心（承载转发与局域网广播汇总）';
+      idWrap.appendChild(hubChip);
+    } else {
+      const roleChip = document.createElement('span');
+      roleChip.className = 'role-chip' + (topoMode === 'mesh' ? ' mesh' : '');
+      roleChip.textContent = topoMode === 'mesh' ? 'MESH' : 'SPK';
+      idWrap.appendChild(roleChip);
+    }
 
     nameTd.appendChild(idWrap);
     row.appendChild(nameTd);
@@ -750,15 +1039,27 @@ function renderMembers(members) {
     }
     row.appendChild(rttTd);
 
-    // Col 5: Compact Icon Actions (Ping + Send File + Send Folder)
+    // Col 5: Compact Actions (Ping + Send File/Folder + Owner Topology/Transfer actions)
     const actionTd = document.createElement('td');
     const wrap = document.createElement('div');
     wrap.className = 'member-action-group';
     if (m.is_self) {
-      const selfSpan = document.createElement('span');
-      selfSpan.className = 'mono muted';
-      selfSpan.textContent = '本机';
-      wrap.appendChild(selfSpan);
+      if (canManage && m.online && !(topoMode === 'star' && memberIsHub)) {
+        const selfHubBtn = document.createElement('button');
+        selfHubBtn.type = 'button';
+        selfHubBtn.className = 'copy-mini member-role-btn hub-btn';
+        selfHubBtn.textContent = '⭐ 中心';
+        selfHubBtn.title = '将星形拓扑转发中心切回本机（热切换，不断线）';
+        selfHubBtn.addEventListener('click', function () {
+          switchRoomTopology('star', m.peer_id);
+        });
+        wrap.appendChild(selfHubBtn);
+      } else {
+        const selfSpan = document.createElement('span');
+        selfSpan.className = 'mono muted';
+        selfSpan.textContent = '本机';
+        wrap.appendChild(selfSpan);
+      }
     } else if (m.online && m.virtual_ip) {
       const pingBtn = document.createElement('button');
       pingBtn.type = 'button';
@@ -777,6 +1078,29 @@ function renderMembers(members) {
 
       if (window.LPTransferUI && typeof window.LPTransferUI.appendSendButton === 'function') {
         window.LPTransferUI.appendSendButton(wrap, m);
+      }
+
+      if (canManage && !(topoMode === 'star' && memberIsHub)) {
+        const hubBtn = document.createElement('button');
+        hubBtn.type = 'button';
+        hubBtn.className = 'copy-mini member-role-btn hub-btn';
+        hubBtn.textContent = '⭐ 中心';
+        hubBtn.title = '将 ' + m.player_name + ' 设为星形拓扑转发中心（热切换，不断线）';
+        hubBtn.addEventListener('click', function () {
+          switchRoomTopology('star', m.peer_id);
+        });
+        wrap.appendChild(hubBtn);
+      }
+      if (canManage && !memberIsOwner) {
+        const ownerBtn = document.createElement('button');
+        ownerBtn.type = 'button';
+        ownerBtn.className = 'copy-mini member-role-btn owner-btn';
+        ownerBtn.textContent = '👑 转让';
+        ownerBtn.title = '将房主管理权限转让给 ' + m.player_name;
+        ownerBtn.addEventListener('click', function () {
+          transferRoomOwnerTo(m.peer_id, m.player_name);
+        });
+        wrap.appendChild(ownerBtn);
       }
     } else {
       const offSpan = document.createElement('span');
@@ -1489,10 +1813,11 @@ async function startHostRoom() {
     req.game = value('hostGame');
     req.title = value('hostTitle');
     req.game_port = portValue('hostGamePort');
+    req.topology = ($('hostTopology') && $('hostTopology').value) || 'star';
     saveForm();
     await backend().StartAgent(req);
     setCreateDrawerOpen(false);
-    addLog('sys', '正在创建房间 #' + req.room_code + ' 并建立虚拟局域网连接...');
+    addLog('sys', '正在创建房间 #' + req.room_code + '（' + (req.topology === 'mesh' ? '网状 Mesh' : '星形 Star') + '）并建立虚拟局域网连接...');
   } catch (err) {
     toast(errorText(err));
   }
@@ -1555,18 +1880,62 @@ function updateStatus(status) {
   $('stopAgent').disabled = !running;
   renderSignalingOverview();
 
+  const topoMode = currentTopologyMode();
+  const isOwner = isLocalRoomOwner();
+  const isHub = topoMode === 'star' && (typeof status.is_hub === 'boolean' ? status.is_hub : isOwner);
+
   $('dockDot').className = 'dot' + (reconnecting ? ' reconnecting' : (running ? ' online' : (signalingProbeState.connected ? ' online' : '')));
   $('dockStateText').textContent = reconnecting
     ? '信令重连中'
     : (running ? ('房间 #' + (status.room_code || '-')) : (signalingProbeState.connected ? '大厅待机中' : '未进入房间'));
   $('dockMeta').textContent = running
-    ? ((status.assigned_ip || '10.10.0.x') + ' · ' + (status.role || '-').toUpperCase())
+    ? ((status.assigned_ip || '10.10.0.x') + ' · ' + (topoMode === 'mesh' ? 'MESH' : (isHub ? 'HUB' : 'STAR')))
     : '进入房间后才启动虚拟网卡';
   $('dockStop').hidden = !running;
 
   $('statusIP').textContent = status.assigned_ip || '-';
-  $('statusRole').textContent = status.role === 'host' ? '房主 HUB' : (status.role === 'guest' ? '玩家 SPOKE' : '待分配');
-  $('statusHostIP').textContent = running ? (status.host_ip || '10.10.0.1') : '-';
+  let roleSummary = '待分配';
+  if (running) {
+    if (topoMode === 'mesh') {
+      roleSummary = isOwner ? '👑 房主 · 网状 Mesh' : '成员 · 网状 Mesh';
+    } else if (isOwner && isHub) {
+      roleSummary = '👑 房主 · ⭐ 转发中心';
+    } else if (isOwner) {
+      roleSummary = '👑 房主（非转发中心）';
+    } else if (isHub) {
+      roleSummary = '⭐ 星形转发中心';
+    } else {
+      roleSummary = '成员 SPOKE';
+    }
+  }
+  $('statusRole').textContent = roleSummary;
+
+  const targetDisplayIP = topoMode === 'star'
+    ? (status.hub_ip || status.host_ip || '10.10.0.1')
+    : (status.host_ip || '10.10.0.1');
+  const hubLabelEl = $('statusHubLabel');
+  const hubSubEl = $('statusHubSub');
+  if (hubLabelEl) {
+    if (topoMode === 'mesh') {
+      hubLabelEl.textContent = '全互联 MESH · 房主 IP';
+    } else if (status.hub_ip && status.host_ip && status.hub_ip !== status.host_ip) {
+      hubLabelEl.textContent = '⭐ 转发中心 HUB IP';
+    } else {
+      hubLabelEl.textContent = '房主 HUB IP';
+    }
+  }
+  if (hubSubEl) {
+    if (!running) {
+      hubSubEl.textContent = '游戏直连目标地址';
+    } else if (topoMode === 'mesh') {
+      hubSubEl.textContent = '全员直连 · 无需中心转发';
+    } else if (status.hub_ip && status.host_ip && status.hub_ip !== status.host_ip) {
+      hubSubEl.textContent = '星形转发中心 · 房主 ' + status.host_ip;
+    } else {
+      hubSubEl.textContent = '游戏直连与星形转发中心';
+    }
+  }
+  $('statusHostIP').textContent = running ? targetDisplayIP : '-';
   $('statusRoom').textContent = status.room_code ? ('#' + status.room_code) : '-';
   $('statusPeerID').textContent = status.peer_id ? ('Peer ' + status.peer_id.slice(-6)) : 'Peer -';
   $('statusMessage').textContent = status.message || '未连接';
@@ -1586,8 +1955,13 @@ function updateStatus(status) {
   $('copyInviteCode').disabled = !running || !status.invite_code;
   if ($('copyInviteLink')) $('copyInviteLink').disabled = !running || !status.invite_code;
   $('copyHostIP').disabled = !running;
-  $('pingHostBtn').disabled = !running || status.role === 'host';
+  $('pingHostBtn').disabled = !running || !targetDisplayIP || targetDisplayIP === status.assigned_ip;
   $('startHost').disabled = running;
+
+  renderTopologyControls();
+  if (running && currentMembers.length) {
+    renderTopology(currentMembers);
+  }
 
   if (status.last_error) {
     $('lastError').textContent = status.last_error;
@@ -2076,7 +2450,17 @@ function showCloseGuard(evt) {
   const parts = [];
   if (inRoom) {
     const room = evt.room_code ? ('#' + evt.room_code) : '当前房间';
-    const roleLabel = evt.role === 'host' ? '房主 HUB（退出会导致全房断连）' : '成员';
+    const isOwner = typeof evt.is_owner === 'boolean' ? evt.is_owner : (evt.role === 'host');
+    const isHub = !!evt.is_hub;
+    const memberCount = Number(evt.member_count) || 0;
+    let roleLabel = '成员';
+    if (isOwner) {
+      roleLabel = memberCount > 1
+        ? '房主（退出后房主与转发中心将自动移交给下一位在线成员，房间继续保留）'
+        : '房主（当前仅剩你一人，退出后房间将自动回收）';
+    } else if (isHub) {
+      roleLabel = '星形转发中心（退出后系统将自动切由其他在线成员接管，房间继续保留）';
+    }
     parts.push('游戏房间 ' + room + '（' + roleLabel + '）');
   }
   if (streaming) {
@@ -2677,11 +3061,36 @@ function init() {
     });
   }
   $('copyHostIP').addEventListener('click', function () {
-    copyText(currentStatus.host_ip || '10.10.0.1', '房主虚拟 IP');
+    const mode = currentTopologyMode();
+    const targetIP = mode === 'star' ? (currentStatus.hub_ip || currentStatus.host_ip || '10.10.0.1') : (currentStatus.host_ip || '10.10.0.1');
+    copyText(targetIP, mode === 'star' ? '转发中心虚拟 IP' : '房主虚拟 IP');
   });
   $('pingHostBtn').addEventListener('click', function () {
-    pingVirtualTarget(currentStatus.host_ip || '10.10.0.1', '房主');
+    const mode = currentTopologyMode();
+    const targetIP = mode === 'star' ? (currentStatus.hub_ip || currentStatus.host_ip || '10.10.0.1') : (currentStatus.host_ip || '10.10.0.1');
+    pingVirtualTarget(targetIP, mode === 'star' ? '转发中心' : '房主');
   });
+  if ($('topoModeStarBtn')) {
+    $('topoModeStarBtn').addEventListener('click', function () {
+      if (currentTopologyMode() === 'star') return;
+      const preferredHub = (currentStatus && currentStatus.peer_id) || '';
+      switchRoomTopology('star', preferredHub);
+    });
+  }
+  if ($('topoModeMeshBtn')) {
+    $('topoModeMeshBtn').addEventListener('click', function () {
+      if (currentTopologyMode() === 'mesh') return;
+      switchRoomTopology('mesh', '');
+    });
+  }
+  if ($('topoHubSelect')) {
+    $('topoHubSelect').addEventListener('change', function (e) {
+      const nextHub = e.target.value;
+      if (!nextHub) return;
+      if (currentStatus && String(currentStatus.hub_peer_id) === String(nextHub) && currentTopologyMode() === 'star') return;
+      switchRoomTopology('star', nextHub);
+    });
+  }
 
   window.LPApp = {
     backend: backend,
@@ -2712,6 +3121,23 @@ function init() {
     }
   });
   window.runtime.EventsOn('agent:members', renderMembers);
+  window.runtime.EventsOn('topology:update', function (evt) {
+    if (!evt) return;
+    if (evt.reason === 'reconnected') {
+      // Silent state sync after signaling reconnect; do not show a topology-switch toast.
+    } else if (evt.reason === 'owner_changed') {
+      toast('房主权限已变更，连接持续保持不断线', true);
+    } else if (evt.reason === 'owner_left' || evt.reason === 'hub_left') {
+      toast('原房主/中心已离开，系统已自动接管并保持房间在线', true);
+    } else if (evt.mode === 'mesh') {
+      toast('房间已热切换为网状拓扑 Mesh（全员直连）', true);
+    } else if (evt.mode === 'star') {
+      toast('房间星形拓扑已更新（中心 IP: ' + (evt.hub_ip || '-') + '）', true);
+    }
+    updateTopHeading();
+    renderTopologyControls();
+    renderMembers(currentMembers);
+  });
   window.runtime.EventsOn('app:confirm-close', showCloseGuard);
   window.runtime.EventsOn('app:deeplink', handleDeepLinkAction);
   window.runtime.EventsOn('app:update-progress', handleUpdateProgress);

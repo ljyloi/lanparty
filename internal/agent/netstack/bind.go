@@ -181,6 +181,7 @@ type MagicBind struct {
 
 	punchNonceMu sync.Mutex
 	punchNonces  map[punchNonceKey]time.Time
+	punchSem     chan struct{}
 
 	pathNotifyMu      sync.Mutex
 	pathNotifyQ       []pathChangeItem
@@ -198,10 +199,11 @@ type punchNonceKey struct {
 }
 
 const (
-	punchNonceTTL       = 20 * time.Second
-	punchNoncePruneHigh = 2048
-	punchNonceHardCap   = 4096
-	maxPeerCandidates   = 16
+	punchNonceTTL               = 20 * time.Second
+	punchNoncePruneHigh         = 2048
+	punchNonceHardCap           = 4096
+	maxPeerCandidates           = 16
+	defaultMaxConcurrentPunches = 6
 )
 
 // NewMagicBind creates a wireguard-go conn.Bind backed by DualStackMux.
@@ -217,6 +219,7 @@ func NewMagicBind(mux *DualStackMux) *MagicBind {
 		peers:                 make(map[uint64]*peerEntry),
 		addrToPeer:            make(map[string]uint64),
 		punchNonces:           make(map[punchNonceKey]time.Time),
+		punchSem:              make(chan struct{}, defaultMaxConcurrentPunches),
 	}
 }
 

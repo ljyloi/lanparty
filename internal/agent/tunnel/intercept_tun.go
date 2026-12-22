@@ -62,11 +62,16 @@ type PingResult struct {
 //     into wireguard-go without touching Windows system routing tables.
 //  3. Built-in virtual-LAN ping prober/responder (id 0x4C50) for firewall-independent
 //     end-to-end tunnel latency and packet-loss diagnostics.
+type hubModeState struct {
+	isHub bool
+	hubIP net.IP
+}
+
 type InterceptTUN struct {
 	inner   tun.Device
 	localIP net.IP
 	subnet  *net.IPNet
-	isHost  bool
+	hubMode atomic.Pointer[hubModeState]
 
 	toWGHigh          chan tunPacket
 	toWG              chan tunPacket
@@ -93,7 +98,7 @@ type InterceptTUN struct {
 	bulkDropped        atomic.Uint64
 }
 
-// NewInterceptTUN wraps inner with LAN broadcast fan-out, optional Host L3 forwarding,
+// NewInterceptTUN wraps inner with LAN broadcast fan-out, optional Hub L3 forwarding,
 // and strict 3-tier QoS scheduling (P0 voice/ICMP > P1 game > P2 live-stream bulk).
 func NewInterceptTUN(inner tun.Device, virtualIP, subnetCIDR string, isHost bool) *InterceptTUN {
 	localIP := net.ParseIP(virtualIP).To4()
@@ -103,7 +108,6 @@ func NewInterceptTUN(inner tun.Device, virtualIP, subnetCIDR string, isHost bool
 		inner:       inner,
 		localIP:     localIP,
 		subnet:      subnet,
-		isHost:      isHost,
 		toWGHigh:    make(chan tunPacket, 256),
 		toWG:        make(chan tunPacket, 512),
 		toWGBulk:    make(chan tunPacket, 256),
@@ -111,11 +115,32 @@ func NewInterceptTUN(inner tun.Device, virtualIP, subnetCIDR string, isHost bool
 		peerIPs:     make(map[string]net.IP),
 		pingWaiters: make(map[uint16]chan time.Time),
 	}
+	var initialHubIP net.IP
+	if isHost && localIP != nil {
+		initialHubIP = localIP
+	} else if subnet != nil {
+		initialHubIP = firstHostIPv4(subnet)
+	}
+	it.SetHubMode(isHost, initialHubIP)
 	it.voicePriorityPort.Store(48100)
 	it.streamBulkPort.Store(48200)
 
 	go it.pumpInner()
 	return it
+}
+
+// SetHubMode dynamically toggles Star Hub L3 forwarding / broadcast re-fan-out and updates
+// the trusted Hub IPv4 address used for relayed broadcast authentication (pass nil in Mesh mode).
+func (it *InterceptTUN) SetHubMode(isHub bool, hubIP net.IP) {
+	state := &hubModeState{isHub: isHub}
+	if hubIP != nil {
+		if ip4 := hubIP.To4(); ip4 != nil {
+			cp := make(net.IP, 4)
+			copy(cp, ip4)
+			state.hubIP = cp
+		}
+	}
+	it.hubMode.Store(state)
 }
 
 // SetVoicePriorityPort updates the UDP port given strict P0 priority over game and bulk traffic.
@@ -582,6 +607,15 @@ func (it *InterceptTUN) Write(bufs [][]byte, offset int) (int, error) {
 		}
 	}
 
+	var (
+		isHub    bool
+		curHubIP net.IP
+	)
+	if st := it.hubMode.Load(); st != nil {
+		isHub = st.isHub
+		curHubIP = st.hubIP
+	}
+
 	for idx, buf := range bufs {
 		if len(buf) <= offset {
 			ensureDeliver(idx)
@@ -590,24 +624,24 @@ func (it *InterceptTUN) Write(bufs [][]byte, offset int) (int, error) {
 		pkt := buf[offset:]
 
 		// 1. Check for encapsulated LAN broadcast/multicast frame destined to this agent.
-		if innerBcast, ok := UnwrapBroadcastPacketWithSubnet(pkt, it.localIP, it.subnet); ok {
+		if innerBcast, ok := UnwrapBroadcastPacketWithHub(pkt, it.localIP, curHubIP, it.subnet); ok {
 			ensureDeliver(idx)
 			out := make([]byte, offset+len(innerBcast))
 			copy(out[offset:], innerBcast)
 			deliver = append(deliver, out)
 			it.broadcastInjected.Add(1)
-			// In star topology, Guests only have a WireGuard tunnel to the Host Hub;
-			// re-fan-out validated Guest broadcasts to all other Guests so Guest-hosted
-			// LAN queries/beacons are visible room-wide.
-			if it.isHost && len(innerBcast) >= 16 {
+			// In star topology, non-Hub peers only have a WireGuard tunnel to the Star Hub;
+			// re-fan-out validated spoke broadcasts to all other peers so LAN queries/beacons
+			// are visible room-wide regardless of which member is currently Hub.
+			if isHub && len(innerBcast) >= 16 {
 				originIP := net.IP(innerBcast[12:16])
 				it.wrapAndSendBroadcast(innerBcast, originIP)
 			}
 			continue
 		}
 
-		// 2. Host Hub user-space L3 forwarding (e.g. 10.10.0.2 -> 10.10.0.3).
-		if ClassifyInbound(pkt, it.localIP, it.subnet, it.isHost) == ActionHostL3Forward {
+		// 2. Star Hub user-space L3 forwarding (e.g. 10.10.0.2 -> 10.10.0.3).
+		if ClassifyInbound(pkt, it.localIP, it.subnet, isHub) == ActionHostL3Forward {
 			ensureDeliver(idx)
 			if fwd, ok := DecrementIPv4TTL(pkt); ok {
 				it.enqueueToWG(fwd)

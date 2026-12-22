@@ -593,23 +593,33 @@ func (a *App) joinInRoomVoice(
 		HostPacketConn: hostVConn,
 		TunnelPath: func() netstack.PathKind {
 			a.mu.Lock()
+			localID := a.localPeerID
 			role := a.localRole
+			topoMode := a.topologyMode
+			hubID := a.hubPeerID
+			ownerID := a.ownerPeerID
 			b := a.bind
-			var hostPeerID uint64
-			for _, m := range a.roster {
-				if m.Role == protocol.RoleHost {
-					hostPeerID = m.PeerID
-					break
+			var voiceHubID uint64
+			if topoMode == protocol.TopologyStar && hubID != 0 {
+				voiceHubID = hubID
+			} else if ownerID != 0 {
+				voiceHubID = ownerID
+			} else {
+				for _, m := range a.roster {
+					if m.Role == protocol.RoleHost {
+						voiceHubID = m.PeerID
+						break
+					}
 				}
 			}
 			a.mu.Unlock()
-			if role == protocol.RoleHost {
+			if (voiceHubID != 0 && voiceHubID == localID) || (voiceHubID == 0 && role == protocol.RoleHost) {
 				return netstack.PathLAN
 			}
-			if b == nil || hostPeerID == 0 {
+			if b == nil || voiceHubID == 0 {
 				return netstack.PathUnknown
 			}
-			if cand := b.PeerPath(hostPeerID); cand != nil {
+			if cand := b.PeerPath(voiceHubID); cand != nil {
 				return cand.Kind
 			}
 			return netstack.PathUnknown
@@ -773,8 +783,11 @@ func (a *App) joinInRoomVoice(
 						}
 						a.mu.Lock()
 						sig := a.agentSig
+						isLiveOwner := (a.ownerPeerID != 0 && a.ownerPeerID == a.localPeerID) || (a.ownerPeerID == 0 && a.localRole == protocol.RoleHost)
+						isLiveVoiceHub := (a.topologyMode == protocol.TopologyStar && a.hubPeerID != 0 && a.hubPeerID == a.localPeerID) ||
+							((a.topologyMode != protocol.TopologyStar || a.hubPeerID == 0) && isLiveOwner)
 						a.mu.Unlock()
-						if sig != nil {
+						if sig != nil && !isLiveOwner && !isLiveVoiceHub {
 							_ = sig.Send(protocol.MsgVoiceHostStatus, protocol.VoiceHostStatusReport{
 								ChannelID: channelID,
 								Degraded:  true,

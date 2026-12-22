@@ -3,6 +3,7 @@ package tunnel
 import (
 	"context"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -142,6 +143,17 @@ func (e *WireGuardEngine) Start(_ context.Context, cfg EngineConfig) error {
 	return nil
 }
 
+// SetHubMode dynamically updates InterceptTUN's Star Hub forwarding mode and trusted Hub IP
+// without restarting the WireGuard device or OS TUN adapter. Pass hubIP="" in Mesh mode.
+func (e *WireGuardEngine) SetHubMode(isHub bool, hubIP string) {
+	e.mu.Lock()
+	it := e.intercept
+	e.mu.Unlock()
+	if it != nil {
+		it.SetHubMode(isHub, net.ParseIP(strings.TrimSpace(hubIP)))
+	}
+}
+
 // InterceptStats returns broadcast fan-out and Host L3 forwarding counters.
 func (e *WireGuardEngine) InterceptStats() (broadcastSent, broadcastInjected, hostL3Forwarded uint64) {
 	e.mu.Lock()
@@ -151,6 +163,17 @@ func (e *WireGuardEngine) InterceptStats() (broadcastSent, broadcastInjected, ho
 		return 0, 0, 0
 	}
 	return it.Stats()
+}
+
+// IpcGet returns the WireGuard UAPI status string (for diagnostics and testing).
+func (e *WireGuardEngine) IpcGet() (string, error) {
+	e.mu.Lock()
+	dev := e.dev
+	e.mu.Unlock()
+	if dev == nil {
+		return "", fmt.Errorf("wireguard engine not started")
+	}
+	return dev.IpcGet()
 }
 
 // SetVoicePriorityPort configures the Host SFU UDP port prioritized in InterceptTUN.
@@ -234,7 +257,7 @@ func (e *WireGuardEngine) AddOrUpdatePeer(peer PeerConfig) error {
 			fmt.Fprintf(&b, "allowed_ip=%s\n", cidr)
 		}
 	}
-	if peer.PersistentKeepalive > 0 {
+	if peer.PersistentKeepalive >= 0 {
 		fmt.Fprintf(&b, "persistent_keepalive_interval=%d\n", peer.PersistentKeepalive)
 	}
 

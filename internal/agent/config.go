@@ -20,9 +20,12 @@ type Config struct {
 	Game          string
 	Title         string
 	GamePort      uint16
+	Topology      protocol.TopologyMode
 	AdapterName   string
 	MTU           int
 	DisableDirect bool
+	// LegacyMode forces JoinRoomRequest.SupportsDynamicTopology=false (for v0.6.1 compatibility tests).
+	LegacyMode bool
 }
 
 // DefaultConfig returns sensible client defaults.
