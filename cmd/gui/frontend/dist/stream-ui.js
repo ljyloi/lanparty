@@ -747,7 +747,10 @@
       }
     }
 
-    const isHost = $('statusRole') && $('statusRole').textContent.includes('房主');
+    const roomSt = (window.LPApp && typeof window.LPApp.getStatus === 'function') ? window.LPApp.getStatus() : null;
+    const isHost = roomSt
+      ? (typeof roomSt.is_owner === 'boolean' ? roomSt.is_owner : roomSt.role === 'host')
+      : ($('statusRole') && $('statusRole').textContent.includes('房主'));
     if (startBtn) {
       startBtn.hidden = isBroadcasting || (roomActive && !isHost);
       startBtn.textContent = roomActive && isHost ? '房主接管开播' : '共享画面';
@@ -1337,6 +1340,14 @@
       } catch (_) {}
     }
   }
+
+  window.LPStreamUI = {
+    onRoomStatusChange: function () {
+      if (latestState) {
+        renderStreamState(latestState);
+      }
+    }
+  };
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init);

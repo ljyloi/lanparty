@@ -254,9 +254,9 @@
               <span id="statusRole" class="metric-sub">待分配</span>
             </div>
             <div class="metric-cell">
-              <span class="metric-label">房主 HUB IP <span class="metric-actions"><button id="copyHostIP" class="copy-mini" disabled>复制</button><button id="pingHostBtn" class="copy-mini" disabled>测速</button></span></span>
+              <span class="metric-label"><span id="statusHubLabel">转发中心 HUB IP</span> <span class="metric-actions"><button id="copyHostIP" class="copy-mini" disabled>复制</button><button id="pingHostBtn" class="copy-mini" disabled>测速</button></span></span>
               <span id="statusHostIP" class="metric-value">-</span>
-              <span class="metric-sub">游戏直连目标地址</span>
+              <span id="statusHubSub" class="metric-sub">游戏直连目标地址</span>
             </div>
             <div class="metric-cell">
               <span class="metric-label">当前房间 <span class="metric-actions"><button id="copyRoomCode" class="copy-mini" disabled>房号</button><button id="copyInviteCode" class="copy-mini accent" disabled>口令</button><button id="copyInviteLink" class="copy-mini" disabled title="复制可点击的网页直达链接（适合微信/QQ群）">链接</button></span></span>
@@ -345,12 +345,26 @@
               <div class="panel-header topo-panel-head">
                 <div class="panel-title">
                   <h3>虚拟局域网拓扑</h3>
-                  <span class="panel-kicker">HUB + /32</span>
+                  <span id="topoPanelKicker" class="panel-kicker">STAR · HUB + /32</span>
                 </div>
                 <button id="toggleTopoBtn" class="copy-mini" type="button" title="收起或展开网络拓扑图">收起</button>
               </div>
+              <div id="topoControlBar" class="topo-control-bar">
+                <div class="topo-seg" role="group" aria-label="房间网络拓扑模式">
+                  <button id="topoModeStarBtn" class="topo-seg-btn active" type="button" title="星形拓扑：所有成员连接至指定转发中心，NAT 兼容性最佳">星形 Star</button>
+                  <button id="topoModeMeshBtn" class="topo-seg-btn" type="button" title="网状拓扑：全员两两直连，延迟最低，适合 2–8 人小队">网状 Mesh</button>
+                </div>
+                <div id="topoHubPickerWrap" class="topo-hub-picker" hidden>
+                  <label for="topoHubSelect" class="topo-hub-label">中心</label>
+                  <select id="topoHubSelect" class="topo-hub-select" title="指定星形拓扑转发中心"></select>
+                </div>
+                <span id="topoControlHint" class="topo-control-hint" hidden>仅房主可切换</span>
+              </div>
+              <div id="topoMeshTipBanner" class="topo-mesh-tip" hidden>
+                当前房间超过 8 人使用网状 Mesh，连接数与 NAT 打洞开销较高；如出现延迟波动，房主可随时一键热切回星形 Star（不断线）。
+              </div>
               <div id="topoBody" class="topo-stage">
-                <svg id="topologySvg" class="topo-svg" viewBox="0 0 320 232" role="img" aria-label="星型网络拓扑图"></svg>
+                <svg id="topologySvg" class="topo-svg" viewBox="0 0 320 232" role="img" aria-label="星形网络拓扑图"></svg>
                 <div class="topo-legend">
                   <span class="legend-item"><span class="legend-line lan"></span>LAN</span>
                   <span class="legend-item"><span class="legend-line v6"></span>IPv6</span>
@@ -601,6 +615,14 @@
         <div class="field" style="grid-column: 1 / -1;">
           <label for="hostTitle">房间标题</label>
           <input id="hostTitle" placeholder="Friday Night">
+        </div>
+        <div class="field" style="grid-column: 1 / -1;">
+          <label for="hostTopology">初始网络拓扑</label>
+          <select id="hostTopology">
+            <option value="star" selected>星形拓扑 Star（推荐 · 指定单中心转发，兼容所有 NAT，大文件/直播按需直连）</option>
+            <option value="mesh">网状拓扑 Mesh（全员两两直连 · 最低延迟，适合 2–8 人小队）</option>
+          </select>
+          <div class="field-hint">进入房间后，房主可随时热切换星形 / 网状拓扑、指定任意在线成员为转发中心，或转让房主权限（无需断线）。</div>
         </div>
       </div>
       <div class="modal-actions">

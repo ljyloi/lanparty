@@ -99,7 +99,7 @@
     if (countEl) countEl.textContent = String(items.length);
 
     const st = app() ? app().getStatus() : {};
-    const isHost = st && st.role === 'host';
+    const isHost = !!(st && (typeof st.is_owner === 'boolean' ? st.is_owner : st.role === 'host'));
     const selfPeerID = st ? String(st.peer_id || '') : '';
     const hostOnlyWrap = $('shelfHostOnlyWrap');
     const hostOnlyToggle = $('shelfHostOnlyToggle');
@@ -783,7 +783,7 @@
       if (app()) app().showToast('请先进入游戏房间后再拖入文件上架', true);
       return;
     }
-    const isHost = st.role === 'host';
+    const isHost = typeof st.is_owner === 'boolean' ? st.is_owner : st.role === 'host';
     if (!isHost && shelfState && shelfState.host_only) {
       if (app()) app().showToast('房主已开启「仅房主上架」，暂不可上架共享架', true);
       return;

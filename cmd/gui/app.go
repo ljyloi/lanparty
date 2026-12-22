@@ -53,6 +53,11 @@ type App struct {
 	voice                  *voiceSession
 	localPeerID            uint64
 	localRole              protocol.Role
+	topologyMode           protocol.TopologyMode
+	topologyRev            uint64
+	ownerPeerID            uint64
+	hubPeerID              uint64
+	hubIP                  string
 	roster                 []protocol.RoomMember
 	prevStats              map[uint64]peerRateSnap
 	status                 SessionStatus
@@ -79,6 +84,13 @@ type SessionStatus struct {
 	AssignedIP     string `json:"assigned_ip,omitempty"`
 	HostIP         string `json:"host_ip,omitempty"`
 	PeerID         string `json:"peer_id,omitempty"`
+	TopologyMode   string `json:"topology_mode,omitempty"`
+	TopologyRev    uint64 `json:"topology_rev,omitempty"`
+	OwnerPeerID    string `json:"owner_peer_id,omitempty"`
+	HubPeerID      string `json:"hub_peer_id,omitempty"`
+	HubIP          string `json:"hub_ip,omitempty"`
+	IsOwner        bool   `json:"is_owner"`
+	IsHub          bool   `json:"is_hub"`
 	Game           string `json:"game,omitempty"`
 	Title          string `json:"title,omitempty"`
 	GamePort       int    `json:"game_port,omitempty"`
@@ -99,6 +111,8 @@ type MemberView struct {
 	PeerID        string  `json:"peer_id"`
 	PlayerName    string  `json:"player_name"`
 	Role          string  `json:"role"`
+	IsOwner       bool    `json:"is_owner"`
+	IsHub         bool    `json:"is_hub"`
 	VirtualIP     string  `json:"virtual_ip"`
 	Online        bool    `json:"online"`
 	IsSelf        bool    `json:"is_self"`
@@ -136,6 +150,16 @@ type SignalingEvent struct {
 	Message   string `json:"message"`
 }
 
+type TopologyEvent struct {
+	RoomCode    string `json:"room_code"`
+	TopologyRev uint64 `json:"topology_rev"`
+	Mode        string `json:"mode"`
+	OwnerPeerID string `json:"owner_peer_id"`
+	HubPeerID   string `json:"hub_peer_id,omitempty"`
+	HubIP       string `json:"hub_ip,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+}
+
 type ConnectRequest struct {
 	ServerURL     string `json:"server_url"`
 	RelayAddr     string `json:"relay_addr"`
@@ -147,6 +171,7 @@ type ConnectRequest struct {
 	Game          string `json:"game"`
 	Title         string `json:"title"`
 	GamePort      int    `json:"game_port"`
+	Topology      string `json:"topology,omitempty"`
 	DisableDirect bool   `json:"disable_direct"`
 }
 
@@ -354,6 +379,10 @@ func (a *App) beforeClose(ctx context.Context) (prevent bool) {
 	closeToTray := a.closeToTray
 	roomCode := a.status.RoomCode
 	role := a.status.Role
+	isOwner := a.status.IsOwner
+	isHub := a.status.IsHub
+	topoMode := a.status.TopologyMode
+	memberCount := len(a.roster)
 	a.mu.Unlock()
 
 	if force {
@@ -385,6 +414,10 @@ func (a *App) beforeClose(ctx context.Context) (prevent bool) {
 		wailsruntime.EventsEmit(ctx, "app:confirm-close", map[string]any{
 			"room_code":        roomCode,
 			"role":             role,
+			"is_owner":         isOwner,
+			"is_hub":           isHub,
+			"topology_mode":    topoMode,
+			"member_count":     memberCount,
 			"in_room":          running,
 			"in_voice":         inVoice,
 			"voice_channel":    voiceChan,
@@ -480,6 +513,62 @@ func (a *App) ParseInvite(code string) (protocol.InvitePayload, error) {
 	return protocol.DecodeInvite(code)
 }
 
+// SetRoomTopology switches the active room between Star (with an optional designated Hub peer)
+// and Full Mesh topology without restarting any tunnel. Peer IDs are passed as decimal strings
+// to avoid JS 53-bit integer precision loss.
+func (a *App) SetRoomTopology(mode string, hubPeerIDStr string) error {
+	topoMode := protocol.TopologyMode(strings.ToLower(strings.TrimSpace(mode)))
+	if topoMode != protocol.TopologyStar && topoMode != protocol.TopologyMesh {
+		return errors.New("拓扑模式必须是 star 或 mesh")
+	}
+	var hubID uint64
+	if s := strings.TrimSpace(hubPeerIDStr); s != "" && topoMode == protocol.TopologyStar {
+		parsed, err := strconv.ParseUint(s, 10, 64)
+		if err != nil || parsed == 0 {
+			return errors.New("无效的转发中心节点 ID")
+		}
+		hubID = parsed
+	}
+	a.mu.Lock()
+	sig := a.agentSig
+	running := a.status.Running
+	isOwner := a.status.IsOwner || a.localRole == protocol.RoleHost
+	a.mu.Unlock()
+	if !running || sig == nil {
+		return errors.New("当前未加入房间或信令未连接")
+	}
+	if !isOwner {
+		return errors.New("只有当前房主才能切换房间网络拓扑")
+	}
+	return sig.SetRoomTopology(topoMode, hubID)
+}
+
+// TransferRoomOwner transfers room administrative ownership to another online member.
+// The target PeerID is passed as a decimal string to preserve full uint64 precision across JS.
+func (a *App) TransferRoomOwner(targetPeerIDStr string) error {
+	s := strings.TrimSpace(targetPeerIDStr)
+	targetID, err := strconv.ParseUint(s, 10, 64)
+	if err != nil || targetID == 0 {
+		return errors.New("无效的目标成员 ID")
+	}
+	a.mu.Lock()
+	sig := a.agentSig
+	running := a.status.Running
+	localID := a.localPeerID
+	isOwner := a.status.IsOwner || a.localRole == protocol.RoleHost
+	a.mu.Unlock()
+	if !running || sig == nil {
+		return errors.New("当前未加入房间或信令未连接")
+	}
+	if !isOwner {
+		return errors.New("只有当前房主才能转让房主权限")
+	}
+	if targetID == localID {
+		return errors.New("不能将房主转让给自己")
+	}
+	return sig.TransferRoomOwner(targetID)
+}
+
 func (a *App) PingMember(virtualIP string) (PingMemberResult, error) {
 	virtualIP = strings.TrimSpace(virtualIP)
 	if virtualIP == "" {
@@ -515,6 +604,9 @@ func (a *App) Members() []MemberView {
 	bind := a.bind
 	localID := a.localPeerID
 	localRole := a.localRole
+	topoMode := a.topologyMode
+	ownerID := a.ownerPeerID
+	hubID := a.hubPeerID
 	roster := append([]protocol.RoomMember(nil), a.roster...)
 	a.mu.Unlock()
 
@@ -530,7 +622,7 @@ func (a *App) Members() []MemberView {
 		stats = bind.AllPeerStats()
 		rates = a.computePeerRates(stats, time.Now())
 	}
-	return buildMemberViews(roster, localID, localRole, paths, strategies, stats, rates)
+	return buildMemberViewsWithTopology(roster, localID, localRole, topoMode, ownerID, hubID, paths, strategies, stats, rates)
 }
 
 func (a *App) computePeerRates(stats map[uint64]netstack.PeerStats, now time.Time) map[uint64][2]float64 {
@@ -791,6 +883,14 @@ func (a *App) StartAgent(req ConnectRequest) error {
 	a.shelfHostOnly = false
 	a.localPeerID = 0
 	a.localRole = cfg.Role
+	a.topologyMode = cfg.Topology
+	if a.topologyMode == "" {
+		a.topologyMode = protocol.TopologyStar
+	}
+	a.topologyRev = 0
+	a.ownerPeerID = 0
+	a.hubPeerID = 0
+	a.hubIP = ""
 	a.sessionGen++
 	myGen := a.sessionGen
 	a.roster = nil
@@ -801,6 +901,7 @@ func (a *App) StartAgent(req ConnectRequest) error {
 		Role:           string(cfg.Role),
 		RoomCode:       cfg.RoomCode,
 		InviteCode:     inviteCode,
+		TopologyMode:   string(a.topologyMode),
 		Game:           cfg.Game,
 		Title:          cfg.Title,
 		GamePort:       int(cfg.GamePort),
@@ -916,9 +1017,64 @@ func (a *App) StartAgent(req ConnectRequest) error {
 			if len(resp.Members) > 0 {
 				a.roster = append([]protocol.RoomMember(nil), resp.Members...)
 			}
+			mode := resp.Topology
+			if mode == "" {
+				mode = protocol.TopologyStar
+			}
+			ownerID := resp.OwnerPeerID
+			if ownerID == 0 {
+				for _, m := range resp.Members {
+					if m.IsOwner || m.Role == protocol.RoleHost {
+						ownerID = m.PeerID
+						break
+					}
+				}
+				if ownerID == 0 && resp.Role == protocol.RoleHost {
+					ownerID = resp.PeerID
+				}
+			}
+			hubID := resp.HubPeerID
+			hubIP := strings.TrimSpace(resp.HubIP)
+			if mode == protocol.TopologyMesh {
+				hubID = 0
+				hubIP = ""
+			} else if hubID == 0 {
+				hubID = ownerID
+			}
+			if hubIP == "" && hubID != 0 {
+				for _, m := range resp.Members {
+					if m.PeerID == hubID {
+						hubIP = strings.TrimSpace(m.VirtualIP)
+						break
+					}
+				}
+				if hubIP == "" && hubID == resp.PeerID {
+					hubIP = resp.AssignedIP
+				}
+			}
+			a.topologyMode = mode
+			a.topologyRev = resp.TopologyRev
+			a.ownerPeerID = ownerID
+			a.hubPeerID = hubID
+			a.hubIP = hubIP
+			if ownerID != 0 {
+				if ownerID == resp.PeerID {
+					a.localRole = protocol.RoleHost
+				} else {
+					a.localRole = protocol.RoleGuest
+				}
+			}
+			a.status.Role = string(a.localRole)
 			a.status.AssignedIP = resp.AssignedIP
-			a.status.HostIP = hostIPFromRoster(resp.Members, resp.Role, resp.AssignedIP)
+			a.status.HostIP = hostIPFromRoster(resp.Members, a.localRole, resp.AssignedIP)
 			a.status.PeerID = strconv.FormatUint(resp.PeerID, 10)
+			a.status.TopologyMode = string(mode)
+			a.status.TopologyRev = resp.TopologyRev
+			a.status.OwnerPeerID = formatOptionalPeerID(ownerID)
+			a.status.HubPeerID = formatOptionalPeerID(hubID)
+			a.status.HubIP = hubIP
+			a.status.IsOwner = ownerID != 0 && ownerID == resp.PeerID
+			a.status.IsHub = mode == protocol.TopologyStar && hubID != 0 && hubID == resp.PeerID
 			a.status.SignalingState = "connected"
 			a.status.Message = "已入房，虚拟局域网已启动"
 			status := a.status
@@ -926,13 +1082,136 @@ func (a *App) StartAgent(req ConnectRequest) error {
 			a.emit("agent:state", status)
 			a.emit("agent:members", a.Members())
 		}),
+		agent.WithOnTopologyChange(func(evt protocol.RoomTopologyUpdateEvent) {
+			a.mu.Lock()
+			mode := evt.Mode
+			if mode == "" {
+				mode = a.topologyMode
+			}
+			if mode == "" {
+				mode = protocol.TopologyStar
+			}
+			ownerID := evt.OwnerPeerID
+			if ownerID == 0 {
+				ownerID = a.ownerPeerID
+			}
+			hubID := evt.HubPeerID
+			hubIP := strings.TrimSpace(evt.HubIP)
+			if mode == protocol.TopologyMesh {
+				hubID = 0
+				hubIP = ""
+			}
+			a.topologyMode = mode
+			if evt.TopologyRev > a.topologyRev || evt.Reason == "reconnected" {
+				a.topologyRev = evt.TopologyRev
+			}
+			a.ownerPeerID = ownerID
+			a.hubPeerID = hubID
+			a.hubIP = hubIP
+			if ownerID != 0 && a.localPeerID != 0 {
+				if ownerID == a.localPeerID {
+					a.localRole = protocol.RoleHost
+				} else {
+					a.localRole = protocol.RoleGuest
+				}
+			}
+			a.status.Role = string(a.localRole)
+			a.status.TopologyMode = string(mode)
+			a.status.TopologyRev = a.topologyRev
+			a.status.OwnerPeerID = formatOptionalPeerID(ownerID)
+			a.status.HubPeerID = formatOptionalPeerID(hubID)
+			a.status.HubIP = hubIP
+			a.status.IsOwner = ownerID != 0 && ownerID == a.localPeerID
+			a.status.IsHub = mode == protocol.TopologyStar && hubID != 0 && hubID == a.localPeerID
+			ownerIP := ""
+			if ownerID != 0 {
+				if ownerID == a.localPeerID && a.status.AssignedIP != "" {
+					ownerIP = a.status.AssignedIP
+				} else {
+					for _, m := range a.roster {
+						if m.PeerID == ownerID && m.VirtualIP != "" {
+							ownerIP = m.VirtualIP
+							break
+						}
+					}
+					if ownerIP == "" {
+						for _, p := range evt.Peers {
+							if p.PeerID == ownerID && p.VirtualIP != "" {
+								ownerIP = p.VirtualIP
+								break
+							}
+						}
+					}
+				}
+			}
+			if ownerIP != "" {
+				a.status.HostIP = ownerIP
+			} else if hostIP := hostIPFromRoster(a.roster, a.localRole, a.status.AssignedIP); hostIP != "" {
+				a.status.HostIP = hostIP
+			}
+			isLiveOwner, isLiveVoiceHub := a.localVoiceRolesLocked()
+			status := a.status
+			topoEvt := TopologyEvent{
+				RoomCode:    evt.RoomCode,
+				TopologyRev: a.topologyRev,
+				Mode:        string(mode),
+				OwnerPeerID: formatOptionalPeerID(ownerID),
+				HubPeerID:   formatOptionalPeerID(hubID),
+				HubIP:       hubIP,
+				Reason:      evt.Reason,
+			}
+			a.mu.Unlock()
+			if isLiveOwner || isLiveVoiceHub {
+				a.voice.mu.Lock()
+				eng := a.voice.engine
+				inRoom := a.voice.inGameRoom
+				a.voice.mu.Unlock()
+				if inRoom && eng != nil {
+					eng.SetSuppressHostRecovery(false)
+				}
+			}
+			a.emit("agent:state", status)
+			a.emit("topology:update", topoEvt)
+			a.emit("agent:members", a.Members())
+		}),
 		agent.WithOnRosterChange(func(members []protocol.RoomMember) {
 			a.mu.Lock()
 			a.roster = append([]protocol.RoomMember(nil), members...)
-			if hostIP := hostIPFromRoster(members, a.localRole, a.status.AssignedIP); hostIP != "" {
+			prevHostIP := a.status.HostIP
+			prevHubIP := a.status.HubIP
+			ownerIP := ""
+			if a.ownerPeerID != 0 {
+				if a.ownerPeerID == a.localPeerID && a.status.AssignedIP != "" {
+					ownerIP = a.status.AssignedIP
+				} else {
+					for _, m := range members {
+						if m.PeerID == a.ownerPeerID && m.VirtualIP != "" {
+							ownerIP = m.VirtualIP
+							break
+						}
+					}
+				}
+			}
+			if ownerIP != "" {
+				a.status.HostIP = ownerIP
+			} else if hostIP := hostIPFromRoster(members, a.localRole, a.status.AssignedIP); hostIP != "" {
 				a.status.HostIP = hostIP
 			}
+			if a.topologyMode == protocol.TopologyStar && a.hubPeerID != 0 && a.status.HubIP == "" {
+				for _, m := range members {
+					if m.PeerID == a.hubPeerID && m.VirtualIP != "" {
+						a.hubIP = m.VirtualIP
+						a.status.HubIP = m.VirtualIP
+						break
+					}
+				}
+			}
+			stateChanged := a.status.HostIP != prevHostIP || a.status.HubIP != prevHubIP
+			status := a.status
 			a.mu.Unlock()
+			if stateChanged {
+				a.emit("agent:state", status)
+			}
 			a.emit("agent:members", a.Members())
 		}),
 		agent.WithOnPathChange(func(evt netstack.PathChangeEvent) {
@@ -1021,6 +1300,11 @@ func (a *App) StartAgent(req ConnectRequest) error {
 			a.streamEng = nil
 			a.shelfHostOnly = false
 			a.localPeerID = 0
+			a.topologyMode = ""
+			a.topologyRev = 0
+			a.ownerPeerID = 0
+			a.hubPeerID = 0
+			a.hubIP = ""
 			a.roster = nil
 			a.prevStats = nil
 			a.status = SessionStatus{
@@ -1104,6 +1388,13 @@ func (a *App) stopAgentAndWait(ctx context.Context) error {
 	}
 }
 
+func formatOptionalPeerID(id uint64) string {
+	if id == 0 {
+		return ""
+	}
+	return strconv.FormatUint(id, 10)
+}
+
 func buildMemberViews(
 	roster []protocol.RoomMember,
 	localPeerID uint64,
@@ -1113,17 +1404,42 @@ func buildMemberViews(
 	stats map[uint64]netstack.PeerStats,
 	rates map[uint64][2]float64,
 ) []MemberView {
+	return buildMemberViewsWithTopology(roster, localPeerID, localRole, protocol.TopologyStar, 0, 0, paths, strategies, stats, rates)
+}
+
+func buildMemberViewsWithTopology(
+	roster []protocol.RoomMember,
+	localPeerID uint64,
+	localRole protocol.Role,
+	topoMode protocol.TopologyMode,
+	ownerPeerID uint64,
+	hubPeerID uint64,
+	paths map[uint64]netstack.Candidate,
+	strategies map[uint64]protocol.PunchStrategy,
+	stats map[uint64]netstack.PeerStats,
+	rates map[uint64][2]float64,
+) []MemberView {
+	if topoMode == "" {
+		topoMode = protocol.TopologyStar
+	}
 	views := make([]MemberView, 0, len(roster))
 	for _, m := range roster {
 		name := m.PlayerName
 		if name == "" {
 			name = "Player"
 		}
+		isOwner := (ownerPeerID != 0 && m.PeerID == ownerPeerID) || (ownerPeerID == 0 && (m.IsOwner || m.Role == protocol.RoleHost))
+		isHub := false
+		if topoMode == protocol.TopologyStar {
+			isHub = (hubPeerID != 0 && m.PeerID == hubPeerID) || (hubPeerID == 0 && (m.IsHub || isOwner))
+		}
 		netLabel, netTier := formatMemberNetwork(m)
 		v := MemberView{
 			PeerID:       strconv.FormatUint(m.PeerID, 10),
 			PlayerName:   name,
 			Role:         string(m.Role),
+			IsOwner:      isOwner,
+			IsHub:        isHub,
 			VirtualIP:    m.VirtualIP,
 			Online:       m.Online,
 			IsSelf:       localPeerID != 0 && m.PeerID == localPeerID,
@@ -1151,6 +1467,21 @@ func buildMemberViews(
 				v.RxBps = r[1]
 			}
 		}
+
+		localIsHub := false
+		if topoMode == protocol.TopologyStar {
+			if hubPeerID != 0 {
+				localIsHub = localPeerID != 0 && localPeerID == hubPeerID
+			} else {
+				localIsHub = localRole == protocol.RoleHost
+			}
+		}
+		isStarSpokePair := topoMode == protocol.TopologyStar && !localIsHub && !isHub
+		hubFwdLabel := "经房主转发"
+		if hubPeerID != 0 && ownerPeerID != 0 && hubPeerID != ownerPeerID {
+			hubFwdLabel = "经中心转发"
+		}
+
 		switch {
 		case v.IsSelf:
 			v.PathKind = "本机"
@@ -1169,15 +1500,15 @@ func buildMemberViews(
 					v.JitterMs = float64(cand.Jitter) / float64(time.Millisecond)
 					v.HasJitter = true
 				}
-			} else if localRole == protocol.RoleGuest && m.Role == protocol.RoleGuest {
-				v.PathKind = "经房主转发"
+			} else if isStarSpokePair {
+				v.PathKind = hubFwdLabel
 				v.PathTier = "hub"
 			} else {
 				v.PathKind = "协商中"
 				v.PathTier = "relay"
 			}
-		case localRole == protocol.RoleGuest && m.Role == protocol.RoleGuest:
-			v.PathKind = "经房主转发"
+		case isStarSpokePair:
+			v.PathKind = hubFwdLabel
 			v.PathTier = "hub"
 		default:
 			v.PathKind = "协商中"
@@ -1253,7 +1584,7 @@ func formatPathBadge(kind netstack.PathKind) (label, tier string) {
 
 func hostIPFromRoster(members []protocol.RoomMember, localRole protocol.Role, assignedIP string) string {
 	for _, m := range members {
-		if m.Role == protocol.RoleHost && m.VirtualIP != "" {
+		if (m.IsOwner || m.Role == protocol.RoleHost) && m.VirtualIP != "" {
 			return m.VirtualIP
 		}
 	}
@@ -1277,6 +1608,14 @@ func connectConfig(req ConnectRequest) (agent.Config, error) {
 	cfg.Game = strings.TrimSpace(req.Game)
 	cfg.Title = strings.TrimSpace(req.Title)
 	cfg.DisableDirect = req.DisableDirect
+	if topo := strings.ToLower(strings.TrimSpace(req.Topology)); topo != "" {
+		switch protocol.TopologyMode(topo) {
+		case protocol.TopologyStar, protocol.TopologyMesh:
+			cfg.Topology = protocol.TopologyMode(topo)
+		default:
+			return cfg, errors.New("网络拓扑必须是 star 或 mesh")
+		}
+	}
 	if cfg.PlayerName == "" {
 		cfg.PlayerName = "Player"
 	}
@@ -1324,6 +1663,9 @@ func (a *App) currentMembersSnapshot() []MemberView {
 	roster := append([]protocol.RoomMember(nil), a.roster...)
 	localPeerID := a.localPeerID
 	localRole := a.localRole
+	topoMode := a.topologyMode
+	ownerID := a.ownerPeerID
+	hubID := a.hubPeerID
 	bind := a.bind
 	a.mu.Unlock()
 	if len(roster) == 0 {
@@ -1337,7 +1679,7 @@ func (a *App) currentMembersSnapshot() []MemberView {
 		strategies = bind.AllPeerStrategies()
 		stats = bind.AllPeerStats()
 	}
-	return buildMemberViews(roster, localPeerID, localRole, paths, strategies, stats, nil)
+	return buildMemberViewsWithTopology(roster, localPeerID, localRole, topoMode, ownerID, hubID, paths, strategies, stats, nil)
 }
 
 func (a *App) emit(event string, data any) {

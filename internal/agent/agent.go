@@ -48,6 +48,7 @@ type Agent struct {
 	onReady                 func(resp protocol.RoomJoinedResponse)
 	onPathChange            func(evt netstack.PathChangeEvent)
 	onRosterChange          func(members []protocol.RoomMember)
+	onTopologyChange        func(evt protocol.RoomTopologyUpdateEvent)
 	onSignalingState        func(state SignalingState)
 	onBindReady             func(bind *netstack.MagicBind)
 	onEngineReady           func(engine tunnel.Engine)
@@ -108,6 +109,13 @@ func WithOnPathChange(fn func(evt netstack.PathChangeEvent)) Option {
 func WithOnRosterChange(fn func(members []protocol.RoomMember)) Option {
 	return func(a *Agent) {
 		a.onRosterChange = fn
+	}
+}
+
+// WithOnTopologyChange registers a callback invoked whenever room topology, Star Hub, or Owner changes.
+func WithOnTopologyChange(fn func(evt protocol.RoomTopologyUpdateEvent)) Option {
+	return func(a *Agent) {
+		a.onTopologyChange = fn
 	}
 }
 
@@ -556,16 +564,18 @@ func (a *Agent) Run(ctx context.Context) error {
 	}()
 
 	joinReq := protocol.JoinRoomRequest{
-		RoomCode:    a.cfg.RoomCode,
-		GroupSecret: a.cfg.GroupSecret,
-		RoomPass:    a.cfg.RoomPass,
-		Role:        a.cfg.Role,
-		PlayerName:  a.cfg.PlayerName,
-		Game:        a.cfg.Game,
-		Title:       a.cfg.Title,
-		GamePort:    a.cfg.GamePort,
-		WGPubKey:    keys.PublicBase64(),
-		Endpoints:   endpoints,
+		RoomCode:                a.cfg.RoomCode,
+		GroupSecret:             a.cfg.GroupSecret,
+		RoomPass:                a.cfg.RoomPass,
+		Role:                    a.cfg.Role,
+		PlayerName:              a.cfg.PlayerName,
+		Game:                    a.cfg.Game,
+		Title:                   a.cfg.Title,
+		GamePort:                a.cfg.GamePort,
+		Topology:                a.cfg.Topology,
+		SupportsDynamicTopology: !a.cfg.LegacyMode,
+		WGPubKey:                keys.PublicBase64(),
+		Endpoints:               endpoints,
 	}
 
 	joined, err := sigClient.JoinRoom(ctx, joinReq)
@@ -579,6 +589,100 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	resumeToken := joined.ResumeToken
 	bind.SetLocalPeerID(joined.PeerID)
+
+	var (
+		topoMu      sync.RWMutex
+		topoMode    protocol.TopologyMode
+		topoRev     uint64
+		ownerPeerID uint64
+		hubPeerID   uint64
+		hubIP       string
+		localRole   protocol.Role
+	)
+	initTopologyState := func(resp protocol.RoomJoinedResponse) {
+		mode := resp.Topology
+		if mode == "" {
+			mode = protocol.TopologyStar
+		}
+		oID := resp.OwnerPeerID
+		if oID == 0 {
+			for _, m := range resp.Members {
+				if m.Role == protocol.RoleHost {
+					oID = m.PeerID
+					break
+				}
+			}
+			if oID == 0 && resp.Role == protocol.RoleHost {
+				oID = resp.PeerID
+			}
+		}
+		hID := resp.HubPeerID
+		hIP := strings.TrimSpace(resp.HubIP)
+		if mode == protocol.TopologyMesh {
+			hID = 0
+			hIP = ""
+		} else {
+			if hID == 0 {
+				hID = oID
+			}
+			if hIP == "" {
+				for _, m := range resp.Members {
+					if m.PeerID == hID {
+						hIP = strings.TrimSpace(m.VirtualIP)
+						break
+					}
+				}
+				if hIP == "" && hID == resp.PeerID {
+					hIP = strings.TrimSpace(resp.AssignedIP)
+				}
+			}
+		}
+		role := resp.Role
+		if oID != 0 {
+			if oID == resp.PeerID {
+				role = protocol.RoleHost
+			} else {
+				role = protocol.RoleGuest
+			}
+		}
+		topoMu.Lock()
+		topoMode = mode
+		topoRev = resp.TopologyRev
+		ownerPeerID = oID
+		hubPeerID = hID
+		hubIP = hIP
+		localRole = role
+		topoMu.Unlock()
+	}
+	initTopologyState(joined)
+
+	snapshotTopology := func() (protocol.TopologyMode, uint64, uint64, uint64, string, protocol.Role) {
+		topoMu.RLock()
+		defer topoMu.RUnlock()
+		return topoMode, topoRev, ownerPeerID, hubPeerID, hubIP, localRole
+	}
+	isLocalHub := func() bool {
+		topoMu.RLock()
+		defer topoMu.RUnlock()
+		if topoMode != protocol.TopologyStar {
+			return false
+		}
+		if hubPeerID != 0 {
+			return hubPeerID == joined.PeerID
+		}
+		return localRole == protocol.RoleHost
+	}
+	isLocalVoiceHub := func() bool {
+		topoMu.RLock()
+		defer topoMu.RUnlock()
+		if topoMode == protocol.TopologyStar && hubPeerID != 0 {
+			return hubPeerID == joined.PeerID
+		}
+		if ownerPeerID != 0 {
+			return ownerPeerID == joined.PeerID
+		}
+		return localRole == protocol.RoleHost
+	}
 
 	var preferredRelay *net.UDPAddr
 	if probeRes.BestRelay != nil && (a.cfg.RelayAddr == "" || a.cfg.RelayAddr == probeTarget) && (joined.RelayAddr == probeTarget || a.cfg.RelayAddr == probeTarget) {
@@ -606,13 +710,14 @@ func (a *Agent) Run(ctx context.Context) error {
 		mtu = DefaultMTU
 	}
 
+	_, _, _, _, initHubIP, _ := snapshotTopology()
 	engineCfg := tunnel.EngineConfig{
 		AdapterName:   a.cfg.AdapterName,
 		PrivateKeyHex: keys.PrivateHex(),
 		VirtualIP:     joined.AssignedIP,
 		SubnetCIDR:    joined.SubnetCIDR,
 		MTU:           mtu,
-		IsHost:        joined.Role == protocol.RoleHost,
+		IsHost:        isLocalHub(),
 	}
 	engineTUN := a.customTUN
 	factoryOwnedTUN := false
@@ -632,6 +737,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		return err
 	}
+	engine.SetHubMode(isLocalHub(), initHubIP)
 	defer func() {
 		cancelRun()
 		_ = engine.Close()
@@ -647,8 +753,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	activePeers := make(map[uint64]string) // peerID -> WGPubKey
 
 	syncPeer := func(p protocol.PeerInfo, startPunch bool) {
-		bind.RegisterPeer(p.PeerID, p.WGPubKey, p.Candidates)
-		if err := applyPeer(engine, joined.Role, joined.SubnetCIDR, p); err != nil {
+		curMode, _, _, curHubID, _, curRole := snapshotTopology()
+		bind.RegisterPeerWithNoRelay(p.PeerID, p.WGPubKey, p.Candidates, false)
+		if err := applyPeer(engine, curMode, curHubID, joined.PeerID, curRole, joined.SubnetCIDR, p); err != nil {
 			log.Printf("[agent] failed to apply peer %d: %v", p.PeerID, err)
 			return
 		}
@@ -661,20 +768,20 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 
 	reconcilePeers := func(peers []protocol.PeerInfo) {
-		wanted := make(map[uint64]struct{}, len(peers))
+		wanted := make(map[uint64]string, len(peers))
 		for _, p := range peers {
-			wanted[p.PeerID] = struct{}{}
-			// Let the server's coordinated MsgPunchStart drive strategy-aware punching
-			// so NATSymmetricSeq clients do not waste a port stride on premature PunchStandard.
-			syncPeer(p, false)
+			wanted[p.PeerID] = p.WGPubKey
 		}
+		// Phase 1: remove stale peers (or rotated WGPubKeys) BEFORE adding/updating new peers so moving a /24 or /32
+		// prefix between peers (e.g. Star(A) -> Star(B) or Star -> Mesh) never overlaps in wireguard-go.
 		peersMu.Lock()
 		var stale []struct {
 			peerID uint64
 			pubKey string
 		}
 		for pid, pub := range activePeers {
-			if _, ok := wanted[pid]; !ok {
+			wantPub, ok := wanted[pid]
+			if !ok || (wantPub != "" && wantPub != pub) {
 				stale = append(stale, struct {
 					peerID uint64
 					pubKey string
@@ -687,9 +794,15 @@ func (a *Agent) Run(ctx context.Context) error {
 			_ = engine.RemovePeer(s.pubKey)
 			bind.RemovePeer(s.peerID)
 		}
+		// Phase 2: add new peers and update surviving peers in-place (preserving live WG sessions).
+		for _, p := range peers {
+			// Let the server's coordinated MsgPunchStart drive strategy-aware punching
+			// so NATSymmetricSeq clients do not waste a port stride on premature PunchStandard.
+			syncPeer(p, false)
+		}
 	}
 
-	// Apply initial peers (for Guest, this is the Host hub with AllowedIPs = 10.10.0.0/24).
+	// Apply initial peers (tailored by server according to active Star/Mesh topology).
 	// Do not trigger premature PunchStandard before RunLoop dispatches the server's strategy-aware
 	// MsgPunchStart (buffered across JoinRoom); keep a fallback punch only if no MsgPunchStart arrives.
 	for _, p := range joined.Peers {
@@ -703,6 +816,12 @@ func (a *Agent) Run(ctx context.Context) error {
 				case <-runCtx.Done():
 					return
 				case <-t.C:
+				}
+				peersMu.Lock()
+				_, stillActive := activePeers[peerSnap.PeerID]
+				peersMu.Unlock()
+				if !stillActive {
+					return
 				}
 				if path := bind.PeerPath(peerSnap.PeerID); path == nil || !path.Kind.IsDirect() {
 					bind.StartPunch(runCtx, peerSnap.PeerID, peerSnap.Candidates, 0)
@@ -735,10 +854,37 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	updateRosterMap(joined.Members)
 
+	isMainTopologyPeer := func(peerID uint64) bool {
+		if peerID == 0 {
+			return false
+		}
+		peersMu.Lock()
+		_, exists := activePeers[peerID]
+		peersMu.Unlock()
+		return exists
+	}
+
+	canUseShortcut := func(peerID uint64) bool {
+		if peerID == 0 || peerID == joined.PeerID {
+			return false
+		}
+		curMode, _, _, curHubID, _, curRole := snapshotTopology()
+		if curMode == protocol.TopologyMesh {
+			return false
+		}
+		if (curHubID != 0 && (curHubID == joined.PeerID || curHubID == peerID)) ||
+			(curHubID == 0 && curRole == protocol.RoleHost) {
+			return false
+		}
+		return !isMainTopologyPeer(peerID)
+	}
+
 	sm := shortcut.NewManager(shortcut.Config{
-		Bind:   bind,
-		Engine: engine,
-		Send:   sendActiveSig,
+		Bind:        bind,
+		Engine:      engine,
+		Send:        sendActiveSig,
+		CanShortcut: canUseShortcut,
+		IsMainPeer:  isMainTopologyPeer,
 		OnChange: func(info shortcut.ShortcutInfo, active bool) {
 			if active {
 				a.emitLog("shortcut", "已建立临时直连 %s (%s · %s · %dms)",
@@ -765,14 +911,17 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.onShortcutReady(sm)
 	}
 
+	initTopoMode, _, initOwnerID, initHubID, _, _ := snapshotTopology()
 	tm := transfer.NewManager(transfer.ManagerConfig{
-		LocalPeerID: joined.PeerID,
-		LocalName:   a.cfg.PlayerName,
-		LocalRole:   joined.Role,
-		BindIP:      joined.AssignedIP,
-		Send:        sendActiveSig,
-		Shortcut:    sm,
-		GameProtect: true,
+		LocalPeerID:  joined.PeerID,
+		LocalName:    a.cfg.PlayerName,
+		LocalRole:    joined.Role,
+		TopologyMode: initTopoMode,
+		HubPeerID:    initHubID,
+		BindIP:       joined.AssignedIP,
+		Send:         sendActiveSig,
+		Shortcut:     sm,
+		GameProtect:  true,
 		PeerName: func(peerID uint64) string {
 			rosterMu.RLock()
 			m, ok := rosterMap[peerID]
@@ -785,24 +934,18 @@ func (a *Agent) Run(ctx context.Context) error {
 		PeerLookup: func(peerID uint64) (protocol.Role, netstack.PathKind, bool) {
 			rosterMu.RLock()
 			m, ok := rosterMap[peerID]
-			var hostPeerID uint64
-			for pid, rm := range rosterMap {
-				if rm.Role == protocol.RoleHost {
-					hostPeerID = pid
-					break
-				}
-			}
 			rosterMu.RUnlock()
 			if !ok {
 				return "", netstack.PathUnknown, false
 			}
+			curMode, _, _, curHubID, _, _ := snapshotTopology()
 			var kind netstack.PathKind
 			if cand := bind.PeerPath(peerID); cand != nil {
 				kind = cand.Kind
-			} else if joined.Role == protocol.RoleGuest && m.Role == protocol.RoleGuest && hostPeerID != 0 {
-				// For Guest<->Guest fallback through Host, surface Host's path kind if Host is relayed
+			} else if curMode != protocol.TopologyMesh && curHubID != 0 && joined.PeerID != curHubID && peerID != curHubID {
+				// For Spoke<->Spoke fallback through Star Hub, surface Hub's path kind if Hub is relayed
 				// so transfer.Manager enforces VPS Relay throttling (1 MB/s) instead of 4 MB/s HostForward.
-				if hCand := bind.PeerPath(hostPeerID); hCand != nil && hCand.Kind == netstack.PathRelay {
+				if hCand := bind.PeerPath(curHubID); hCand != nil && hCand.Kind == netstack.PathRelay {
 					kind = netstack.PathRelay
 				}
 			}
@@ -813,6 +956,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		OnShelfSync:        a.onShelfSync,
 		OnShelfPullRequest: a.onShelfPullRequest,
 	})
+	tm.SetTopology(initTopoMode, initOwnerID, initHubID)
 	defer tm.Close()
 	if a.onTransferReady != nil {
 		a.onTransferReady(tm)
@@ -826,21 +970,15 @@ func (a *Agent) Run(ctx context.Context) error {
 		(a.customTUN == nil || a.onStreamReady != nil || a.onStreamFrame != nil || a.onStreamState != nil)
 	isMobile := a.tunFactory != nil
 	if enableStream {
-		var hostPeerID uint64
-		for _, m := range joined.Members {
-			if m.Role == protocol.RoleHost {
-				hostPeerID = m.PeerID
-				break
-			}
-		}
 		streamPathCheck := func(peerID uint64) (netstack.PathKind, time.Duration) {
 			if cand := bind.PeerPath(peerID); cand != nil {
 				return cand.Kind, cand.RTT
 			}
-			// If a Guest<->Guest edge is currently falling back through the Star Host, inspect the Host's path
-			// so live stream traffic is still blocked whenever the Host tunnel is degraded to VPS Relay.
-			if joined.Role == protocol.RoleGuest && hostPeerID != 0 {
-				if hCand := bind.PeerPath(hostPeerID); hCand != nil {
+			// If a Spoke<->Spoke edge is currently falling back through the Star Hub, inspect the Hub's path
+			// so live stream traffic is still blocked whenever the Hub tunnel is degraded to VPS Relay.
+			curMode, _, _, curHubID, _, _ := snapshotTopology()
+			if curMode != protocol.TopologyMesh && curHubID != 0 && joined.PeerID != curHubID {
+				if hCand := bind.PeerPath(curHubID); hCand != nil {
 					return hCand.Kind, hCand.RTT
 				}
 			}
@@ -850,7 +988,9 @@ func (a *Agent) Run(ctx context.Context) error {
 			LocalPeerID:      joined.PeerID,
 			LocalVirtualIP:   joined.AssignedIP,
 			LocalRole:        joined.Role,
-			HostPeerID:       hostPeerID,
+			HostPeerID:       initOwnerID,
+			TopologyMode:     initTopoMode,
+			HubPeerID:        initHubID,
 			ListenPort:       protocol.DefaultStreamUDPPort,
 			AllowRelay:       !isMobile, // desktop defaults to allow relay; mobile/Android defaults off to save battery
 			UploadBudgetMbps: 12,
@@ -885,6 +1025,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 		}
 		if seErr == nil && se != nil {
+			se.SetTopology(initTopoMode, initOwnerID, initHubID)
 			engine.SetStreamBulkPort(se.LocalPort())
 			streamMu.Lock()
 			streamEng = se
@@ -975,7 +1116,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		})
 	}
 	maybeReannounceHostSFU := func(route protocol.VoiceRouteUpdate) {
-		if joined.Role != protocol.RoleHost || route.ForceVPS || route.ActiveHub != protocol.VoiceHubVPS {
+		if !isLocalVoiceHub() || route.ForceVPS || route.ActiveHub != protocol.VoiceHubVPS {
 			return
 		}
 		// If server already knows HostVoicePort > 0 and Reason is HostDegraded,
@@ -1063,8 +1204,68 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		engine.SetVoicePriorityPort(sfu.Port())
 		log.Printf("[voice] host SFU listening on %s (VirtualUDP/InterceptTUN, P0 QoS)", sfu.Addr())
-		a.emitLog("voice", "房主语音 SFU 已就绪 (%s, VirtualUDP/P0 QoS)", sfu.Addr())
+		a.emitLog("voice", "房间语音 SFU 已就绪 (%s, VirtualUDP/P0 QoS)", sfu.Addr())
 		return true
+	}
+	ensureHostSFUState := func(sig *signaling.Client, forceReport bool) {
+		if a.customTUN != nil || joined.AssignedIP == "" {
+			return
+		}
+		if isLocalVoiceHub() {
+			hostSFUMu.Lock()
+			closed := hostSFUClosed
+			existing := hostSFU
+			hostSFUMu.Unlock()
+			if closed {
+				return
+			}
+			if existing != nil {
+				if forceReport && sig != nil {
+					reportHostSFU(sig)
+				}
+				return
+			}
+			// Bind HostSFU directly inside InterceptTUN (VirtualUDPConn):
+			// 1. 0 ms ready with zero Windows WinTUN / macOS utun tentative-IP bind races;
+			// 2. Completely immune to Windows Defender / third-party firewall blocking UDP 48100;
+			// 3. 100% wire-compatible standard IPv4/UDP inside WireGuard with strict P0 QoS.
+			vconn, vErr := engine.OpenVirtualUDP(voice.DefaultHostVoicePort)
+			if vErr != nil {
+				vconn, vErr = engine.OpenVirtualUDP(0)
+			}
+			if vErr != nil {
+				log.Printf("[voice] host SFU virtual UDP open failed on %s: %v", joined.AssignedIP, vErr)
+				a.emitLog("voice", "房间语音 SFU 初始化失败（%s: %v），房间语音将由 VPS 兜底", joined.AssignedIP, vErr)
+				return
+			}
+			sfu, sfuErr := voice.NewHostSFUWithConn(vconn, 0)
+			if sfuErr != nil {
+				_ = vconn.Close()
+				log.Printf("[voice] host SFU start failed on %s: %v", joined.AssignedIP, sfuErr)
+				a.emitLog("voice", "房间语音 SFU 启动失败（%s: %v），房间语音将由 VPS 兜底", joined.AssignedIP, sfuErr)
+				return
+			}
+			if attachHostSFU(sfu) && sig != nil {
+				reportHostSFU(sig)
+			}
+			return
+		}
+
+		// Local node is no longer the Voice Hub: close any running local HostSFU cleanly
+		// and clear cached member allowlist so a future re-promotion starts from fresh roster state.
+		hostSFUMu.Lock()
+		oldSFU := hostSFU
+		hostSFU = nil
+		hostSFUMembers = nil
+		hasHostSFUMembers = false
+		lastHostSFUReport = time.Time{}
+		reannouncePending = false
+		hostSFUMu.Unlock()
+		if oldSFU != nil {
+			_ = oldSFU.Close()
+			log.Printf("[voice] local host SFU stopped after topology/hub migration")
+			a.emitLog("voice", "本地语音转发 SFU 已关闭（转发中心已迁移）")
+		}
 	}
 	defer func() {
 		hostSFUMu.Lock()
@@ -1077,27 +1278,130 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 	}()
 
-	if a.customTUN == nil && joined.Role == protocol.RoleHost && joined.AssignedIP != "" {
-		// Bind HostSFU directly inside InterceptTUN (VirtualUDPConn):
-		// 1. 0 ms ready with zero Windows WinTUN / macOS utun tentative-IP bind races;
-		// 2. Completely immune to Windows Defender / third-party firewall blocking UDP 48100;
-		// 3. 100% wire-compatible standard IPv4/UDP inside WireGuard with strict P0 QoS.
-		vconn, vErr := engine.OpenVirtualUDP(voice.DefaultHostVoicePort)
-		if vErr != nil {
-			vconn, vErr = engine.OpenVirtualUDP(0)
+	ensureHostSFUState(nil, false)
+
+	reconcileTopology := func(evt protocol.RoomTopologyUpdateEvent, force bool) {
+		topoMu.Lock()
+		if !force && evt.TopologyRev != 0 && topoRev != 0 && evt.TopologyRev <= topoRev {
+			topoMu.Unlock()
+			return
 		}
-		if vErr != nil {
-			log.Printf("[voice] host SFU virtual UDP open failed on %s: %v", joined.AssignedIP, vErr)
-			a.emitLog("voice", "房主语音 SFU 初始化失败（%s: %v），房间语音将由 VPS 兜底", joined.AssignedIP, vErr)
-		} else {
-			sfu, sfuErr := voice.NewHostSFUWithConn(vconn, 0)
-			if sfuErr != nil {
-				_ = vconn.Close()
-				log.Printf("[voice] host SFU start failed on %s: %v", joined.AssignedIP, sfuErr)
-				a.emitLog("voice", "房主语音 SFU 启动失败（%s: %v），房间语音将由 VPS 兜底", joined.AssignedIP, sfuErr)
-			} else {
-				attachHostSFU(sfu)
+		prevMode := topoMode
+		prevHub := hubPeerID
+		prevHubIP := hubIP
+		prevVoiceHub := (prevMode == protocol.TopologyStar && prevHub != 0 && prevHub == joined.PeerID) ||
+			((prevMode != protocol.TopologyStar || prevHub == 0) &&
+				((ownerPeerID != 0 && ownerPeerID == joined.PeerID) || (ownerPeerID == 0 && localRole == protocol.RoleHost)))
+
+		newMode := evt.Mode
+		if newMode == "" {
+			newMode = prevMode
+		}
+		if newMode == "" {
+			newMode = protocol.TopologyStar
+		}
+		newOwner := evt.OwnerPeerID
+		if newOwner == 0 {
+			newOwner = ownerPeerID
+		}
+		newHub := evt.HubPeerID
+		newHubIP := strings.TrimSpace(evt.HubIP)
+		if newMode == protocol.TopologyMesh {
+			newHub = 0
+			newHubIP = ""
+		} else if newHub == 0 {
+			newHub = prevHub
+			if newHubIP == "" {
+				newHubIP = prevHubIP
 			}
+		}
+		if newMode == protocol.TopologyStar && newHub != 0 && newHubIP == "" {
+			if newHub == joined.PeerID {
+				newHubIP = joined.AssignedIP
+			} else {
+				for _, p := range evt.Peers {
+					if p.PeerID == newHub && p.VirtualIP != "" {
+						newHubIP = p.VirtualIP
+						break
+					}
+				}
+			}
+		}
+		newRole := localRole
+		if newOwner != 0 {
+			if newOwner == joined.PeerID {
+				newRole = protocol.RoleHost
+			} else {
+				newRole = protocol.RoleGuest
+			}
+		}
+
+		topoMode = newMode
+		if evt.TopologyRev > topoRev || force {
+			topoRev = evt.TopologyRev
+		}
+		ownerPeerID = newOwner
+		hubPeerID = newHub
+		hubIP = newHubIP
+		localRole = newRole
+		topoMu.Unlock()
+
+		if newMode == protocol.TopologyStar && newHub != 0 && newHubIP == "" {
+			rosterMu.RLock()
+			if rm, ok := rosterMap[newHub]; ok && rm.VirtualIP != "" {
+				newHubIP = rm.VirtualIP
+			}
+			rosterMu.RUnlock()
+			if newHubIP != "" {
+				topoMu.Lock()
+				if topoMode == protocol.TopologyStar && hubPeerID == newHub && hubIP == "" {
+					hubIP = newHubIP
+				}
+				topoMu.Unlock()
+			}
+		}
+
+		topologyChanged := (newMode != prevMode) || (newHub != prevHub) || (newHubIP != prevHubIP)
+		newVoiceHub := isLocalVoiceHub()
+
+		// Two-phase zero-restart hot-switch:
+		// 1. Propagate updated topology to Transfer & Live Stream subsystems first so they
+		//    immediately stop initiating new /32 shortcut probes for peers becoming main peers.
+		tm.SetTopology(newMode, newOwner, newHub)
+		streamMu.RLock()
+		se := streamEng
+		streamMu.RUnlock()
+		if se != nil {
+			se.SetTopology(newMode, newOwner, newHub)
+		}
+		// 2. Clear any conflicting /32 shortcuts before updating WireGuard routes.
+		if topologyChanged {
+			sm.ResetForTopologyChange()
+		}
+		// 3. Atomically flip InterceptTUN Star Hub L3 forwarding & trusted Hub IP.
+		engine.SetHubMode(isLocalHub(), newHubIP)
+		// 4. Differentially reconcile WireGuard peers (remove stale first, update surviving in-place).
+		reconcilePeers(evt.Peers)
+		// 5. Dynamically start/stop VirtualUDPConn HostSFU when Voice Hub changes.
+		sigMu.Lock()
+		sig := activeSig
+		sigMu.Unlock()
+		ensureHostSFUState(sig, newVoiceHub && !prevVoiceHub)
+
+		log.Printf("[topology] reconciled rev=%d mode=%s owner=%d hub=%d hub_ip=%s peers=%d reason=%s",
+			evt.TopologyRev, newMode, newOwner, newHub, newHubIP, len(evt.Peers), evt.Reason)
+		if newMode == protocol.TopologyMesh {
+			a.emitLog("topology", "房间拓扑已切换为全互联 Mesh（rev=%d，直连节点 %d 个）", evt.TopologyRev, len(evt.Peers))
+		} else {
+			a.emitLog("topology", "房间拓扑更新为星形 Star（rev=%d，中心 IP=%s）", evt.TopologyRev, fallbackDash(newHubIP))
+		}
+
+		if a.onTopologyChange != nil {
+			evt.Mode = newMode
+			evt.OwnerPeerID = newOwner
+			evt.HubPeerID = newHub
+			evt.HubIP = newHubIP
+			a.onTopologyChange(evt)
 		}
 	}
 
@@ -1163,6 +1467,9 @@ func (a *Agent) Run(ctx context.Context) error {
 				a.onRosterChange(evt.Members)
 			}
 		},
+		OnRoomTopologyUpdate: func(evt protocol.RoomTopologyUpdateEvent) {
+			reconcileTopology(evt, false)
+		},
 		OnPeerLeft: func(evt protocol.PeerLeftEvent) {
 			if evt.RoomClosed {
 				log.Printf("[agent] host closed room %s, shutting down tunnel", evt.RoomCode)
@@ -1186,7 +1493,10 @@ func (a *Agent) Run(ctx context.Context) error {
 			peersMu.Lock()
 			_, isMainPeer := activePeers[evt.Peer.PeerID]
 			peersMu.Unlock()
-			if isMainPeer || evt.Peer.Role == protocol.RoleHost || joined.Role == protocol.RoleHost {
+			curMode, _, _, curHubID, _, curRole := snapshotTopology()
+			if isMainPeer || curMode == protocol.TopologyMesh ||
+				(curHubID != 0 && (joined.PeerID == curHubID || evt.Peer.PeerID == curHubID)) ||
+				(curHubID == 0 && (evt.Peer.Role == protocol.RoleHost || curRole == protocol.RoleHost)) {
 				return
 			}
 			sm.HandleShortcutSync(evt)
@@ -1411,7 +1721,6 @@ func (a *Agent) Run(ctx context.Context) error {
 				_ = bind.SendRelayKeepalive()
 			}
 
-			reconcilePeers(rejoined.Peers)
 			if len(rejoined.Members) > 0 {
 				updateRosterMap(rejoined.Members)
 				present := make(map[uint64]bool, len(rejoined.Members))
@@ -1420,6 +1729,16 @@ func (a *Agent) Run(ctx context.Context) error {
 				}
 				sm.PruneMissingPeers(present)
 			}
+			reconcileTopology(protocol.RoomTopologyUpdateEvent{
+				RoomCode:    rejoined.RoomCode,
+				TopologyRev: rejoined.TopologyRev,
+				Mode:        rejoined.Topology,
+				OwnerPeerID: rejoined.OwnerPeerID,
+				HubPeerID:   rejoined.HubPeerID,
+				HubIP:       rejoined.HubIP,
+				Reason:      "reconnected",
+				Peers:       rejoined.Peers,
+			}, true)
 			if a.onRosterChange != nil && len(rejoined.Members) > 0 {
 				a.onRosterChange(rejoined.Members)
 			}
@@ -1508,17 +1827,52 @@ func formatCandidatesLog(cands []string) string {
 	return strings.Join(cands, ", ")
 }
 
-func applyPeer(engine tunnel.Engine, localRole protocol.Role, subnetCIDR string, p protocol.PeerInfo) error {
-	allowed := []string{p.VirtualIP + "/32"}
-	keepalive := 0
-	if localRole == protocol.RoleGuest && p.Role == protocol.RoleHost {
-		// In star topology, Guest routes the entire 10.10.0.0/24 virtual LAN via Host
-		// and initiates persistent keepalives toward the Host hub.
-		if subnetCIDR != "" {
-			allowed = []string{subnetCIDR}
+func applyPeer(
+	engine tunnel.Engine,
+	mode protocol.TopologyMode,
+	hubPeerID uint64,
+	localPeerID uint64,
+	localRole protocol.Role,
+	subnetCIDR string,
+	p protocol.PeerInfo,
+) error {
+	var allowed []string
+	if len(p.AllowedIPs) > 0 {
+		allowed = append([]string(nil), p.AllowedIPs...)
+	} else {
+		allowed = []string{p.VirtualIP + "/32"}
+		if mode != protocol.TopologyMesh {
+			isSpokeToHub := (hubPeerID != 0 && localPeerID != hubPeerID && p.PeerID == hubPeerID) ||
+				(hubPeerID == 0 && localRole == protocol.RoleGuest && p.Role == protocol.RoleHost)
+			if isSpokeToHub && subnetCIDR != "" {
+				allowed = []string{subnetCIDR}
+			}
 		}
-		keepalive = 15
 	}
+
+	keepalive := 0
+	if mode == protocol.TopologyMesh {
+		// Deterministic initiator tie-breaker avoids simultaneous WireGuard handshake
+		// collisions (which stall for RekeyTimeout ~5.3s) when switching rooms to Mesh.
+		if localPeerID < p.PeerID {
+			keepalive = 15
+		}
+	} else {
+		for _, cidr := range allowed {
+			if !strings.HasSuffix(strings.TrimSpace(cidr), "/32") {
+				keepalive = 15
+				break
+			}
+		}
+		if keepalive == 0 {
+			isSpokeToHub := (hubPeerID != 0 && localPeerID != hubPeerID && p.PeerID == hubPeerID) ||
+				(hubPeerID == 0 && localRole == protocol.RoleGuest && p.Role == protocol.RoleHost)
+			if isSpokeToHub {
+				keepalive = 15
+			}
+		}
+	}
+
 	return engine.AddOrUpdatePeer(tunnel.PeerConfig{
 		PeerID:              p.PeerID,
 		VirtualIP:           p.VirtualIP,

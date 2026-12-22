@@ -59,6 +59,10 @@ type LocalAPIStatus struct {
 	AssignedIP     string       `json:"assigned_ip,omitempty"`
 	HostIP         string       `json:"host_ip,omitempty"`
 	PeerID         string       `json:"peer_id,omitempty"`
+	TopologyMode   string       `json:"topology_mode,omitempty"`
+	HubIP          string       `json:"hub_ip,omitempty"`
+	IsOwner        bool         `json:"is_owner"`
+	IsHub          bool         `json:"is_hub"`
 	Game           string       `json:"game,omitempty"`
 	Title          string       `json:"title,omitempty"`
 	GamePort       int          `json:"game_port,omitempty"`
@@ -300,6 +304,10 @@ func (s *localAPIServer) buildStatusSnapshot() LocalAPIStatus {
 		AssignedIP:     st.AssignedIP,
 		HostIP:         st.HostIP,
 		PeerID:         st.PeerID,
+		TopologyMode:   st.TopologyMode,
+		HubIP:          st.HubIP,
+		IsOwner:        st.IsOwner,
+		IsHub:          st.IsHub,
 		Game:           st.Game,
 		Title:          st.Title,
 		GamePort:       st.GamePort,

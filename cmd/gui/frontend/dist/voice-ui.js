@@ -1333,9 +1333,12 @@
       pill.setAttribute('data-voice-peer-dot', String(p.peer_id));
       applyPillAppearance(pill, p.speaking, p.muted, p.deafened, p.local_muted);
 
+      const roomSt = app() ? app().getStatus() : {};
+      const decoupledVoiceHub = !!(roomSt && roomSt.running && roomSt.topology_mode !== 'mesh' &&
+        roomSt.hub_peer_id && roomSt.owner_peer_id && String(roomSt.hub_peer_id) !== String(roomSt.owner_peer_id));
       const nameEl = document.createElement('span');
       nameEl.className = 'voice-active-member-name';
-      nameEl.textContent = (p.player_name || ('Peer ' + p.peer_id)) + (p.is_host ? ' (房主)' : '');
+      nameEl.textContent = (p.player_name || ('Peer ' + p.peer_id)) + (p.is_host ? (decoupledVoiceHub ? ' (语音中心)' : ' (房主)') : '');
       info.appendChild(pill);
       info.appendChild(nameEl);
       row.appendChild(info);
@@ -1389,8 +1392,10 @@
 
       const pill = document.createElement('span');
       const isHostHub = ch.active_hub === 'host';
+      const decoupledRoomHub = inMatchingGameRoom && st.topology_mode !== 'mesh' &&
+        st.hub_peer_id && st.owner_peer_id && String(st.hub_peer_id) !== String(st.owner_peer_id);
       pill.className = isHostHub ? 'voice-badge host-p2p' : 'voice-badge vps-sfu';
-      renderBadgeContent(pill, isHostHub ? 'host_p2p' : 'vps_sfu', isHostHub ? '房主网络' : 'VPS 中转', false);
+      renderBadgeContent(pill, isHostHub ? 'host_p2p' : 'vps_sfu', isHostHub ? (decoupledRoomHub ? '中心网络' : '房主网络') : 'VPS 中转', false);
       head.appendChild(title);
       head.appendChild(pill);
       card.appendChild(head);
@@ -1877,7 +1882,8 @@
     const st = app() ? app().getStatus() : {};
     const hostPolicyWrap = $('voiceRoomPolicyWrap');
     if (hostPolicyWrap) {
-      hostPolicyWrap.hidden = !(st && st.running && st.role === 'host');
+      const isOwner = !!(st && st.running && (typeof st.is_owner === 'boolean' ? st.is_owner : st.role === 'host'));
+      hostPolicyWrap.hidden = !isOwner;
     }
 
     await refreshAudioDeviceList({ requestPermission: true });
@@ -2293,6 +2299,12 @@
     isDraggingVolumeSlider: function () { return !!draggingSliderPeerID; },
     markDeferredMemberRender: function () { deferredMemberRender = true; },
     onRoomStatusChange: function () {
+      const st = app() ? app().getStatus() : {};
+      const hostPolicyWrap = $('voiceRoomPolicyWrap');
+      if (hostPolicyWrap) {
+        const isOwner = !!(st && st.running && (typeof st.is_owner === 'boolean' ? st.is_owner : st.role === 'host'));
+        hostPolicyWrap.hidden = !isOwner;
+      }
       renderVoiceDock();
       renderActiveVoiceMembers(true);
       if (isLobbyStageVisible()) {

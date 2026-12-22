@@ -104,6 +104,14 @@ func UnwrapBroadcastPacket(pkt []byte, localIP net.IP) ([]byte, bool) {
 // UDP IPv4 frame, verifying that the inner packet is non-fragmented UDP, matches the cryptographically
 // authenticated outer source IP, and targets a broadcast or multicast destination.
 func UnwrapBroadcastPacketWithSubnet(pkt []byte, localIP net.IP, subnet *net.IPNet) ([]byte, bool) {
+	return UnwrapBroadcastPacketWithHub(pkt, localIP, firstHostIPv4(subnet), subnet)
+}
+
+// UnwrapBroadcastPacketWithHub unwraps an encapsulated LAN broadcast/multicast frame while
+// enforcing source-IP authenticity against the active Star Hub IP (hubIP).
+// When hubIP is nil (e.g. Mesh topology), only direct broadcasts whose inner source equals
+// the WireGuard-authenticated outer source are accepted.
+func UnwrapBroadcastPacketWithHub(pkt []byte, localIP, hubIP net.IP, subnet *net.IPNet) ([]byte, bool) {
 	if len(pkt) < 20+8+broadcastMagicSize+28 || (pkt[0]>>4) != 4 {
 		return nil, false
 	}
@@ -160,10 +168,10 @@ func UnwrapBroadcastPacketWithSubnet(pkt []byte, localIP net.IP, subnet *net.IPN
 	innerSrc := net.IP(inner[12:16])
 	innerDst := net.IP(inner[16:20])
 	// Prevent WireGuard AllowedIPs spoofing: inner source must match authenticated outer source,
-	// except when the Host Hub (first host IP in subnet) relays a validated Guest-originated
-	// broadcast from another unicast peer inside the same virtual LAN subnet.
+	// except when the active Star Hub relays a validated spoke-originated broadcast from another
+	// unicast peer inside the same virtual LAN subnet.
 	if !innerSrc.Equal(outerSrc) {
-		if !isHostRelayedSubnetBroadcast(outerSrc, innerSrc, localIP, subnet) {
+		if !isHubRelayedSubnetBroadcast(outerSrc, innerSrc, localIP, hubIP, subnet) {
 			return nil, false
 		}
 	}
@@ -176,16 +184,16 @@ func UnwrapBroadcastPacketWithSubnet(pkt []byte, localIP net.IP, subnet *net.IPN
 	return inner, true
 }
 
-func isHostRelayedSubnetBroadcast(outerSrc, innerSrc, localIP net.IP, subnet *net.IPNet) bool {
-	if subnet == nil {
+func isHubRelayedSubnetBroadcast(outerSrc, innerSrc, localIP, hubIP net.IP, subnet *net.IPNet) bool {
+	if subnet == nil || hubIP == nil {
 		return false
 	}
-	hostIP := firstHostIPv4(subnet)
-	if hostIP == nil || !outerSrc.Equal(hostIP) {
+	hub4 := hubIP.To4()
+	if hub4 == nil || !outerSrc.Equal(hub4) {
 		return false
 	}
-	// Host itself never receives a "host-relayed" packet from itself.
-	if localIP != nil && localIP.To4().Equal(hostIP) {
+	// Hub itself never receives a "hub-relayed" packet from itself.
+	if localIP != nil && localIP.To4().Equal(hub4) {
 		return false
 	}
 	inner4 := innerSrc.To4()

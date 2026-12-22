@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -159,5 +161,73 @@ func TestBuildMemberViewsAndPreflight(t *testing.T) {
 	pf := app.Preflight()
 	if pf.Platform == "" || pf.Warnings == nil {
 		t.Fatalf("unexpected preflight status: %+v", pf)
+	}
+}
+
+func TestDynamicTopologyConfigAndMemberViews(t *testing.T) {
+	cfg, err := connectConfig(ConnectRequest{RoomCode: "8848", Role: "host", Topology: "mesh"})
+	if err != nil || cfg.Topology != protocol.TopologyMesh {
+		t.Fatalf("mesh connectConfig = (%+v, %v)", cfg, err)
+	}
+	if _, err := connectConfig(ConnectRequest{RoomCode: "8848", Role: "host", Topology: "ring"}); err == nil {
+		t.Fatal("invalid topology accepted")
+	}
+
+	roster := []protocol.RoomMember{
+		{PeerID: 1, PlayerName: "Alice", Role: protocol.RoleHost, IsOwner: true, IsHub: false, VirtualIP: "10.10.0.1", Online: true},
+		{PeerID: 2, PlayerName: "Bob", Role: protocol.RoleGuest, IsOwner: false, IsHub: true, VirtualIP: "10.10.0.2", Online: true},
+		{PeerID: 3, PlayerName: "Carol", Role: protocol.RoleGuest, IsOwner: false, IsHub: false, VirtualIP: "10.10.0.3", Online: true},
+	}
+
+	// Decoupled Star(Owner=1, Hub=2) viewed by Alice (1):
+	starViews := buildMemberViewsWithTopology(roster, 1, protocol.RoleHost, protocol.TopologyStar, 1, 2, map[uint64]netstack.Candidate{
+		2: {Kind: netstack.PathLAN, RTT: 2 * time.Millisecond},
+	}, nil, nil, nil)
+	if !starViews[0].IsOwner || starViews[0].IsHub {
+		t.Fatalf("expected Alice IsOwner=true IsHub=false, got %+v", starViews[0])
+	}
+	if starViews[1].IsOwner || !starViews[1].IsHub || starViews[1].PathKind != "LAN 直连" {
+		t.Fatalf("expected Bob IsHub=true LAN direct, got %+v", starViews[1])
+	}
+	if starViews[2].PathKind != "经中心转发" || starViews[2].PathTier != "hub" {
+		t.Fatalf("expected Carol path 经中心转发 from non-hub Alice, got %+v", starViews[2])
+	}
+
+	// Full Mesh viewed by Alice (1): no IsHub, Carol shows 协商中 (never 经中心转发/经房主转发).
+	meshViews := buildMemberViewsWithTopology(roster, 1, protocol.RoleHost, protocol.TopologyMesh, 1, 0, nil, nil, nil, nil)
+	if meshViews[1].IsHub || meshViews[2].PathKind != "协商中" {
+		t.Fatalf("unexpected mesh views: %+v", meshViews)
+	}
+
+	// Verify stale roster IsOwner/IsHub flags do NOT create duplicate Owner/Hub badges
+	// when authoritative ownerPeerID/hubPeerID have already moved to Carol (3).
+	switchedViews := buildMemberViewsWithTopology(roster, 1, protocol.RoleGuest, protocol.TopologyStar, 3, 3, nil, nil, nil, nil)
+	if switchedViews[0].IsOwner || switchedViews[1].IsHub || !switchedViews[2].IsOwner || !switchedViews[2].IsHub {
+		t.Fatalf("stale roster flags leaked after topology/owner transition: %+v", switchedViews)
+	}
+
+	// Verify SessionStatus explicitly serializes is_hub:false (never omitted by omitempty).
+	rawStatus, err := json.Marshal(SessionStatus{
+		Running:      true,
+		TopologyMode: "star",
+		IsOwner:      true,
+		IsHub:        false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawStatus), `"is_hub":false`) {
+		t.Fatalf("expected explicit is_hub:false in JSON, got %s", string(rawStatus))
+	}
+
+	app := NewApp()
+	if err := app.SetRoomTopology("ring", ""); err == nil {
+		t.Fatal("expected error for invalid mode")
+	}
+	if err := app.SetRoomTopology("star", "not-a-uint64"); err == nil {
+		t.Fatal("expected error for invalid hubPeerID")
+	}
+	if err := app.TransferRoomOwner("0"); err == nil {
+		t.Fatal("expected error for zero targetPeerID")
 	}
 }

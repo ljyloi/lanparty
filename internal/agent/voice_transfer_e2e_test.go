@@ -209,6 +209,7 @@ func TestE2E_InRoomVoiceJoinHostSFUAndHostOfflineSurvival(t *testing.T) {
 		cfg.PlayerName = name
 		cfg.Game = "Civilization VI"
 		cfg.AdapterName = "voice-" + name
+		cfg.LegacyMode = true
 
 		go func() {
 			a := agent.New(cfg,

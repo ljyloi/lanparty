@@ -109,6 +109,15 @@ func (b *MagicBind) StartPunchWithPlan(ctx context.Context, plan PunchPlan) {
 			}
 		}
 
+		if b.punchSem != nil {
+			select {
+			case b.punchSem <- struct{}{}:
+				defer func() { <-b.punchSem }()
+			case <-punchCtx.Done():
+				return
+			}
+		}
+
 		if !isSymmetric {
 			b.runStandardPunch(punchCtx, plan.PeerID, nil)
 			return

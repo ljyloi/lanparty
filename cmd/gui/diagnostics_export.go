@@ -60,8 +60,10 @@ func (a *App) ExportDiagnostics(serverURL string, clientLogs []string) string {
 	b.WriteString("\n[会话状态]\n")
 	fmt.Fprintf(&b, "信令地址: %s\n", redactDiagnosticText(sanitizeServerURL(serverURL)))
 	if status.Running {
-		fmt.Fprintf(&b, "状态: 运行中 | 角色: %s | 房间: #%s | 虚拟IP: %s | 房主IP: %s | 信令: %s\n",
-			emptyDash(status.Role), emptyDash(status.RoomCode), emptyDash(status.AssignedIP),
+		fmt.Fprintf(&b, "状态: 运行中 | 角色: %s (owner=%t hub=%t) | 拓扑: %s (rev=%d hub_ip=%s) | 房间: #%s | 虚拟IP: %s | 房主IP: %s | 信令: %s\n",
+			emptyDash(status.Role), status.IsOwner, status.IsHub,
+			emptyDash(status.TopologyMode), status.TopologyRev, emptyDash(status.HubIP),
+			emptyDash(status.RoomCode), emptyDash(status.AssignedIP),
 			emptyDash(status.HostIP), emptyDash(status.SignalingState))
 		if status.Message != "" {
 			fmt.Fprintf(&b, "提示: %s\n", redactDiagnosticText(status.Message))

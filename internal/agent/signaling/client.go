@@ -37,11 +37,12 @@ func (e *RejectionError) Error() string {
 
 // EventHandlers receives asynchronous room signaling events pushed by the server.
 type EventHandlers struct {
-	OnPeerSync   func(evt protocol.PeerSyncEvent)
-	OnPeerLeft   func(evt protocol.PeerLeftEvent)
-	OnRoomRoster func(evt protocol.RoomRosterEvent)
-	OnPunchStart func(evt protocol.PunchStartEvent)
-	OnError      func(evt protocol.ErrorPayload)
+	OnPeerSync           func(evt protocol.PeerSyncEvent)
+	OnPeerLeft           func(evt protocol.PeerLeftEvent)
+	OnRoomRoster         func(evt protocol.RoomRosterEvent)
+	OnRoomTopologyUpdate func(evt protocol.RoomTopologyUpdateEvent)
+	OnPunchStart         func(evt protocol.PunchStartEvent)
+	OnError              func(evt protocol.ErrorPayload)
 
 	// On-demand Guest<->Guest shortcut callbacks.
 	OnShortcutSync     func(evt protocol.ShortcutSyncEvent)
@@ -384,6 +385,12 @@ func dispatchEnvelope(env protocol.Envelope, h EventHandlers) {
 				h.OnRoomRoster(evt)
 			}
 		}
+	case protocol.MsgRoomTopologyUpdate:
+		if h.OnRoomTopologyUpdate != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.RoomTopologyUpdateEvent](env); err == nil {
+				h.OnRoomTopologyUpdate(evt)
+			}
+		}
 	case protocol.MsgPunchStart:
 		if h.OnPunchStart != nil {
 			if evt, err := protocol.UnmarshalPayload[protocol.PunchStartEvent](env); err == nil {
@@ -527,6 +534,21 @@ func (c *Client) LeaveRoom() error {
 func (c *Client) UpdateEndpoints(eps protocol.Endpoints) error {
 	return c.send(protocol.MsgEndpointsUpdate, protocol.EndpointsUpdateRequest{
 		Endpoints: eps,
+	})
+}
+
+// SetRoomTopology requests a dynamic room topology change (Star with arbitrary Hub or Full Mesh).
+func (c *Client) SetRoomTopology(mode protocol.TopologyMode, hubPeerID uint64) error {
+	return c.send(protocol.MsgRoomSetTopology, protocol.RoomSetTopologyRequest{
+		Mode:      mode,
+		HubPeerID: hubPeerID,
+	})
+}
+
+// TransferRoomOwner transfers room ownership privileges to another online member.
+func (c *Client) TransferRoomOwner(targetPeerID uint64) error {
+	return c.send(protocol.MsgRoomTransferOwner, protocol.RoomTransferOwnerRequest{
+		TargetPeerID: targetPeerID,
 	})
 }
 

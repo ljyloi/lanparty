@@ -62,6 +62,7 @@ func TestE2E_LegacyAgentBackwardCompatibility(t *testing.T) {
 		cfg.PlayerName = name
 		cfg.AdapterName = "legacy-" + name
 		cfg.DisableDirect = true
+		cfg.LegacyMode = true
 
 		go func() {
 			a := agent.New(cfg,
@@ -615,4 +616,407 @@ func TestE2E_DynamicTopologyRealWireGuardMeshAndStarHubSwitch(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("expected room cleanly reclaimed after last member exited")
+}
+
+// TestE2E_AgentZeroRestartTopologyHotSwitchAndOwnerSurvival drives 3 real *agent.Agent
+// instances (Alice, Bob, Carol) over real wireguard-go + InterceptTUN + MagicBind + Server
+// through zero-restart runtime switches:
+//  1. Initial Star(Owner=Alice, Hub=Alice): unicast TTL=63 via Alice + LAN broadcast via Alice;
+//  2. Hot-switch Star(Alice) -> Star(Bob) (decoupled Owner=Alice, Hub=Bob):
+//     - Alice <-> Carol unicast now routes via Bob (TTL=63, Bob hostL3Forwarded increments),
+//     - Alice LAN broadcast (10.10.0.255) fans out via Bob and unwraps innerSrc=10.10.0.1 at Carol;
+//  3. Hot-switch Star(Bob) -> Full Mesh:
+//     - Alice <-> Carol direct WireGuard (TTL=64, 0 Bob L3 forwards),
+//     - Alice LAN broadcast reaches Bob & Carol directly;
+//  4. Owner Transfer Alice -> Carol (Alice loses admin rights; Carol switches Mesh -> Star(Bob));
+//  5. Hub Bob exits -> Room survives, Carol becomes Hub, Alice <-> Carol keep flowing;
+//  6. Owner Carol exits -> Room survives, Alice auto-promoted Owner+Hub;
+//  7. Last member Alice exits -> Room auto-reclaimed.
+func TestE2E_AgentZeroRestartTopologyHotSwitchAndOwnerSurvival(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+
+	srvCfg := server.DefaultConfig()
+	srvCfg.HTTPAddr = "127.0.0.1:0"
+	srvCfg.UDPAddr = "127.0.0.1:0"
+	srvCfg.GroupSecret = "stage2-agent-e2e"
+	srvCfg.ReconnectGrace = 100 * time.Millisecond
+
+	srv := server.New(srvCfg)
+	httpAddr, _, _, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	wsURL := (&url.URL{Scheme: "ws", Host: httpAddr, Path: "/ws"}).String()
+
+	type liveAgentNode struct {
+		name     string
+		tun      *tunnel.MemoryTUN
+		joined   protocol.RoomJoinedResponse
+		sig      *signaling.Client
+		bind     *netstack.MagicBind
+		wgEng    *tunnel.WireGuardEngine
+		topoCh   chan protocol.RoomTopologyUpdateEvent
+		sigErrCh chan protocol.ErrorPayload
+		closedCh chan string
+		errCh    chan error
+		stop     context.CancelFunc
+	}
+
+	startAgent := func(name string, role protocol.Role) *liveAgentNode {
+		mem := tunnel.NewMemoryTUN("s2-"+name, 1280)
+		t.Cleanup(func() { _ = mem.Close() })
+		nodeCtx, nodeCancel := context.WithCancel(ctx)
+		t.Cleanup(nodeCancel)
+
+		readyCh := make(chan protocol.RoomJoinedResponse, 1)
+		sigCh := make(chan *signaling.Client, 2)
+		bindCh := make(chan *netstack.MagicBind, 1)
+		engCh := make(chan tunnel.Engine, 1)
+		topoCh := make(chan protocol.RoomTopologyUpdateEvent, 16)
+		sigErrCh := make(chan protocol.ErrorPayload, 8)
+		closedCh := make(chan string, 2)
+		errCh := make(chan error, 1)
+
+		cfg := agent.DefaultConfig()
+		cfg.ServerURL = wsURL
+		cfg.GroupSecret = srvCfg.GroupSecret
+		cfg.RoomCode = "stage2-hot"
+		cfg.Role = role
+		cfg.PlayerName = name
+		cfg.AdapterName = "s2-" + name
+		cfg.DisableDirect = true
+
+		go func() {
+			a := agent.New(cfg,
+				agent.WithCustomTUN(mem),
+				agent.WithOnReady(func(r protocol.RoomJoinedResponse) { readyCh <- r }),
+				agent.WithBindObserver(func(b *netstack.MagicBind) {
+					select {
+					case bindCh <- b:
+					default:
+					}
+				}),
+				agent.WithSignalingObserver(func(c *signaling.Client) {
+					select {
+					case sigCh <- c:
+					default:
+					}
+				}),
+				agent.WithEngineObserver(func(e tunnel.Engine) {
+					select {
+					case engCh <- e:
+					default:
+					}
+				}),
+				agent.WithOnTopologyChange(func(ev protocol.RoomTopologyUpdateEvent) {
+					select {
+					case topoCh <- ev:
+					default:
+					}
+				}),
+				agent.WithOnSignalingError(func(ep protocol.ErrorPayload) {
+					select {
+					case sigErrCh <- ep:
+					default:
+					}
+				}),
+				agent.WithOnRoomClosed(func(rc string) {
+					select {
+					case closedCh <- rc:
+					default:
+					}
+				}),
+			)
+			errCh <- a.Run(nodeCtx)
+		}()
+
+		var joined protocol.RoomJoinedResponse
+		select {
+		case joined = <-readyCh:
+		case err := <-errCh:
+			t.Fatalf("%s exited early: %v", name, err)
+		case <-ctx.Done():
+			t.Fatalf("timeout waiting for %s ready", name)
+		}
+		var sig *signaling.Client
+		select {
+		case sig = <-sigCh:
+		case <-ctx.Done():
+			t.Fatalf("timeout waiting for %s signaling client", name)
+		}
+		var bind *netstack.MagicBind
+		select {
+		case bind = <-bindCh:
+		case <-ctx.Done():
+			t.Fatalf("timeout waiting for %s bind", name)
+		}
+		var wgEng *tunnel.WireGuardEngine
+		select {
+		case e := <-engCh:
+			wgEng, _ = e.(*tunnel.WireGuardEngine)
+		case <-ctx.Done():
+			t.Fatalf("timeout waiting for %s engine", name)
+		}
+		if wgEng == nil {
+			t.Fatalf("%s expected *tunnel.WireGuardEngine", name)
+		}
+		return &liveAgentNode{
+			name:     name,
+			tun:      mem,
+			joined:   joined,
+			sig:      sig,
+			bind:     bind,
+			wgEng:    wgEng,
+			topoCh:   topoCh,
+			sigErrCh: sigErrCh,
+			closedCh: closedCh,
+			errCh:    errCh,
+			stop:     nodeCancel,
+		}
+	}
+
+	waitRev := func(n *liveAgentNode, wantRev uint64) protocol.RoomTopologyUpdateEvent {
+		t.Helper()
+		for {
+			select {
+			case ev := <-n.topoCh:
+				if ev.TopologyRev >= wantRev {
+					return ev
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s timed out waiting for TopologyRev >= %d", n.name, wantRev)
+			}
+		}
+	}
+
+	verifyUnicast := func(src, dst *liveAgentNode, wantTTL byte, label string) {
+		t.Helper()
+		payload := []byte(fmt.Sprintf("%s:%s->%s", label, src.joined.AssignedIP, dst.joined.AssignedIP))
+		pkt := buildIPv4UDPPacket(src.joined.AssignedIP, dst.joined.AssignedIP, 53000, 62901, payload)
+
+		stopSend := make(chan struct{})
+		go func() {
+			ticker := time.NewTicker(80 * time.Millisecond)
+			defer ticker.Stop()
+			_ = src.tun.InjectOutbound(pkt)
+			for {
+				select {
+				case <-stopSend:
+					return
+				case <-ticker.C:
+					_ = src.tun.InjectOutbound(pkt)
+				}
+			}
+		}()
+		defer close(stopSend)
+
+		rCtx, rCancel := context.WithTimeout(ctx, 12*time.Second)
+		defer rCancel()
+		for {
+			got, err := dst.tun.ReadInbound(rCtx)
+			if err != nil {
+				t.Fatalf("[%s] %s->%s unicast failed: %v", label, src.name, dst.name, err)
+			}
+			if len(got) >= 28 && bytes.Equal(got[12:16], pkt[12:16]) && bytes.Equal(got[16:20], pkt[16:20]) && bytes.Equal(got[28:], payload) {
+				if got[8] != wantTTL {
+					t.Fatalf("[%s] %s->%s TTL=%d, want %d", label, src.name, dst.name, got[8], wantTTL)
+				}
+				return
+			}
+		}
+	}
+
+	verifyBroadcast := func(src *liveAgentNode, dsts []*liveAgentNode, label string) {
+		t.Helper()
+		payload := []byte("bcast-" + label)
+		pkt := buildIPv4UDPPacket(src.joined.AssignedIP, "10.10.0.255", 54000, 62902, payload)
+
+		stopSend := make(chan struct{})
+		go func() {
+			ticker := time.NewTicker(90 * time.Millisecond)
+			defer ticker.Stop()
+			_ = src.tun.InjectOutbound(pkt)
+			for {
+				select {
+				case <-stopSend:
+					return
+				case <-ticker.C:
+					_ = src.tun.InjectOutbound(pkt)
+				}
+			}
+		}()
+		defer close(stopSend)
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, len(dsts))
+		for _, dst := range dsts {
+			d := dst
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rCtx, rCancel := context.WithTimeout(ctx, 12*time.Second)
+				defer rCancel()
+				for {
+					got, err := d.tun.ReadInbound(rCtx)
+					if err != nil {
+						errCh <- fmt.Errorf("[%s] %s->%s broadcast failed: %v", label, src.name, d.name, err)
+						return
+					}
+					if len(got) >= 28 && bytes.Equal(got[12:16], pkt[12:16]) && bytes.Equal(got[28:], payload) {
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// 1. Initial Star(Owner=Alice, Hub=Alice)
+	alice := startAgent("Alice", protocol.RoleHost)
+	bob := startAgent("Bob", protocol.RoleGuest)
+	carol := startAgent("Carol", protocol.RoleGuest)
+	time.Sleep(150 * time.Millisecond)
+
+	verifyUnicast(bob, carol, 63, "star-alice-bc")
+	verifyBroadcast(bob, []*liveAgentNode{alice, carol}, "star-alice-bcast")
+
+	// 2. Hot-switch Star(Alice) -> Star(Bob) (decoupled Owner=Alice, Hub=Bob)
+	if err := alice.sig.SetRoomTopology(protocol.TopologyStar, bob.joined.PeerID); err != nil {
+		t.Fatalf("SetRoomTopology Star(Bob): %v", err)
+	}
+	for _, n := range []*liveAgentNode{alice, bob, carol} {
+		ev := waitRev(n, 2)
+		if ev.Mode != protocol.TopologyStar || ev.OwnerPeerID != alice.joined.PeerID || ev.HubPeerID != bob.joined.PeerID {
+			t.Fatalf("%s unexpected rev 2 topology: %+v", n.name, ev)
+		}
+	}
+	// Let the deterministic PersistentKeepalive=15 initiator complete its 1-RTT loopback handshake
+	// before reverse-direction test traffic triggers a simultaneous WireGuard handshake collision.
+	time.Sleep(150 * time.Millisecond)
+	_, _, bobFwdBefore := bob.wgEng.InterceptStats()
+	verifyUnicast(alice, carol, 63, "star-bob-ac")
+	verifyUnicast(carol, alice, 63, "star-bob-ca")
+	_, _, bobFwdAfterStar := bob.wgEng.InterceptStats()
+	if bobFwdAfterStar <= bobFwdBefore {
+		t.Fatalf("expected Bob L3 forward count to increase after becoming Hub, before=%d after=%d", bobFwdBefore, bobFwdAfterStar)
+	}
+	// Verify LAN broadcast from non-Hub Alice fans out via Hub Bob and unwraps innerSrc=10.10.0.1 at Carol!
+	verifyBroadcast(alice, []*liveAgentNode{bob, carol}, "star-bob-bcast")
+
+	// 3. Hot-switch Star(Bob) -> Full Mesh (wait past 400ms server cooldown)
+	time.Sleep(450 * time.Millisecond)
+	if err := alice.sig.SetRoomTopology(protocol.TopologyMesh, 0); err != nil {
+		t.Fatalf("SetRoomTopology Mesh: %v", err)
+	}
+	for _, n := range []*liveAgentNode{alice, bob, carol} {
+		ev := waitRev(n, 3)
+		if ev.Mode != protocol.TopologyMesh || ev.HubPeerID != 0 {
+			t.Fatalf("%s unexpected rev 3 topology: %+v", n.name, ev)
+		}
+	}
+	time.Sleep(150 * time.Millisecond)
+	_, _, bobFwdBeforeMesh := bob.wgEng.InterceptStats()
+	verifyUnicast(alice, carol, 64, "mesh-ac")
+	verifyUnicast(carol, alice, 64, "mesh-ca")
+	_, _, bobFwdAfterMesh := bob.wgEng.InterceptStats()
+	if bobFwdAfterMesh != bobFwdBeforeMesh {
+		t.Fatalf("expected 0 Bob L3 forwards in Mesh mode, got delta=%d", bobFwdAfterMesh-bobFwdBeforeMesh)
+	}
+	verifyBroadcast(alice, []*liveAgentNode{bob, carol}, "mesh-bcast")
+
+	// 4. Owner Transfer Alice -> Carol (Alice loses admin rights; Carol switches Mesh -> Star(Bob))
+	if err := alice.sig.TransferRoomOwner(carol.joined.PeerID); err != nil {
+		t.Fatalf("TransferRoomOwner Alice->Carol: %v", err)
+	}
+	for _, n := range []*liveAgentNode{alice, bob, carol} {
+		ev := waitRev(n, 4)
+		if ev.OwnerPeerID != carol.joined.PeerID {
+			t.Fatalf("%s expected Owner=Carol after transfer, got %+v", n.name, ev)
+		}
+	}
+	// Verify former owner Alice is now forbidden from changing topology.
+	_ = alice.sig.SetRoomTopology(protocol.TopologyStar, alice.joined.PeerID)
+	select {
+	case ep := <-alice.sigErrCh:
+		if ep.Code != "forbidden" {
+			t.Fatalf("expected forbidden for former owner Alice, got %+v", ep)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timeout waiting for forbidden error on former owner Alice")
+	}
+
+	time.Sleep(450 * time.Millisecond)
+	if err := carol.sig.SetRoomTopology(protocol.TopologyStar, bob.joined.PeerID); err != nil {
+		t.Fatalf("new owner Carol SetRoomTopology Star(Bob): %v", err)
+	}
+	for _, n := range []*liveAgentNode{alice, bob, carol} {
+		ev := waitRev(n, 5)
+		if ev.Mode != protocol.TopologyStar || ev.HubPeerID != bob.joined.PeerID {
+			t.Fatalf("%s unexpected rev 5 topology: %+v", n.name, ev)
+		}
+	}
+	time.Sleep(150 * time.Millisecond)
+	verifyUnicast(alice, carol, 63, "carol-star-bob-ac")
+
+	// 5. Hub Bob exits -> Room survives! Server auto-elects Carol as Hub, Alice <-> Carol keep flowing!
+	bob.stop()
+	select {
+	case <-bob.errCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timeout waiting for Bob exit")
+	}
+	for _, n := range []*liveAgentNode{alice, carol} {
+		ev := waitRev(n, 6)
+		if ev.HubPeerID != carol.joined.PeerID || ev.OwnerPeerID != carol.joined.PeerID {
+			t.Fatalf("%s expected Hub=Carol Owner=Carol after Bob exited, got %+v", n.name, ev)
+		}
+	}
+	time.Sleep(150 * time.Millisecond)
+	verifyUnicast(alice, carol, 64, "post-hub-exit-ac")
+	verifyUnicast(carol, alice, 64, "post-hub-exit-ca")
+
+	// 6. Owner Carol exits -> Room STILL survives! Alice auto-promoted to Owner+Hub!
+	carol.stop()
+	select {
+	case <-carol.errCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timeout waiting for Carol exit")
+	}
+	evAlice := waitRev(alice, 7)
+	if evAlice.OwnerPeerID != alice.joined.PeerID || evAlice.HubPeerID != alice.joined.PeerID {
+		t.Fatalf("expected Alice promoted to Owner+Hub after Carol exited, got %+v", evAlice)
+	}
+	select {
+	case rc := <-alice.closedCh:
+		t.Fatalf("Alice should NOT have received onRoomClosed while surviving: %q", rc)
+	default:
+	}
+
+	// 7. Last member Alice exits -> Room auto-reclaimed!
+	alice.stop()
+	select {
+	case <-alice.errCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timeout waiting for Alice exit")
+	}
+	browser, err := signaling.Dial(ctx, wsURL)
+	if err != nil {
+		t.Fatalf("dial browser: %v", err)
+	}
+	defer browser.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if rooms, err := browser.ListRooms(ctx, srvCfg.GroupSecret); err == nil && len(rooms) == 0 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("expected room auto-reclaimed after last member Alice exited")
 }
