@@ -1251,10 +1251,13 @@ func (a *Agent) Run(ctx context.Context) error {
 			return
 		}
 
-		// Local node is no longer the Voice Hub: close any running local HostSFU cleanly.
+		// Local node is no longer the Voice Hub: close any running local HostSFU cleanly
+		// and clear cached member allowlist so a future re-promotion starts from fresh roster state.
 		hostSFUMu.Lock()
 		oldSFU := hostSFU
 		hostSFU = nil
+		hostSFUMembers = nil
+		hasHostSFUMembers = false
 		lastHostSFUReport = time.Time{}
 		reannouncePending = false
 		hostSFUMu.Unlock()
@@ -1725,6 +1728,9 @@ func (a *Agent) Run(ctx context.Context) error {
 					present[m.PeerID] = true
 				}
 				sm.PruneMissingPeers(present)
+				if a.onRosterChange != nil {
+					a.onRosterChange(rejoined.Members)
+				}
 			}
 			reconcileTopology(protocol.RoomTopologyUpdateEvent{
 				RoomCode:    rejoined.RoomCode,
@@ -1736,9 +1742,6 @@ func (a *Agent) Run(ctx context.Context) error {
 				Reason:      "reconnected",
 				Peers:       rejoined.Peers,
 			}, true)
-			if a.onRosterChange != nil && len(rejoined.Members) > 0 {
-				a.onRosterChange(rejoined.Members)
-			}
 			if a.onSignalingState != nil {
 				a.onSignalingState(SignalingState{
 					Connected: true,

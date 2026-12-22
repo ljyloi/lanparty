@@ -346,6 +346,18 @@ func startSessionWithOptions(configJSON string, cb Callback, customTUN tun.Devic
 			s.mu.Unlock()
 			s.emitSnapshotEvent("topology", "")
 		}),
+		agent.WithOnSignalingError(func(ep protocol.ErrorPayload) {
+			msg := strings.TrimSpace(ep.Message)
+			if ep.Code == "upgrade_required" {
+				msg = "房间内存在旧版本客户端，需全员升级后才能切换拓扑或转让房主"
+			} else if msg == "" {
+				msg = ep.Code
+			}
+			if msg != "" {
+				s.emitLog("err", msg)
+				s.emitSnapshotEvent("error", msg)
+			}
+		}),
 		agent.WithOnRosterChange(func(members []protocol.RoomMember) {
 			s.mu.Lock()
 			s.roster = append([]protocol.RoomMember(nil), members...)

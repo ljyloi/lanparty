@@ -719,6 +719,11 @@ func (m *Manager) watchResponderProbe(ctx context.Context, peerID, gen uint64, p
 // direct path on MagicBind, and if so mounts the /32 WireGuard peer.
 // Returns (directActive, pathKind, doneWaiting).
 func (m *Manager) tryCompleteProbe(peerID, gen uint64) (bool, netstack.PathKind, bool) {
+	if !m.allowShortcut(peerID) {
+		m.abortProbeIfUnmounted(peerID, gen, false)
+		return false, netstack.PathUnknown, true
+	}
+
 	m.mu.Lock()
 	entry, ok := m.entries[peerID]
 	if !ok || entry.gen != gen || entry.tornDown || m.closed {

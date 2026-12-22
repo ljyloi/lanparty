@@ -1125,10 +1125,22 @@ func (a *App) StartAgent(req ConnectRequest) error {
 			a.status.IsHub = mode == protocol.TopologyStar && hubID != 0 && hubID == a.localPeerID
 			ownerIP := ""
 			if ownerID != 0 {
-				for _, m := range a.roster {
-					if m.PeerID == ownerID && m.VirtualIP != "" {
-						ownerIP = m.VirtualIP
-						break
+				if ownerID == a.localPeerID && a.status.AssignedIP != "" {
+					ownerIP = a.status.AssignedIP
+				} else {
+					for _, m := range a.roster {
+						if m.PeerID == ownerID && m.VirtualIP != "" {
+							ownerIP = m.VirtualIP
+							break
+						}
+					}
+					if ownerIP == "" {
+						for _, p := range evt.Peers {
+							if p.PeerID == ownerID && p.VirtualIP != "" {
+								ownerIP = p.VirtualIP
+								break
+							}
+						}
 					}
 				}
 			}
@@ -1137,6 +1149,7 @@ func (a *App) StartAgent(req ConnectRequest) error {
 			} else if hostIP := hostIPFromRoster(a.roster, a.localRole, a.status.AssignedIP); hostIP != "" {
 				a.status.HostIP = hostIP
 			}
+			isLiveOwner, isLiveVoiceHub := a.localVoiceRolesLocked()
 			status := a.status
 			topoEvt := TopologyEvent{
 				RoomCode:    evt.RoomCode,
@@ -1148,6 +1161,15 @@ func (a *App) StartAgent(req ConnectRequest) error {
 				Reason:      evt.Reason,
 			}
 			a.mu.Unlock()
+			if isLiveOwner || isLiveVoiceHub {
+				a.voice.mu.Lock()
+				eng := a.voice.engine
+				inRoom := a.voice.inGameRoom
+				a.voice.mu.Unlock()
+				if inRoom && eng != nil {
+					eng.SetSuppressHostRecovery(false)
+				}
+			}
 			a.emit("agent:state", status)
 			a.emit("topology:update", topoEvt)
 			a.emit("agent:members", a.Members())
@@ -1155,10 +1177,41 @@ func (a *App) StartAgent(req ConnectRequest) error {
 		agent.WithOnRosterChange(func(members []protocol.RoomMember) {
 			a.mu.Lock()
 			a.roster = append([]protocol.RoomMember(nil), members...)
-			if hostIP := hostIPFromRoster(members, a.localRole, a.status.AssignedIP); hostIP != "" {
+			prevHostIP := a.status.HostIP
+			prevHubIP := a.status.HubIP
+			ownerIP := ""
+			if a.ownerPeerID != 0 {
+				if a.ownerPeerID == a.localPeerID && a.status.AssignedIP != "" {
+					ownerIP = a.status.AssignedIP
+				} else {
+					for _, m := range members {
+						if m.PeerID == a.ownerPeerID && m.VirtualIP != "" {
+							ownerIP = m.VirtualIP
+							break
+						}
+					}
+				}
+			}
+			if ownerIP != "" {
+				a.status.HostIP = ownerIP
+			} else if hostIP := hostIPFromRoster(members, a.localRole, a.status.AssignedIP); hostIP != "" {
 				a.status.HostIP = hostIP
 			}
+			if a.topologyMode == protocol.TopologyStar && a.hubPeerID != 0 && a.status.HubIP == "" {
+				for _, m := range members {
+					if m.PeerID == a.hubPeerID && m.VirtualIP != "" {
+						a.hubIP = m.VirtualIP
+						a.status.HubIP = m.VirtualIP
+						break
+					}
+				}
+			}
+			stateChanged := a.status.HostIP != prevHostIP || a.status.HubIP != prevHubIP
+			status := a.status
 			a.mu.Unlock()
+			if stateChanged {
+				a.emit("agent:state", status)
+			}
 			a.emit("agent:members", a.Members())
 		}),
 		agent.WithOnPathChange(func(evt netstack.PathChangeEvent) {

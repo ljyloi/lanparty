@@ -1341,13 +1341,9 @@ func (m *Manager) runReceiveTransfer(transferID, baseURL, token string) {
 				if active, _ := m.cfg.Shortcut.IsDirectActive(remotePeerID); active {
 					return
 				}
-				// Direct shortcut dropped mid-transfer -> clear shortcutActiveFlag so future
-				// onTouch calls keep tracking PeerLookup (e.g. Host falling back to VPS Relay).
-				_, fbPathKind, hasPeer := m.lookupPeer(remotePeerID)
-				fallbackRoute := RouteHostForward
-				if hasPeer && fbPathKind == netstack.PathRelay {
-					fallbackRoute = RouteVPSRelay
-				}
+				// Direct shortcut dropped mid-transfer (either path drop or topology hot-switch to Mesh/Hub)
+				// -> clear shortcutActiveFlag and re-resolve live route so Mesh/Hub direct peers stay full-speed.
+				fallbackRoute, fbPolicy, _ := m.resolveLiveRoute(remotePeerID, gp)
 				var (
 					changed  bool
 					newRoute RouteKind
@@ -1357,7 +1353,6 @@ func (m *Manager) runReceiveTransfer(transferID, baseURL, token string) {
 				routeMu.Lock()
 				shortcutActiveFlag = false
 				if currentRoute == RouteShortcutDirect {
-					fbPolicy := PolicyForRoute(fallbackRoute, gp)
 					currentRoute = fallbackRoute
 					currentBadge = fbPolicy.FullBadge
 					currentWarn = fbPolicy.Warning

@@ -507,7 +507,7 @@ async function transferRoomOwnerTo(peerID, playerName) {
   if (!ok) return;
   try {
     await backend().TransferRoomOwner(String(peerID));
-    toast('已将房主权限转让给 ' + (playerName || '指定成员'), true);
+    toast('已发送房主转让请求给 ' + (playerName || '指定成员'), true);
   } catch (err) {
     toast(errorText(err));
   }
@@ -3119,8 +3119,17 @@ function init() {
     if (window.LPTransferUI && typeof window.LPTransferUI.onRoomStatusChange === 'function') {
       window.LPTransferUI.onRoomStatusChange(st);
     }
+    if (window.LPStreamUI && typeof window.LPStreamUI.onRoomStatusChange === 'function') {
+      window.LPStreamUI.onRoomStatusChange(st);
+    }
   });
   window.runtime.EventsOn('agent:members', renderMembers);
+  window.runtime.EventsOn('agent:error', function (evt) {
+    if (!evt || !evt.message) return;
+    toast(evt.message, false);
+    topologySwitchPending = false;
+    renderTopologyControls();
+  });
   window.runtime.EventsOn('topology:update', function (evt) {
     if (!evt) return;
     if (evt.reason === 'reconnected') {

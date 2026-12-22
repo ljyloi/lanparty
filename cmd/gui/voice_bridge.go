@@ -659,7 +659,10 @@ func (a *App) joinInRoomVoice(
 		}
 		return voice.TelemetrySnapshot{}, err
 	}
-	if localRole != protocol.RoleHost && settings.RoutePreference == "force_vps" {
+	a.mu.Lock()
+	initOwner, initVoiceHub := a.localVoiceRolesLocked()
+	a.mu.Unlock()
+	if !initOwner && !initVoiceHub && settings.RoutePreference == "force_vps" {
 		eng.SetSuppressHostRecovery(true)
 	}
 	eng.SetChannelInfo(channelID, title)
@@ -755,9 +758,14 @@ func (a *App) joinInRoomVoice(
 
 	select {
 	case <-joinRespCh:
-		// If a non-host guest explicitly prefers VPS relay, keep the server's degraded hint refreshed
-		// before its 30s TTL expires so the room does not silently revert back to Host SFU.
-		if localRole != protocol.RoleHost {
+		// If a non-owner / non-voice-hub member explicitly prefers VPS relay, keep the server's
+		// degraded hint refreshed before its 30s TTL expires. Launch the ticker unconditionally so
+		// an Owner later demoted via TransferRoomOwner also keeps force_vps alive, while live role
+		// checks prevent an active Owner or decoupled Star Voice Hub from flapping HostSFU.
+		a.mu.Lock()
+		curOwner, curVoiceHub := a.localVoiceRolesLocked()
+		a.mu.Unlock()
+		if !curOwner && !curVoiceHub {
 			a.voice.mu.Lock()
 			wantVPS := a.voice.settings.RoutePreference == "force_vps"
 			a.voice.mu.Unlock()
@@ -767,36 +775,34 @@ func (a *App) joinInRoomVoice(
 					Degraded:  true,
 				})
 			}
-			go func() {
-				ticker := time.NewTicker(15 * time.Second)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-runCtx.Done():
-						return
-					case <-ticker.C:
-						a.voice.mu.Lock()
-						keep := a.voice.sessionGen == myGen && a.voice.engine == eng && a.voice.inGameRoom && a.voice.settings.RoutePreference == "force_vps"
-						a.voice.mu.Unlock()
-						if !keep {
-							continue
-						}
-						a.mu.Lock()
-						sig := a.agentSig
-						isLiveOwner := (a.ownerPeerID != 0 && a.ownerPeerID == a.localPeerID) || (a.ownerPeerID == 0 && a.localRole == protocol.RoleHost)
-						isLiveVoiceHub := (a.topologyMode == protocol.TopologyStar && a.hubPeerID != 0 && a.hubPeerID == a.localPeerID) ||
-							((a.topologyMode != protocol.TopologyStar || a.hubPeerID == 0) && isLiveOwner)
-						a.mu.Unlock()
-						if sig != nil && !isLiveOwner && !isLiveVoiceHub {
-							_ = sig.Send(protocol.MsgVoiceHostStatus, protocol.VoiceHostStatusReport{
-								ChannelID: channelID,
-								Degraded:  true,
-							})
-						}
+		}
+		go func() {
+			ticker := time.NewTicker(15 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case <-ticker.C:
+					a.voice.mu.Lock()
+					keep := a.voice.sessionGen == myGen && a.voice.engine == eng && a.voice.inGameRoom && a.voice.settings.RoutePreference == "force_vps"
+					a.voice.mu.Unlock()
+					if !keep {
+						continue
+					}
+					a.mu.Lock()
+					sig := a.agentSig
+					isLiveOwner, isLiveVoiceHub := a.localVoiceRolesLocked()
+					a.mu.Unlock()
+					if sig != nil && !isLiveOwner && !isLiveVoiceHub {
+						_ = sig.Send(protocol.MsgVoiceHostStatus, protocol.VoiceHostStatusReport{
+							ChannelID: channelID,
+							Degraded:  true,
+						})
 					}
 				}
-			}()
-		}
+			}
+		}()
 		return eng.Snapshot(), nil
 	case joinErr := <-joinErrCh:
 		clearWaiters()
@@ -1221,7 +1227,22 @@ func (a *App) handleRoomVoiceJoined(resp protocol.VoiceJoinedResponse) {
 	}
 }
 
-// handleRoomSignalingError unblocks any pending in-room voice_join waiter with the server error.
+// localVoiceRolesLocked returns whether the local peer is the current Room Owner and/or the active
+// Voice Hub (Star Hub in Star mode, or Room Owner in Mesh mode). Caller must hold a.mu.
+func (a *App) localVoiceRolesLocked() (isOwner, isVoiceHub bool) {
+	isOwner = (a.ownerPeerID != 0 && a.ownerPeerID == a.localPeerID) ||
+		(a.ownerPeerID == 0 && a.localRole == protocol.RoleHost)
+	if a.topologyMode == protocol.TopologyStar && a.hubPeerID != 0 {
+		isVoiceHub = a.hubPeerID == a.localPeerID
+	} else {
+		isVoiceHub = isOwner
+	}
+	return isOwner, isVoiceHub
+}
+
+// handleRoomSignalingError unblocks any pending in-room voice_join waiter with the server error,
+// or surfaces asynchronous room-level signaling rejections (such as upgrade_required on topology
+// switch or owner transfer) to the GUI log and error toast.
 func (a *App) handleRoomSignalingError(ep protocol.ErrorPayload) {
 	a.voice.mu.Lock()
 	errCh := a.voice.joinErrCh
@@ -1232,17 +1253,28 @@ func (a *App) handleRoomSignalingError(ep protocol.ErrorPayload) {
 	}
 	a.voice.mu.Unlock()
 
+	msg := strings.TrimSpace(ep.Message)
+	if ep.Code == "upgrade_required" {
+		msg = "房间内存在旧版本客户端，需全员升级后才能切换拓扑或转让房主"
+	} else if msg == "" {
+		msg = ep.Code
+	} else if ep.Code != "" && errCh != nil {
+		msg = fmt.Sprintf("%s (%s)", msg, ep.Code)
+	}
+
 	if errCh != nil {
-		msg := strings.TrimSpace(ep.Message)
-		if msg == "" {
-			msg = ep.Code
-		} else if ep.Code != "" {
-			msg = fmt.Sprintf("%s (%s)", msg, ep.Code)
-		}
 		select {
 		case errCh <- errors.New(msg):
 		default:
 		}
+		return
+	}
+	if msg != "" {
+		a.emit("agent:log", LogEvent{Tag: "err", Message: msg})
+		a.emit("agent:error", map[string]string{
+			"code":    ep.Code,
+			"message": msg,
+		})
 	}
 }
 
@@ -1640,12 +1672,13 @@ func (a *App) SetVoiceRoutePreference(pref string, applyRoomPolicy bool) voice.T
 	if inRoom && chanID != "" {
 		a.mu.Lock()
 		sig := a.agentSig
-		isHost := a.localRole == protocol.RoleHost
+		isOwner, isVoiceHub := a.localVoiceRolesLocked()
 		a.mu.Unlock()
 
-		if isHost {
+		if isOwner {
 			if applyRoomPolicy {
 				if eng != nil {
+					eng.SetSuppressHostRecovery(false)
 					synced := s
 					synced.RoutePreference = "auto"
 					eng.SetSettings(synced)
@@ -1657,9 +1690,10 @@ func (a *App) SetVoiceRoutePreference(pref string, applyRoomPolicy bool) voice.T
 					})
 				}
 			} else {
-				// Respect unchecked applyRoomPolicy while keeping the host engine aligned with the
+				// Respect unchecked applyRoomPolicy while keeping the owner engine aligned with the
 				// server's room route to prevent host/guest split-brain.
 				if eng != nil {
+					eng.SetSuppressHostRecovery(false)
 					synced := s
 					synced.RoutePreference = "auto"
 					eng.SetSettings(synced)
@@ -1669,8 +1703,21 @@ func (a *App) SetVoiceRoutePreference(pref string, applyRoomPolicy bool) voice.T
 					Message: "未勾选同步全房策略，当前房间语音继续遵循房间统一路由（避免成员分流）",
 				})
 			}
+		} else if isVoiceHub {
+			// Active decoupled Star Voice Hub cannot unilaterally degrade its own HostSFU via
+			// guest degraded reports (which would trigger a 10s HostSFU re-announce flap loop).
+			if eng != nil {
+				eng.SetSuppressHostRecovery(false)
+				synced := s
+				synced.RoutePreference = "auto"
+				eng.SetSettings(synced)
+			}
+			a.emit("agent:log", LogEvent{
+				Tag:     "voice",
+				Message: "当前本机担任房间语音转发中心；如需全房强制走 VPS 中转，请由房主在语音设置中开启同步策略",
+			})
 		} else {
-			// Keep non-host engine synced to server's room route (never split-brain locally),
+			// Keep regular guest engine synced to server's room route (never split-brain locally),
 			// suppress automatic recovery to Host SFU while force_vps is desired, and notify server.
 			if eng != nil {
 				eng.SetSuppressHostRecovery(pref == "force_vps")
