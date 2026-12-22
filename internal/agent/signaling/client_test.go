@@ -79,6 +79,8 @@ func TestClientListRooms(t *testing.T) {
 		Game:        "Minecraft",
 		Title:       "Survival",
 		HostName:    "Alice",
+		HubName:     "Alice",
+		Topology:    protocol.TopologyStar,
 		GamePort:    25565,
 		PlayerCount: 1,
 		MaxPlayers:  server.DefaultMaxPlayers,

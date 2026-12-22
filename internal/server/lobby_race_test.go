@@ -78,17 +78,25 @@ func TestRoomReuseNotAffectedByOldRoomTeardown(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	relay.RegisterSession("8848", hostA.PeerID, hostA.RelayToken)
-	relay.RegisterSession("8848", guestB.PeerID, guestB.RelayToken)
+	relay.RegisterSessionInRoom("8848", hostA.RoomID, hostA.PeerID, hostA.RelayToken)
+	relay.RegisterSessionInRoom("8848", guestB.RoomID, guestB.PeerID, guestB.RelayToken)
 	clA := &wsClient{roomCode: "8848", roomID: hostA.RoomID, connID: hostA.ConnID, peerID: hostA.PeerID}
 	clB := &wsClient{roomCode: "8848", roomID: guestB.RoomID, connID: guestB.ConnID, peerID: guestB.PeerID}
 	hub.register("8848", hostA.RoomID, hostA.PeerID, protocol.RoleHost, clA)
 	hub.register("8848", guestB.RoomID, guestB.PeerID, protocol.RoleGuest, clB)
 
-	// Host A leaves Room #1 in Lobby.
-	leftA, evicted1, roomClosed := lobby.LeaveForConn("8848", hostA.PeerID, hostA.ConnID)
-	if leftA == nil || !roomClosed || len(evicted1) != 2 {
-		t.Fatalf("expected Room #1 closed with 2 evicted peers, got left=%v closed=%v evicted=%v", leftA, roomClosed, evicted1)
+	// Host A leaves Room #1 -> room survives with Guest B promoted.
+	leftA, evictedA, closedA := lobby.LeaveForConn("8848", hostA.PeerID, hostA.ConnID)
+	if leftA == nil || closedA || len(evictedA) != 1 {
+		t.Fatalf("expected Room #1 to survive Host A leave, got left=%v closed=%v evicted=%v", leftA, closedA, evictedA)
+	}
+	relay.UnregisterSessionInRoom(hostA.PeerID, leftA.RoomID)
+	_, _ = hub.unregisterPeers("8848", leftA.RoomID, hostA.PeerID, evictedA, false)
+
+	// Guest B (now last member) leaves Room #1 in Lobby -> Room #1 closes.
+	leftB, evicted1, roomClosed := lobby.LeaveForConn("8848", guestB.PeerID, guestB.ConnID)
+	if leftB == nil || !roomClosed || len(evicted1) != 1 {
+		t.Fatalf("expected Room #1 closed on last member leave, got left=%v closed=%v evicted=%v", leftB, roomClosed, evicted1)
 	}
 
 	// Before Room #1 finishes relay/hub teardown, Host C creates a brand-new Room #2 with the same code "8848".
@@ -111,11 +119,11 @@ func TestRoomReuseNotAffectedByOldRoomTeardown(t *testing.T) {
 
 	// Now Room #1's delayed relay & hub teardown runs.
 	relay.UnregisterPeers(evicted1)
-	_, others := hub.unregisterPeers("8848", leftA.RoomID, hostA.PeerID, evicted1, true)
+	_, others := hub.unregisterPeers("8848", leftB.RoomID, guestB.PeerID, evicted1, true)
 
-	// Only Guest B from Room #1 should be notified; Host C from Room #2 must remain completely untouched.
-	if len(others) != 1 || others[0] != clB {
-		t.Fatalf("expected only old Guest B in evicted others, got %d clients", len(others))
+	// Host C from Room #2 must remain completely untouched.
+	if len(others) != 0 {
+		t.Fatalf("expected no Room #2 clients evicted, got %d clients", len(others))
 	}
 	if hub.hostOf("8848") != clC {
 		t.Fatal("Room #1 teardown wiped Room #2's host from signalingHub")

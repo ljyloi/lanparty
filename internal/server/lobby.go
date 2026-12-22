@@ -78,27 +78,271 @@ func cloneMember(m *Member) *Member {
 	return &cp
 }
 
-// Room holds the live star-topology state for a game session.
+// Room holds the live topology, ownership, and membership state for a game session.
 type Room struct {
-	ID         uint64
-	Code       string
-	Game       string
-	Title      string
-	GamePort   uint16
-	Password   string
-	MaxPlayers int
-	CreatedAt  time.Time
+	ID           uint64
+	Code         string
+	Game         string
+	Title        string
+	GamePort     uint16
+	Password     string
+	MaxPlayers   int
+	CreatedAt    time.Time
+	TopologyMode protocol.TopologyMode
+	TopologyRev  uint64
+	OwnerPeerID  uint64
+	HubPeerID    uint64 // Active forwarding hub in TopologyStar; 0 in TopologyMesh
 
-	Host          *Member
+	Host          *Member                        // Always synced to Members[OwnerPeerID]
 	Members       map[uint64]*Member             // keyed by PeerID
-	UsedIPs       map[byte]bool                  // last octet in 10.10.0.x (1 = host, 2..254 = guests)
+	UsedIPs       map[byte]bool                  // last octet in 10.10.0.x (1..254)
 	Shelf         map[string]*protocol.ShelfItem // keyed by ShareID
 	ShelfHostOnly bool
 	Stream        *roomStreamState
 }
 
-// Lobby manages active rooms in memory. Rooms are automatically torn down
-// when the host disconnects permanently or the last member leaves.
+// RoomTopologySnapshot is an immutable point-in-time view of a room's topology, ownership,
+// voice hub, and members used by signaling to broadcast tailored updates outside l.mu.
+type RoomTopologySnapshot struct {
+	RoomCode       string
+	RoomID         uint64
+	TopologyRev    uint64
+	Mode           protocol.TopologyMode
+	OwnerPeerID    uint64
+	HubPeerID      uint64
+	HubIP          string
+	VoiceHubPeerID uint64
+	VoiceHubIP     string
+	VoiceHubOnline bool
+	Reason         string
+	Members        []*Member
+}
+
+func (r *Room) ownerLocked() *Member {
+	if r == nil || r.OwnerPeerID == 0 {
+		return nil
+	}
+	return r.Members[r.OwnerPeerID]
+}
+
+func (r *Room) hubLocked() *Member {
+	if r == nil || r.TopologyMode != protocol.TopologyStar || r.HubPeerID == 0 {
+		return nil
+	}
+	return r.Members[r.HubPeerID]
+}
+
+// voiceHubLocked returns the member responsible for hosting the room's HostSFU voice hub:
+// the Star Hub in star mode (1-hop from everyone), or the Room Owner in mesh mode (1-hop from everyone).
+func (r *Room) voiceHubLocked() *Member {
+	if r == nil {
+		return nil
+	}
+	if r.TopologyMode == protocol.TopologyStar {
+		if hub := r.hubLocked(); hub != nil {
+			return hub
+		}
+	}
+	return r.ownerLocked()
+}
+
+func (r *Room) syncMemberRolesLocked() {
+	for pid, m := range r.Members {
+		if pid == r.OwnerPeerID {
+			m.Role = protocol.RoleHost
+		} else {
+			m.Role = protocol.RoleGuest
+		}
+	}
+	r.Host = r.Members[r.OwnerPeerID]
+}
+
+func (r *Room) peersForMemberLocked(member *Member) []*Member {
+	if r == nil || member == nil {
+		return nil
+	}
+	if r.TopologyMode == protocol.TopologyMesh || (r.TopologyMode == protocol.TopologyStar && member.PeerID == r.HubPeerID) {
+		peers := make([]*Member, 0, len(r.Members))
+		for _, m := range r.Members {
+			if m.PeerID != member.PeerID {
+				peers = append(peers, cloneMember(m))
+			}
+		}
+		sort.Slice(peers, func(i, j int) bool {
+			return memberSortLess(peers[i], peers[j])
+		})
+		return peers
+	}
+	if hub := r.hubLocked(); hub != nil && hub.PeerID != member.PeerID {
+		return []*Member{cloneMember(hub)}
+	}
+	return nil
+}
+
+func (r *Room) electNextOwnerLocked(excludePeerID uint64) *Member {
+	var best *Member
+	for _, m := range r.Members {
+		if excludePeerID != 0 && m.PeerID == excludePeerID {
+			continue
+		}
+		if best == nil {
+			best = m
+			continue
+		}
+		if m.Disconnected != best.Disconnected {
+			if !m.Disconnected {
+				best = m
+			}
+			continue
+		}
+		if !m.JoinedAt.Equal(best.JoinedAt) {
+			if m.JoinedAt.Before(best.JoinedAt) {
+				best = m
+			}
+			continue
+		}
+		if m.PeerID < best.PeerID {
+			best = m
+		}
+	}
+	return best
+}
+
+func hubNetworkScore(m *Member) int {
+	score := 0
+	switch m.Endpoints.NATType {
+	case protocol.NATPublic:
+		score += 40
+	case protocol.NATCone:
+		score += 20
+	}
+	if m.Endpoints.V6 != "" {
+		score += 25
+	}
+	return score
+}
+
+func (r *Room) electBestHubLocked(excludePeerID uint64) *Member {
+	var best *Member
+	for _, m := range r.Members {
+		if excludePeerID != 0 && m.PeerID == excludePeerID {
+			continue
+		}
+		if best == nil {
+			best = m
+			continue
+		}
+		if m.Disconnected != best.Disconnected {
+			if !m.Disconnected {
+				best = m
+			}
+			continue
+		}
+		ms := hubNetworkScore(m)
+		bs := hubNetworkScore(best)
+		if ms != bs {
+			if ms > bs {
+				best = m
+			}
+			continue
+		}
+		mOwner := m.PeerID == r.OwnerPeerID
+		bOwner := best.PeerID == r.OwnerPeerID
+		if mOwner != bOwner {
+			if mOwner {
+				best = m
+			}
+			continue
+		}
+		if !m.JoinedAt.Equal(best.JoinedAt) {
+			if m.JoinedAt.Before(best.JoinedAt) {
+				best = m
+			}
+			continue
+		}
+		if m.PeerID < best.PeerID {
+			best = m
+		}
+	}
+	return best
+}
+
+func (r *Room) topologySnapshotLocked(reason string) *RoomTopologySnapshot {
+	if r == nil {
+		return nil
+	}
+	members := make([]*Member, 0, len(r.Members))
+	for _, m := range r.Members {
+		members = append(members, cloneMember(m))
+	}
+	sort.Slice(members, func(i, j int) bool {
+		return memberSortLess(members[i], members[j])
+	})
+	var hubIP string
+	if hub := r.hubLocked(); hub != nil {
+		hubIP = hub.VirtualIP
+	}
+	var (
+		voiceHubPeerID uint64
+		voiceHubIP     string
+		voiceHubOnline bool
+	)
+	if vh := r.voiceHubLocked(); vh != nil {
+		voiceHubPeerID = vh.PeerID
+		voiceHubIP = vh.VirtualIP
+		voiceHubOnline = !vh.Disconnected
+	}
+	return &RoomTopologySnapshot{
+		RoomCode:       r.Code,
+		RoomID:         r.ID,
+		TopologyRev:    r.TopologyRev,
+		Mode:           r.TopologyMode,
+		OwnerPeerID:    r.OwnerPeerID,
+		HubPeerID:      r.HubPeerID,
+		HubIP:          hubIP,
+		VoiceHubPeerID: voiceHubPeerID,
+		VoiceHubIP:     voiceHubIP,
+		VoiceHubOnline: voiceHubOnline,
+		Reason:         reason,
+		Members:        members,
+	}
+}
+
+// PeerInfosForMember builds the tailored WireGuard PeerInfo list (including exact AllowedIPs)
+// that viewerPeerID should mount under snap's topology.
+func PeerInfosForMember(snap *RoomTopologySnapshot, viewerPeerID uint64, subnetCIDR, relayAddr string) []protocol.PeerInfo {
+	if snap == nil || viewerPeerID == 0 {
+		return nil
+	}
+	if subnetCIDR == "" {
+		subnetCIDR = protocol.VirtualSubnetCIDR
+	}
+	if snap.Mode == protocol.TopologyStar && snap.HubPeerID != 0 && viewerPeerID != snap.HubPeerID {
+		for _, m := range snap.Members {
+			if m.PeerID == snap.HubPeerID {
+				info := memberToPeerInfo(m, relayAddr)
+				info.AllowedIPs = []string{subnetCIDR}
+				return []protocol.PeerInfo{info}
+			}
+		}
+		return nil
+	}
+	out := make([]protocol.PeerInfo, 0, len(snap.Members))
+	for _, m := range snap.Members {
+		if m.PeerID == viewerPeerID {
+			continue
+		}
+		info := memberToPeerInfo(m, relayAddr)
+		if m.VirtualIP != "" {
+			info.AllowedIPs = []string{m.VirtualIP + "/32"}
+		}
+		out = append(out, info)
+	}
+	return out
+}
+
+// Lobby manages active rooms in memory. Rooms stay alive while at least one member remains
+// (automatically transferring ownership and star hub when needed) and are reclaimed when empty.
 type Lobby struct {
 	mu          sync.RWMutex
 	groupSecret string
@@ -167,6 +411,13 @@ func (l *Lobby) JoinOrResume(req protocol.JoinRoomRequest) (*Member, []*Member, 
 		if l.maxRooms > 0 && len(l.rooms) >= l.maxRooms {
 			return nil, nil, false, ErrTooManyRooms
 		}
+		topo := req.Topology
+		if topo == "" {
+			topo = protocol.TopologyStar
+		}
+		if topo != protocol.TopologyStar && topo != protocol.TopologyMesh {
+			return nil, nil, false, fmt.Errorf("%w: unsupported topology %q", ErrInvalidInput, req.Topology)
+		}
 		l.nextRoomID++
 		roomID := l.nextRoomID
 		l.nextConnID++
@@ -184,19 +435,27 @@ func (l *Lobby) JoinOrResume(req protocol.JoinRoomRequest) (*Member, []*Member, 
 			Endpoints:   req.Endpoints,
 			JoinedAt:    time.Now(),
 		}
+		var hubPeerID uint64
+		if topo == protocol.TopologyStar {
+			hubPeerID = member.PeerID
+		}
 		room := &Room{
-			ID:         roomID,
-			Code:       req.RoomCode,
-			Game:       req.Game,
-			Title:      req.Title,
-			GamePort:   req.GamePort,
-			Password:   req.RoomPass,
-			MaxPlayers: l.maxPlayers,
-			CreatedAt:  time.Now(),
-			Host:       member,
-			Members:    map[uint64]*Member{member.PeerID: member},
-			UsedIPs:    map[byte]bool{1: true},
-			Shelf:      make(map[string]*protocol.ShelfItem),
+			ID:           roomID,
+			Code:         req.RoomCode,
+			Game:         req.Game,
+			Title:        req.Title,
+			GamePort:     req.GamePort,
+			Password:     req.RoomPass,
+			MaxPlayers:   l.maxPlayers,
+			CreatedAt:    time.Now(),
+			TopologyMode: topo,
+			TopologyRev:  1,
+			OwnerPeerID:  member.PeerID,
+			HubPeerID:    hubPeerID,
+			Host:         member,
+			Members:      map[uint64]*Member{member.PeerID: member},
+			UsedIPs:      map[byte]bool{1: true},
+			Shelf:        make(map[string]*protocol.ShelfItem),
 		}
 		l.rooms[req.RoomCode] = room
 		return cloneMember(member), nil, false, nil
@@ -240,12 +499,7 @@ func (l *Lobby) JoinOrResume(req protocol.JoinRoomRequest) (*Member, []*Member, 
 		}
 		room.Members[member.PeerID] = member
 
-		// In star topology, a guest only peers directly with the host.
-		var peers []*Member
-		if room.Host != nil {
-			peers = append(peers, cloneMember(room.Host))
-		}
-		return cloneMember(member), peers, false, nil
+		return cloneMember(member), room.peersForMemberLocked(member), false, nil
 
 	default:
 		return nil, nil, false, ErrInvalidRole
@@ -269,7 +523,7 @@ func (l *Lobby) resumeLocked(req protocol.JoinRoomRequest) (*Member, []*Member, 
 			break
 		}
 	}
-	if matched == nil || matched.Role != req.Role {
+	if matched == nil {
 		return nil, nil, false, ErrInvalidResumeToken
 	}
 	if matched.WGPubKey != "" && matched.WGPubKey != req.WGPubKey {
@@ -287,26 +541,11 @@ func (l *Lobby) resumeLocked(req protocol.JoinRoomRequest) (*Member, []*Member, 
 		matched.PlayerName = req.PlayerName
 	}
 
-	var peers []*Member
-	if matched.Role == protocol.RoleGuest {
-		if room.Host != nil {
-			peers = append(peers, cloneMember(room.Host))
-		}
-	} else {
-		for _, m := range room.Members {
-			if m.PeerID != matched.PeerID {
-				peers = append(peers, cloneMember(m))
-			}
-		}
-		sort.Slice(peers, func(i, j int) bool {
-			return memberSortLess(peers[i], peers[j])
-		})
-	}
-	return cloneMember(matched), peers, true, nil
+	return cloneMember(matched), room.peersForMemberLocked(matched), true, nil
 }
 
 // UpdateEndpoints stores refreshed candidate endpoints for an active room member
-// and returns the updated member snapshot alongside its star-topology peer(s).
+// and returns the updated member snapshot alongside its active topology peers.
 func (l *Lobby) UpdateEndpoints(roomCode string, peerID uint64, eps protocol.Endpoints) (*Member, []*Member, bool) {
 	if err := validateEndpoints(&eps); err != nil {
 		return nil, nil, false
@@ -324,22 +563,7 @@ func (l *Lobby) UpdateEndpoints(roomCode string, peerID uint64, eps protocol.End
 	}
 	member.Endpoints = eps
 
-	var peers []*Member
-	if member.Role == protocol.RoleGuest {
-		if room.Host != nil {
-			peers = append(peers, cloneMember(room.Host))
-		}
-	} else {
-		for _, m := range room.Members {
-			if m.PeerID != member.PeerID {
-				peers = append(peers, cloneMember(m))
-			}
-		}
-		sort.Slice(peers, func(i, j int) bool {
-			return memberSortLess(peers[i], peers[j])
-		})
-	}
-	return cloneMember(member), peers, true
+	return cloneMember(member), room.peersForMemberLocked(member), true
 }
 
 func validateJoinRequest(req *protocol.JoinRoomRequest) error {
@@ -366,6 +590,9 @@ func validateJoinRequest(req *protocol.JoinRoomRequest) error {
 	req.WGPubKey = strings.TrimSpace(req.WGPubKey)
 	if req.WGPubKey == "" || len(req.WGPubKey) > maxPubKeyLen {
 		return fmt.Errorf("%w: wg_pub_key is required and must be <= %d bytes", ErrInvalidInput, maxPubKeyLen)
+	}
+	if req.Topology != "" && req.Topology != protocol.TopologyStar && req.Topology != protocol.TopologyMesh {
+		return fmt.Errorf("%w: unsupported topology %q", ErrInvalidInput, req.Topology)
 	}
 	return validateEndpoints(&req.Endpoints)
 }
@@ -466,9 +693,9 @@ func (l *Lobby) IsMemberDisconnectedAtGen(roomCode string, roomID, peerID, expec
 	return m.Disconnected && m.DisconnectGen == expectedGen
 }
 
-// IsHostConnectedOtherConn reports whether the room's host is currently connected on a
+// IsHostConnectedOtherConn reports whether the room's current voice hub is connected on a
 // different WebSocket connection than excludeConnID (preventing a stale disconnect from
-// clobbering a host that has already resumed on a newer connection).
+// clobbering a resumed voice hub).
 func (l *Lobby) IsHostConnectedOtherConn(roomCode string, roomID, excludeConnID uint64) bool {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
@@ -476,77 +703,79 @@ func (l *Lobby) IsHostConnectedOtherConn(roomCode string, roomID, excludeConnID 
 	if !exists || (roomID != 0 && room.ID != roomID) {
 		return false
 	}
-	for _, m := range room.Members {
-		if m.Role == protocol.RoleHost {
-			if m.Disconnected {
-				return false
-			}
-			return excludeConnID == 0 || m.ConnID != excludeConnID
-		}
+	vh := room.voiceHubLocked()
+	if vh == nil || vh.Disconnected {
+		return false
 	}
-	return false
+	return excludeConnID == 0 || vh.ConnID != excludeConnID
 }
 
 // ExpireDisconnected removes a member only if they are still disconnected with the matching generation.
 func (l *Lobby) ExpireDisconnected(roomCode string, peerID uint64, expectedGen uint64) (left *Member, roomClosed bool) {
-	left, _, roomClosed = l.ExpireDisconnectedDetailed(roomCode, peerID, expectedGen)
+	left, _, roomClosed, _ = l.ExpireDisconnectedWithTopology(roomCode, peerID, expectedGen)
 	return left, roomClosed
 }
 
 // ExpireDisconnectedDetailed removes a timed-out disconnected member and returns the exact
 // peer IDs evicted (all members of that RoomID when roomClosed is true).
 func (l *Lobby) ExpireDisconnectedDetailed(roomCode string, peerID uint64, expectedGen uint64) (left *Member, evictedPeerIDs []uint64, roomClosed bool) {
+	left, evictedPeerIDs, roomClosed, _ = l.ExpireDisconnectedWithTopology(roomCode, peerID, expectedGen)
+	return left, evictedPeerIDs, roomClosed
+}
+
+// ExpireDisconnectedWithTopology removes a timed-out disconnected member, automatically transferring
+// room ownership and/or star hub if other members remain so the room survives until empty.
+func (l *Lobby) ExpireDisconnectedWithTopology(roomCode string, peerID uint64, expectedGen uint64) (left *Member, evictedPeerIDs []uint64, roomClosed bool, topo *RoomTopologySnapshot) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	room, exists := l.rooms[roomCode]
 	if !exists {
-		return nil, nil, false
+		return nil, nil, false, nil
 	}
 	member, ok := room.Members[peerID]
 	if !ok || !member.Disconnected || member.DisconnectGen != expectedGen {
-		return nil, nil, false
+		return nil, nil, false, nil
 	}
 	return l.removeMemberLocked(roomCode, room, member)
 }
 
-// Leave removes a member from a room. If the leaving member is the host,
-// the entire room is destroyed and roomClosed is returned as true.
+// Leave removes a member from a room. The room stays alive and automatically transfers
+// ownership/hub whenever at least one member remains, closing only when the last member leaves.
 func (l *Lobby) Leave(roomCode string, peerID uint64) (left *Member, roomClosed bool) {
-	left, _, roomClosed = l.LeaveForConn(roomCode, peerID, 0)
+	left, _, roomClosed, _ = l.LeaveDetailed(roomCode, peerID, 0)
 	return left, roomClosed
 }
 
 // LeaveForConn removes a member only when connID is 0 or matches the member's current active ConnID,
 // returning the exact peer IDs evicted so teardown cannot touch a newly recreated room.
 func (l *Lobby) LeaveForConn(roomCode string, peerID, connID uint64) (left *Member, evictedPeerIDs []uint64, roomClosed bool) {
+	left, evictedPeerIDs, roomClosed, _ = l.LeaveDetailed(roomCode, peerID, connID)
+	return left, evictedPeerIDs, roomClosed
+}
+
+// LeaveDetailed removes a member matching connID (if non-zero), preserving the room while any
+// member remains and returning a fresh RoomTopologySnapshot whenever owner or hub changed.
+func (l *Lobby) LeaveDetailed(roomCode string, peerID, connID uint64) (left *Member, evictedPeerIDs []uint64, roomClosed bool, topo *RoomTopologySnapshot) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	room, exists := l.rooms[roomCode]
 	if !exists {
-		return nil, nil, false
+		return nil, nil, false, nil
 	}
 	member, ok := room.Members[peerID]
 	if !ok {
-		return nil, nil, false
+		return nil, nil, false, nil
 	}
 	if connID != 0 && member.ConnID != connID {
-		return nil, nil, false
+		return nil, nil, false, nil
 	}
 	return l.removeMemberLocked(roomCode, room, member)
 }
 
-func (l *Lobby) removeMemberLocked(roomCode string, room *Room, member *Member) (left *Member, evictedPeerIDs []uint64, roomClosed bool) {
+func (l *Lobby) removeMemberLocked(roomCode string, room *Room, member *Member) (left *Member, evictedPeerIDs []uint64, roomClosed bool, topo *RoomTopologySnapshot) {
 	snapshot := cloneMember(member)
-	if member.Role == protocol.RoleHost {
-		evictedPeerIDs = make([]uint64, 0, len(room.Members))
-		for pid := range room.Members {
-			evictedPeerIDs = append(evictedPeerIDs, pid)
-		}
-		delete(l.rooms, roomCode)
-		return snapshot, evictedPeerIDs, true
-	}
 
 	delete(room.Members, member.PeerID)
 	if octet, parsed := parseLastOctet(member.VirtualIP); parsed {
@@ -554,9 +783,157 @@ func (l *Lobby) removeMemberLocked(roomCode string, room *Room, member *Member) 
 	}
 	if len(room.Members) == 0 {
 		delete(l.rooms, roomCode)
-		return snapshot, []uint64{member.PeerID}, true
+		return snapshot, []uint64{member.PeerID}, true, nil
 	}
-	return snapshot, []uint64{member.PeerID}, false
+
+	wasOwner := room.OwnerPeerID == member.PeerID
+	wasHub := room.TopologyMode == protocol.TopologyStar && room.HubPeerID == member.PeerID
+
+	if wasOwner {
+		if nextOwner := room.electNextOwnerLocked(0); nextOwner != nil {
+			room.OwnerPeerID = nextOwner.PeerID
+		} else {
+			room.OwnerPeerID = 0
+		}
+		room.syncMemberRolesLocked()
+	}
+	if wasHub {
+		if nextHub := room.electBestHubLocked(0); nextHub != nil {
+			room.HubPeerID = nextHub.PeerID
+		} else {
+			room.HubPeerID = 0
+		}
+	}
+	if wasOwner || wasHub {
+		room.TopologyRev++
+		reason := "owner_left"
+		if wasHub {
+			reason = "hub_left"
+		}
+		topo = room.topologySnapshotLocked(reason)
+	}
+	return snapshot, []uint64{member.PeerID}, false, topo
+}
+
+// SetRoomTopology lets the current room owner switch between star and mesh topologies or
+// designate any online room member as the star-topology forwarding hub (decoupled from owner).
+func (l *Lobby) SetRoomTopology(roomCode string, callerPeerID uint64, req protocol.RoomSetTopologyRequest) (*RoomTopologySnapshot, bool, error) {
+	if req.Mode != protocol.TopologyStar && req.Mode != protocol.TopologyMesh {
+		return nil, false, fmt.Errorf("%w: unsupported topology mode %q", ErrInvalidInput, req.Mode)
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	room, exists := l.rooms[roomCode]
+	if !exists {
+		return nil, false, ErrRoomNotFound
+	}
+	if _, ok := room.Members[callerPeerID]; !ok {
+		return nil, false, ErrNotInRoom
+	}
+	if room.OwnerPeerID != callerPeerID {
+		return nil, false, ErrForbidden
+	}
+
+	var nextHub uint64
+	if req.Mode == protocol.TopologyStar {
+		if req.HubPeerID != 0 {
+			target, ok := room.Members[req.HubPeerID]
+			if !ok {
+				return nil, false, ErrPeerNotFound
+			}
+			if target.Disconnected {
+				return nil, false, fmt.Errorf("%w: target hub peer is offline", ErrInvalidInput)
+			}
+			nextHub = target.PeerID
+		} else if curHub := room.Members[room.HubPeerID]; curHub != nil && !curHub.Disconnected {
+			nextHub = curHub.PeerID
+		} else if best := room.electBestHubLocked(0); best != nil {
+			nextHub = best.PeerID
+		}
+	}
+
+	if room.TopologyMode == req.Mode && room.HubPeerID == nextHub {
+		return room.topologySnapshotLocked("topology_changed"), false, nil
+	}
+
+	room.TopologyMode = req.Mode
+	room.HubPeerID = nextHub
+	room.TopologyRev++
+	return room.topologySnapshotLocked("topology_changed"), true, nil
+}
+
+// TransferRoomOwner transfers room management privileges from the current owner to another
+// online member without modifying virtual IPs or forcing a star-hub move.
+func (l *Lobby) TransferRoomOwner(roomCode string, callerPeerID, targetPeerID uint64) (*RoomTopologySnapshot, error) {
+	if targetPeerID == 0 || targetPeerID == callerPeerID {
+		return nil, fmt.Errorf("%w: invalid target_peer_id", ErrInvalidInput)
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	room, exists := l.rooms[roomCode]
+	if !exists {
+		return nil, ErrRoomNotFound
+	}
+	if _, ok := room.Members[callerPeerID]; !ok {
+		return nil, ErrNotInRoom
+	}
+	if room.OwnerPeerID != callerPeerID {
+		return nil, ErrForbidden
+	}
+	target, ok := room.Members[targetPeerID]
+	if !ok {
+		return nil, ErrPeerNotFound
+	}
+	if target.Disconnected {
+		return nil, fmt.Errorf("%w: target owner peer is offline", ErrInvalidInput)
+	}
+
+	room.OwnerPeerID = target.PeerID
+	room.syncMemberRolesLocked()
+	room.TopologyRev++
+	return room.topologySnapshotLocked("owner_changed"), nil
+}
+
+// RoomTopologySnapshot returns a point-in-time snapshot of roomCode's topology and members.
+func (l *Lobby) RoomTopologySnapshot(roomCode string) (*RoomTopologySnapshot, bool) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+
+	room, exists := l.rooms[roomCode]
+	if !exists {
+		return nil, false
+	}
+	return room.topologySnapshotLocked(""), true
+}
+
+// IsRoomOwner reports whether peerID is the current authoritative owner of roomCode.
+func (l *Lobby) IsRoomOwner(roomCode string, peerID uint64) bool {
+	if roomCode == "" || peerID == 0 {
+		return false
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	room, exists := l.rooms[roomCode]
+	return exists && room.OwnerPeerID == peerID
+}
+
+// IsRoomVoiceHub reports whether peerID is the current HostSFU voice hub for roomCode.
+func (l *Lobby) IsRoomVoiceHub(roomCode string, peerID uint64) bool {
+	if roomCode == "" || peerID == 0 {
+		return false
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	room, exists := l.rooms[roomCode]
+	if !exists {
+		return false
+	}
+	vh := room.voiceHubLocked()
+	return vh != nil && vh.PeerID == peerID
 }
 
 // RoomRoster returns a deterministic snapshot of all participants in the specified room.
@@ -582,6 +959,8 @@ func (l *Lobby) RoomRoster(roomCode string) []protocol.RoomMember {
 			PeerID:     m.PeerID,
 			PlayerName: m.PlayerName,
 			Role:       m.Role,
+			IsOwner:    m.PeerID == room.OwnerPeerID,
+			IsHub:      room.TopologyMode == protocol.TopologyStar && m.PeerID == room.HubPeerID,
 			VirtualIP:  m.VirtualIP,
 			Online:     !m.Disconnected,
 			HasIPv6:    m.Endpoints.V6 != "",
@@ -637,14 +1016,20 @@ func (l *Lobby) ListRooms(groupSecret string) ([]protocol.RoomSummary, error) {
 	summaries := make([]protocol.RoomSummary, 0, len(rooms))
 	for _, r := range rooms {
 		hostName := ""
-		if r.Host != nil {
-			hostName = r.Host.PlayerName
+		if owner := r.ownerLocked(); owner != nil {
+			hostName = owner.PlayerName
+		}
+		hubName := ""
+		if hub := r.hubLocked(); hub != nil {
+			hubName = hub.PlayerName
 		}
 		summaries = append(summaries, protocol.RoomSummary{
 			RoomCode:    r.Code,
 			Game:        r.Game,
 			Title:       r.Title,
 			HostName:    hostName,
+			HubName:     hubName,
+			Topology:    r.TopologyMode,
 			GamePort:    r.GamePort,
 			PlayerCount: len(r.Members),
 			MaxPlayers:  r.MaxPlayers,
@@ -679,29 +1064,37 @@ func (l *Lobby) HasMemberInRoom(roomCode string, roomID, peerID, connID uint64) 
 
 // MemberPair returns cloned snapshots of two members if both belong to roomCode.
 func (l *Lobby) MemberPair(roomCode string, peerA, peerB uint64) (*Member, *Member, bool) {
+	ma, mb, _, _, ok := l.MemberPairWithTopology(roomCode, peerA, peerB)
+	return ma, mb, ok
+}
+
+// MemberPairWithTopology returns cloned snapshots of two room members along with the room's
+// active TopologyMode and Star HubPeerID.
+func (l *Lobby) MemberPairWithTopology(roomCode string, peerA, peerB uint64) (*Member, *Member, protocol.TopologyMode, uint64, bool) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
 	room, exists := l.rooms[roomCode]
 	if !exists {
-		return nil, nil, false
+		return nil, nil, "", 0, false
 	}
 	ma, okA := room.Members[peerA]
 	mb, okB := room.Members[peerB]
 	if !okA || !okB {
-		return nil, nil, false
+		return nil, nil, "", 0, false
 	}
-	return cloneMember(ma), cloneMember(mb), true
+	return cloneMember(ma), cloneMember(mb), room.TopologyMode, room.HubPeerID, true
 }
 
-// RoomSnapshot returns lightweight metadata for an active game room.
-func (l *Lobby) RoomSnapshot(roomCode string) (exists bool, roomID uint64, hasPassword bool, title string, maxPlayers int, hostOnline bool, hostVirtIP string) {
+// RoomVoiceHubSnapshot returns metadata for an active game room together with the current
+// voice hub's PeerID, online status, and virtual IP.
+func (l *Lobby) RoomVoiceHubSnapshot(roomCode string) (exists bool, roomID uint64, hasPassword bool, title string, maxPlayers int, voiceHubPeerID uint64, voiceHubOnline bool, voiceHubVirtIP string) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
 	room, ok := l.rooms[roomCode]
 	if !ok {
-		return false, 0, false, "", 0, false, ""
+		return false, 0, false, "", 0, 0, false, ""
 	}
 	title = room.Title
 	if title == "" {
@@ -710,11 +1103,18 @@ func (l *Lobby) RoomSnapshot(roomCode string) (exists bool, roomID uint64, hasPa
 	if title == "" {
 		title = room.Code
 	}
-	if room.Host != nil {
-		hostOnline = !room.Host.Disconnected
-		hostVirtIP = room.Host.VirtualIP
+	if vh := room.voiceHubLocked(); vh != nil {
+		voiceHubPeerID = vh.PeerID
+		voiceHubOnline = !vh.Disconnected
+		voiceHubVirtIP = vh.VirtualIP
 	}
-	return true, room.ID, room.Password != "", title, room.MaxPlayers, hostOnline, hostVirtIP
+	return true, room.ID, room.Password != "", title, room.MaxPlayers, voiceHubPeerID, voiceHubOnline, voiceHubVirtIP
+}
+
+// RoomSnapshot returns lightweight metadata for an active game room (voice hub status/IP).
+func (l *Lobby) RoomSnapshot(roomCode string) (exists bool, roomID uint64, hasPassword bool, title string, maxPlayers int, hostOnline bool, hostVirtIP string) {
+	exists, roomID, hasPassword, title, maxPlayers, _, hostOnline, hostVirtIP = l.RoomVoiceHubSnapshot(roomCode)
+	return exists, roomID, hasPassword, title, maxPlayers, hostOnline, hostVirtIP
 }
 
 func memberSortLess(a, b *Member) bool {
@@ -738,6 +1138,9 @@ func allocGuestOctet(used map[byte]bool) (byte, bool) {
 		if !used[b] {
 			return b, true
 		}
+	}
+	if !used[1] {
+		return 1, true
 	}
 	return 0, false
 }

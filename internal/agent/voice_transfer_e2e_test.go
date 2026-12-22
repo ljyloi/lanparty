@@ -392,7 +392,8 @@ func TestE2E_InRoomVoiceJoinHostSFUAndHostOfflineSurvival(t *testing.T) {
 		t.Fatalf("GuestB RouteBadge.Mode = %q, want host_lan or host_p2p", hostModeBadge.Mode)
 	}
 
-	// 6. Kill Host (close HostSFU & cancel Host Agent) -> room closes, voice survives on VPS SFU!
+	// 6. Kill Host (close HostSFU & cancel Host Agent) -> room survives with GuestA promoted,
+	//    and active room voice immediately fails over to VPS SFU without dropping audio!
 	_ = hostSFU.Close()
 	_ = host.engine.Close()
 	host.cancelAgent()
@@ -403,20 +404,21 @@ func TestE2E_InRoomVoiceJoinHostSFUAndHostOfflineSurvival(t *testing.T) {
 		t.Fatalf("timeout waiting for Host agent exit")
 	}
 
-	// Wait for Guest A and Guest B room agents to receive onRoomClosed and exit cleanly.
+	// Verify voice audio keeps flowing between GuestA & GuestB over VPS SFU while room survives!
+	waitCondition(t, 4*time.Second, "GuestA & GuestB failover to VPS SFU after Host exit", func() bool {
+		return guestA.engine.RouteBadge().ActiveHub == protocol.VoiceHubVPS &&
+			guestB.engine.RouteBadge().ActiveHub == protocol.VoiceHubVPS
+	})
+	assertAudioFlows(t, ctx, guestA.engine, guestB.engine, "VPS failover audio while room survives")
+
+	// Now both guests leave the game room cleanly (closing the room to 0 members while voice is active)
+	// so the password-protected voice channel enters standalone SurvivalToken grace mode.
 	for _, g := range []*voiceNode{guestA, guestB} {
-		select {
-		case rc := <-g.roomClosed:
-			if rc != roomCode {
-				t.Fatalf("%s onRoomClosed got %q, want %q", g.name, rc, roomCode)
-			}
-		case <-ctx.Done():
-			t.Fatalf("timeout waiting for %s onRoomClosed", g.name)
-		}
+		g.cancelAgent()
 		select {
 		case <-g.agentErr:
 		case <-ctx.Done():
-			t.Fatalf("timeout waiting for %s agent exit after room close", g.name)
+			t.Fatalf("timeout waiting for %s agent exit", g.name)
 		}
 		_ = g.engine.Close()
 	}

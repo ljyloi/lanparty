@@ -689,13 +689,17 @@ func (s *Server) onShortcutRequest(client *wsClient, env protocol.Envelope) {
 		return
 	}
 
-	callerMember, targetMember, ok := s.lobby.MemberPair(roomCode, peerID, req.TargetPeerID)
+	callerMember, targetMember, topoMode, hubPeerID, ok := s.lobby.MemberPairWithTopology(roomCode, peerID, req.TargetPeerID)
 	if !ok || (roomID != 0 && (callerMember.RoomID != roomID || targetMember.RoomID != roomID)) {
 		client.sendError(errorCodeFor(ErrPeerNotFound), ErrPeerNotFound.Error())
 		return
 	}
-	if callerMember.Role != protocol.RoleGuest || targetMember.Role != protocol.RoleGuest {
-		client.sendError(errorCodeFor(ErrInvalidInput), "shortcuts are only allowed between guests")
+	if topoMode == protocol.TopologyMesh {
+		client.sendError(errorCodeFor(ErrInvalidInput), "shortcuts are not needed in mesh topology")
+		return
+	}
+	if callerMember.PeerID == hubPeerID || targetMember.PeerID == hubPeerID {
+		client.sendError(errorCodeFor(ErrInvalidInput), "shortcuts are only allowed between non-hub members")
 		return
 	}
 	targetClient := s.hub.memberInRoomID(roomCode, callerMember.RoomID, req.TargetPeerID)
