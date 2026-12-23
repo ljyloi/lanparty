@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>使用手册 — LANParty 虚拟局域网联机工具</title>
-  <meta name="description" content="LANParty 完整使用手册：多端安装与应用内 SHA-256 更新、LPN1 节点分享与 lanparty:// 链接、4 档 RNNoise AI 降噪与抗电流麦、房间共享架文件互传、三端原生系统托盘、游戏插件本地控制 API、VPS 自托管与排障指南。">
+  <meta name="description" content="LANParty 完整使用手册：多端安装与应用内 SHA-256 更新、动态星形/网状拓扑与房主转让、DeepFilterNet3 48kHz AI 降噪与 64 kbps Opus 语音、房间共享架互传、多端硬件编码直播、三端原生系统托盘、插件 API 与 VPS 自托管排障指南。">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="site.css">
 </head>
@@ -73,19 +73,19 @@
     <article class="docs-article">
       <h1>LANParty 使用手册</h1>
       <p class="lead">
-        从零上手多端客户端与应用内一键更新、使用可点击链接 30 秒开黑、调优 4 档 RNNoise AI 降噪与抗电流麦语音、通过共享架直连互传 Mod、开启零 VPS 流量的多端硬件编码房间游戏直播、接入游戏插件本地控制 API，以及部署带加速镜像的自托管 VPS 服务器。
+        从零上手多端客户端与应用内一键更新、使用可点击链接 30 秒开黑与热切换星形/网状拓扑、体验 DeepFilterNet3 48kHz AI 降噪与 64 kbps Opus 防吞尾音语音、通过共享架直连互传 Mod、开启零 VPS 流量的多端硬件编码房间游戏直播、接入游戏插件本地控制 API，以及部署带加速镜像的自托管 VPS 服务器。
       </p>
 
       <div id="guideSearchEmpty" class="callout warn" hidden>
         <strong>没有找到匹配的章节</strong>
-        <p>请尝试更换关键字（例如：wintun、更新、镜像、直播、AV1、HEVC、MediaCodec、降噪、电流麦、LPN1、共享架、僵尸毁灭工程、CS2、对称 NAT、Docker）。</p>
+        <p>请尝试更换关键字（例如：wintun、更新、镜像、拓扑、Mesh、DeepFilterNet3、Opus、直播、AV1、HEVC、MediaCodec、降噪、电流麦、LPN1、共享架、僵尸毁灭工程、CS2、对称 NAT、Docker）。</p>
       </div>
 
       <!-- 1. Install -->
       <section id="install" class="docs-section">
         <h2>1. 下载、安装与应用内一键更新</h2>
         <p>
-          前往 <a href="https://github.com/ljyloi/lanparty/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> 下载对应平台的预编译包（桌面 GUI 前端资产与离线 RNNoise AI 降噪模型已全部内嵌在单个二进制中，无需安装 Node.js 或其他运行时）。也可以先在 <a href="gui-preview.html">在线界面预览</a> 中体验完整桌面端 UI。
+          前往 <a href="https://github.com/ljyloi/lanparty/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> 下载对应平台的预编译包（桌面 GUI 前端资产、离线 DeepFilterNet3 48kHz AI 降噪模型与纯 Go Opus 编码器已全部内嵌在单个二进制中，无需安装 Node.js 或其他运行时）。也可以先在 <a href="gui-preview.html">在线界面预览</a> 中体验完整桌面端 UI。
         </p>
 
         <h3>Windows（amd64）</h3>
@@ -326,37 +326,32 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
           </table>
         </div>
 
-        <h3>4 档语音降噪与抗电流麦引擎</h3>
-        <p>打开底部语音条「<strong>设置</strong>」可在 4 种降噪模式间热切换，配合「<strong>本地试麦</strong>」边说边实时 A/B 试听效果：</p>
+        <h3>DeepFilterNet3 48kHz AI 降噪、64 kbps Opus 与防吞尾音引擎</h3>
+        <p>语音设置弹窗采用极简布局：主面板只保留设备选择、收音模式（自由麦/按键说话自动联动隐藏无关项）、<strong>AI 智能降噪</strong>与<strong>本地试麦</strong>；<strong>回声消除 (AEC)</strong>、<strong>自动增益 (AGC)</strong> 与<strong>语音网络路由策略</strong>均已默认优化并收进默认折叠的「<strong>高级设置</strong>」中。</p>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>降噪模式</th>
-                <th>核心算法管线</th>
-                <th>适用场景</th>
+                <th>核心模块</th>
+                <th>技术实现</th>
+                <th>实际体验</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td><span class="tag ok">AI (RNNoise)</span></td>
-                <td>离线内嵌 <code>rnnoise.wasm</code> 神经网络（AudioWorklet 独立线程）</td>
-                <td><strong>默认推荐</strong>：强力过滤机械键盘、风扇与突发杂音，人声自然清晰</td>
+                <td><span class="tag ok">DeepFilterNet3 48kHz</span></td>
+                <td>离线内嵌 MIT/Apache-2.0 满血双阶段 WASM 模型（独立 Dedicated Web Worker + PauseGate）</td>
+                <td>脱离音频渲染线程运行，游戏高负载零爆音，强力滤除机械键盘、风扇与底噪；高 CPU 负载时自动无感回退 <code>RNNoise</code> / 纯 Go 48 kHz STFT 护帧</td>
               </tr>
               <tr>
-                <td><span class="tag v6">强力频域 (STFT)</span></td>
-                <td>纯 Go 48 kHz 24-Bark STFT MMSE-LSA 频谱抑制</td>
-                <td>低 CPU 占用或禁用 WASM 时的强力降噪备选，稳态底噪压制明显</td>
+                <td><span class="tag v6">防吞尾音 VAD</span></td>
+                <td>双阈值滞回（~7 dB 保护）+ 神经网络语音提示 + <code>500 ms</code> 尾音保持 + <code>100 ms</code> 余弦淡出</td>
+                <td>轻声句尾与气声自然衔接不硬切，彻底告别「说完最后一个字被吞掉」</td>
               </tr>
               <tr>
-                <td><span class="tag v4">标准</span></td>
-                <td>系统 WebRTC 轻量降噪</td>
-                <td>环境安静、追求最低介入与原声保留</td>
-              </tr>
-              <tr>
-                <td><span class="tag">关闭</span></td>
-                <td>仅保留基础高通与电平处理</td>
-                <td>已有专业外置声卡 / 硬件降噪时使用</td>
+                <td><span class="tag v4">64 kbps Opus 48kHz</span></td>
+                <td>纯 Go 零 CGo <code>wazero</code>（<code>libopus 1.5.2</code>）+ In-Band FEC + 原生 PLC</td>
+                <td>全链路锁定 64 kbps 全频带高保真人声（约 8 KB/s，免手动调码率）；若房间加入 v0.7.0 旧版客户端自动降级 24 kHz ADPCM 无缝互通</td>
               </tr>
             </tbody>
           </table>
@@ -370,7 +365,7 @@ sudo setcap cap_net_admin=ep ./lanparty-gui
         <ul>
           <li><strong>麦克风与耳机切选即生效</strong>：语音设置弹窗自动完成权限预热枚举并展示真实硬件名称（如 <code>HyperX QuadCast S</code>、<code>AirPods Pro</code>）。在下拉框切换输入或输出设备后会<strong>立即持久化并热切换到当前通话 / 回环</strong>，无需退出频道。</li>
           <li><strong>一键试听耳机 &amp; 热插拔自动恢复</strong>：点击「<strong>试听耳机</strong>」会直接通过当前选中的输出设备播放三音提示音确认通路；通话中途拔掉 USB/蓝牙麦或耳机时，客户端自动检测设备变更并回退到系统默认设备重启音频桥，不卡死麦克风。（注：部分不支持浏览器 <code>setSinkId</code> 的 WebView 平台会自动由操作系统默认音频输出接管，弹窗会明确给出提示。）</li>
-          <li><strong>自由麦 / 按键说话（PTT）与每人独立音量</strong>：默认自由麦（VAD 门限 + 300ms 尾音保持防吃字）；切至 PTT 可自定义快捷键，Windows 支持游戏全屏下全局监听。成员列表中可单独调节每位队友音量（<code>0%</code>–<code>200%</code>，带防爆音软限幅）或仅本地静音某位队友。</li>
+          <li><strong>自由麦 / 按键说话（PTT）与每人独立音量</strong>：默认自由麦（双阈值滞回 VAD + <code>500 ms</code> 防吞尾音保持）；切至 PTT 后自动展开快捷键选择，Windows 支持游戏全屏下全局监听。成员列表中可单独调节每位队友音量（<code>0%</code>–<code>200%</code>，带防爆音软限幅）或仅本地静音某位队友。</li>
         </ul>
       </section>
 
@@ -684,10 +679,10 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=换一把你自己的群密钥
         </details>
 
         <details class="faq-item">
-          <summary>语音有电流麦、键盘风扇杂音或滋滋声怎么调？</summary>
+          <summary>语音有电流麦、键盘风扇杂音、滋滋声或偶发吞尾音怎么调？</summary>
           <div class="faq-body">
-            <p>1. <strong>开启 AI / 强力频域降噪</strong>：打开底部语音「设置」，优先选择 <strong><code>AI (RNNoise)</code></strong>（离线神经网络过滤键盘/风扇/鼠标声）或 <strong><code>强力频域 (STFT)</code></strong>，点开「<strong>本地试麦</strong>」边说话边实时 A/B 切换对比。</p>
-            <p>2. <strong>抗电流麦底层保护</strong>：音频桥已内置 44.1 kHz 连续相位重采样（消除 ~345 Hz 数字蜂鸣）与自适应 50/60 Hz 交流工频谐波陷波（抑制接地嗡嗡声）。若仍有轻微环境底噪，可适当提高自由麦 VAD 灵敏度阈值或切换至按键说话（PTT）。</p>
+            <p>1. <strong>确认开启「AI 智能降噪」并试麦</strong>：打开底部语音「设置」，确认「<strong>AI 智能降噪</strong>」（离线 DeepFilterNet3 48 kHz + 防吞尾音引擎）处于开启状态，勾选「<strong>本地试麦</strong>」即可实时监听 48 kHz Opus 降噪后的真实人声。</p>
+            <p>2. <strong>灵敏度与高级选项</strong>：音频桥已内置 44.1 kHz 连续相位重采样（消除 ~345 Hz 数字蜂鸣）与自适应 50/60 Hz 交流工频谐波陷波（抑制接地嗡嗡声）。若自由麦触发过敏感可微调「自由麦灵敏度」滑块或切至按键说话（PTT）；若使用专业外置声卡或需手动切 VPS 中转，可展开底部「<strong>高级设置</strong>」调节 AEC / AGC 或语音路由策略。</p>
           </div>
         </details>
 

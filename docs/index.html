@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LANParty — 面向游戏玩家的开源虚拟局域网联机工具</title>
-  <meta name="description" content="基于用户态 WireGuard 的轻量级可自托管 P2P 虚拟局域网，支持 4-over-6 直连、对称型 NAT 穿透、4 档 RNNoise AI 降噪双模 E2EE 语音、房间共享架文件互传、lanparty:// 一键分享链接、应用内 SHA-256 更新与游戏插件本地控制 API。">
+  <meta name="description" content="基于用户态 WireGuard 的轻量级可自托管 P2P 虚拟局域网，支持星形/网状拓扑热切与房主转让、4-over-6 直连与对称 NAT 穿透、DeepFilterNet3 48kHz AI 降噪与 64 kbps Opus 全频带语音、房间游戏直播、共享架互传与一键更新。">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="site.css">
 </head>
@@ -51,7 +51,7 @@
         <div>
           <h1>把散落各地的朋友，<br>连进同一张虚拟局域网</h1>
           <p class="hero-lead">
-            LANParty 是专为局域网派对游戏打造的开源 P2P 虚拟局域网工具。基于用户态 WireGuard 与房主星型拓扑，自动择优 4-over-6 与对称 NAT 打洞，内置 4 档 RNNoise AI 降噪双模语音、共享架直连互传与应用内一键更新，发一条微信/QQ 可点击链接或 <code>LP1-...</code> 口令即可 30 秒开黑。
+            LANParty 是专为局域网派对游戏打造的开源 P2P 虚拟局域网工具。基于用户态 WireGuard，支持星形 Star ↔ 网状 Mesh 拓扑零断线热切与房主转让，自动择优 4-over-6 与对称 NAT 打洞，内置 DeepFilterNet3 48kHz AI 降噪与 64 kbps Opus 全频带语音、硬件编码直播及共享架互传，发一条微信/QQ 可点击链接或 <code>LP1-...</code> 口令即可 30 秒开黑。
           </p>
           <div class="hero-cta">
             <a class="btn btn-primary" href="https://github.com/ljyloi/lanparty/releases/latest" target="_blank" rel="noopener">下载最新版本</a>
@@ -60,9 +60,9 @@
             <a class="btn btn-ghost" href="how-it-works.html">穿透原理 →</a>
           </div>
           <div class="spec-strip">
-            <span><strong>三端便携</strong> Windows · macOS · Linux</span>
-            <span><strong>核心引擎</strong> wireguard-go · RNNoise WASM</span>
-            <span><strong>单实例 + 自动更新</strong> SHA-256 校验 · VPS 加速</span>
+            <span><strong>四端覆盖</strong> Windows · macOS · Linux · Android</span>
+            <span><strong>核心引擎</strong> wireguard-go · DeepFilterNet3 · Opus 48kHz</span>
+            <span><strong>动态拓扑 + 自动更新</strong> Star ↔ Mesh 热切 · SHA-256 校验</span>
           </div>
         </div>
 
@@ -262,14 +262,14 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=your_secret docker compose up 
             <p>内网统一 IPv4 <code>10.10.0.0/24</code>，外层自动择优：LAN 直连 &gt; IPv6 直连 &gt; UPnP/NAT-PMP 与对称 NAT 打洞（端口预测、生日悖论、反对角预打洞）&gt; VPS 兜底；三端自动绕过 Clash/Mihomo 代理 TUN。</p>
           </article>
           <article class="feature-card">
-            <div class="feature-meta">02 · GAME DISCOVERY</div>
-            <h3>广播/组播捕获与房主三层转发</h3>
-            <p>用户态拦截 <code>255.255.255.255</code> 与 <code>224.0.2.60</code> 局域网发现包并加密单播透传；房主自动完成玩家间 <code>10.10.0.x → 10.10.0.y</code> 转发，不污染系统路由表。</p>
+            <div class="feature-meta">02 · DYNAMIC TOPOLOGY</div>
+            <h3>动态星形 ↔ 网状热切、房主转让与广播透传</h3>
+            <p>支持零断线热切换星形 Star 与网状 Mesh（虚拟 IP 不变）、指定网络更佳的队友担任 ⭐ 转发中心，以及随时转让 👑 房主与全员退出自动回收；用户态自动捕获 <code>255.255.255.255</code> / <code>224.0.2.60</code> 局域网发现包透传。</p>
           </article>
           <article class="feature-card">
-            <div class="feature-meta">03 · RNNOISE AI VOICE</div>
-            <h3>4 档 AI/STFT 降噪、抗电流麦与容灾不断麦</h3>
-            <p>大厅免提权开麦，进房默认走房主 SFU 零 VPS 流量、掉线 &lt; 1.5s 容灾切 VPS；离线内嵌 <code>rnnoise.wasm</code> + 纯 Go 48 kHz STFT 降噪、44.1 kHz 抗蜂鸣重采样与 50/60 Hz 工频陷波，支持本地试麦实时 A/B 切换。</p>
+            <div class="feature-meta">03 · DEEPFILTERNET3 &amp; OPUS 48KHZ</div>
+            <h3>DeepFilterNet3 AI 降噪、64 kbps Opus 与防吞尾音</h3>
+            <p>大厅免提权开麦，进房走房主/中心 SFU 零 VPS 流量、掉线 &lt; 1.5s 容灾切 VPS；离线内嵌独立线程 <code>DeepFilterNet3 48kHz</code> 双阶段降噪 + 500ms 防吞尾音滞回 VAD + 纯 Go 64 kbps 48kHz Fullband Opus（FEC/PLC），高负载无感回退护帧。</p>
           </article>
           <article class="feature-card">
             <div class="feature-meta">04 · SHARED SHELF</div>
@@ -386,7 +386,7 @@ LANPARTY_DOMAIN=party.example.com LANPARTY_SECRET=your_secret docker compose up 
           <a class="resource-card" href="gui-preview.html">
             <div class="feature-meta">LIVE GUI PREVIEW</div>
             <h3>桌面端 GUI 实时在线预览 →</h3>
-            <p>直接在浏览器体验真实桌面端界面：零溢出成员表、可折叠拓扑、4 档 AI 降噪语音、共享架、节点分享与白天/深色主题。</p>
+            <p>直接在浏览器体验真实桌面端界面：动态 Star/Mesh 拓扑热切、极简 DeepFilterNet3 + Opus 48kHz 语音设置、共享架、节点分享与白天/深色主题。</p>
           </a>
           <a class="resource-card" href="guide.html">
             <div class="feature-meta">MANUAL</div>

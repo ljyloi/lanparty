@@ -90,7 +90,7 @@
     denoise_enabled: true,
     denoise_mode: 'ai',
     agc_enabled: true,
-    bitrate_kbps: 48,
+    bitrate_kbps: 64,
     route_preference: 'auto',
     loopback_test: false,
   };
@@ -117,6 +117,10 @@
     return {
       running: true,
       role: 'host',
+      is_owner: true,
+      owner_peer_id: '101',
+      topology_mode: 'star',
+      hub_peer_id: '101',
       room_code: '8848',
       invite_code: DEMO_INVITE,
       assigned_ip: '10.10.0.1',
@@ -128,7 +132,7 @@
   }
 
   function makeRoomVoice() {
-    const forceVPS = voiceSettings.route_preference === 'vps';
+    const forceVPS = voiceSettings.route_preference === 'force_vps' || voiceSettings.route_preference === 'vps';
     return {
       connected: true,
       channel_id: '8848',
@@ -139,6 +143,8 @@
       local_level: 0.24,
       ptt_supported: true,
       local_preview_only: false,
+      active_codec: 'opus_48k',
+      denoiser_engine: voiceSettings.denoise_enabled ? 'deepfilternet3' : 'off',
       route_badge: forceVPS
         ? {
             mode: 'vps_sfu',
@@ -196,6 +202,8 @@
         peer_id: '101',
         player_name: 'Alice',
         role: 'host',
+        is_owner: true,
+        is_hub: true,
         virtual_ip: '10.10.0.1',
         online: true,
         is_self: true,
@@ -512,11 +520,35 @@
             jitter_ms: +(m && m.jitter_ms ? m.jitter_ms : 1.1).toFixed(1),
           };
         },
+        SetRoomTopology: async (mode, hubPeerID) => {
+          const nextMode = mode === 'mesh' ? 'mesh' : 'star';
+          const nextHub = nextMode === 'mesh' ? '' : (hubPeerID || curStatus.hub_peer_id || '101');
+          curStatus = Object.assign({}, curStatus, {
+            topology_mode: nextMode,
+            hub_peer_id: nextHub,
+          });
+          members = members.map((m) => Object.assign({}, m, { is_hub: nextMode === 'star' && String(m.peer_id) === String(nextHub) }));
+          emit('agent:status', curStatus);
+          emit('agent:members', members);
+          return curStatus;
+        },
+        TransferRoomOwner: async (peerID) => {
+          const targetID = String(peerID || '');
+          curStatus = Object.assign({}, curStatus, {
+            is_owner: targetID === String(curStatus.peer_id),
+            owner_peer_id: targetID,
+          });
+          members = members.map((m) => Object.assign({}, m, { is_owner: String(m.peer_id) === targetID }));
+          emit('agent:status', curStatus);
+          emit('agent:members', members);
+          return curStatus;
+        },
         VoiceState: async () => voiceSnap,
         VoiceSettings: async () => voiceSettings,
         VoiceAudioBridgeURL: async () => '',
+        SetVoiceExternalDenoiseKind: async () => {},
         SetVoiceSettings: async (next) => {
-          voiceSettings = Object.assign({}, voiceSettings, next || {});
+          voiceSettings = Object.assign({}, voiceSettings, next || {}, { bitrate_kbps: 64 });
           if (voiceSnap.connected) voiceSnap = makeRoomVoice();
           emit('voice:state', voiceSnap);
           return voiceSnap;
