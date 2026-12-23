@@ -46,7 +46,7 @@
     denoise_enabled: true,
     denoise_mode: 'ai',
     agc_enabled: true,
-    bitrate_kbps: 48,
+    bitrate_kbps: 64,
     route_preference: 'auto',
     loopback_test: false
   };
@@ -98,7 +98,7 @@
         denoise_enabled: dMode !== 'off',
         denoise_mode: dMode,
         agc_enabled: parsed.agc_enabled !== false,
-        bitrate_kbps: typeof parsed.bitrate_kbps === 'number' && parsed.bitrate_kbps >= 16 ? parsed.bitrate_kbps : 48,
+        bitrate_kbps: 64,
         route_preference: parsed.route_preference === 'force_vps' ? 'force_vps' : 'auto',
         // Never auto-enable loopback test across app restarts.
         loopback_test: false
@@ -2113,7 +2113,6 @@
     if ($('voiceAGCCheck')) $('voiceAGCCheck').checked = !!voiceSettings.agc_enabled;
     if ($('voiceLoopbackCheck')) $('voiceLoopbackCheck').checked = !!voiceSettings.loopback_test;
     if ($('voiceRoutePref')) $('voiceRoutePref').value = voiceSettings.route_preference || 'auto';
-    if ($('voiceBitrate')) $('voiceBitrate').value = String(voiceSettings.bitrate_kbps || 48);
     updateDenoiseRuntimeHint();
 
     const st = app() ? app().getStatus() : {};
@@ -2147,7 +2146,7 @@
       denoise_enabled: denoiseOn,
       denoise_mode: dMode,
       agc_enabled: !!($('voiceAGCCheck') && $('voiceAGCCheck').checked),
-      bitrate_kbps: Number(($('voiceBitrate') && $('voiceBitrate').value) || 48),
+      bitrate_kbps: 64,
       route_preference: ($('voiceRoutePref') && $('voiceRoutePref').value) || 'auto',
       loopback_test: !!($('voiceLoopbackCheck') && $('voiceLoopbackCheck').checked)
     };

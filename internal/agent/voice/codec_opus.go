@@ -24,7 +24,7 @@ var libopusWasmGZ []byte
 const (
 	opusAppVoIP            = 2048 // OPUS_APPLICATION_VOIP
 	opusBandwidthFullband  = 1105 // OPUS_BANDWIDTH_FULLBAND (20 kHz audio band)
-	opusDefaultBitrateKbps = 48
+	opusDefaultBitrateKbps = 64
 	opusDefaultComplexity  = 5 // Fast VoIP preset (~0.4ms encode / ~0.2ms decode per 20ms frame)
 	opusMaxFrameSamples    = 2880
 	opusMaxPacketBytes     = 1500

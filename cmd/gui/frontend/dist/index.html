@@ -858,23 +858,12 @@
         </label>
       </div>
 
-      <div class="form-grid two">
-        <div class="field">
-          <label for="voiceRoutePref">语音网络路由策略</label>
-          <select id="voiceRoutePref">
-            <option value="auto">自动优选（房主直连优先，掉线/弱网自动切 VPS 中转）</option>
-            <option value="force_vps">强制使用 VPS 语音中转（不经房主转发）</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="voiceBitrate">Opus 48kHz 语音码率</label>
-          <select id="voiceBitrate">
-            <option value="32">32 kbps（极省流量清晰）</option>
-            <option value="48" selected>48 kbps（48kHz Fullband 推荐）</option>
-            <option value="64">64 kbps（高保真音乐级人声）</option>
-            <option value="96">96 kbps（极限保真）</option>
-          </select>
-        </div>
+      <div class="field">
+        <label for="voiceRoutePref">语音网络路由策略</label>
+        <select id="voiceRoutePref">
+          <option value="auto">自动优选（房主直连优先，掉线/弱网自动切 VPS 中转）</option>
+          <option value="force_vps">强制使用 VPS 语音中转（不经房主转发）</option>
+        </select>
       </div>
 
       <label id="voiceRoomPolicyWrap" class="switch-row compact" hidden>

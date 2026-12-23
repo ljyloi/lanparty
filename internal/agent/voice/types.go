@@ -82,7 +82,7 @@ type Settings struct {
 	DenoiseEnabled  bool    `json:"denoise_enabled"`
 	DenoiseMode     string  `json:"denoise_mode,omitempty"` // "off" | "standard" | "strong" | "ai"
 	AGCEnabled      bool    `json:"agc_enabled"`
-	BitrateKbps     int     `json:"bitrate_kbps"`     // default 48
+	BitrateKbps     int     `json:"bitrate_kbps"`     // default 64 (48 kHz Fullband Opus)
 	RoutePreference string  `json:"route_preference"` // "auto" | "force_vps"
 	LoopbackTest    bool    `json:"loopback_test"`
 }
@@ -97,7 +97,7 @@ func DefaultSettings() Settings {
 		DenoiseEnabled:  true,
 		DenoiseMode:     DenoiseModeAI,
 		AGCEnabled:      true,
-		BitrateKbps:     48,
+		BitrateKbps:     64,
 		RoutePreference: "auto",
 		LoopbackTest:    false,
 	}
@@ -142,7 +142,7 @@ func (s Settings) Normalized() Settings {
 		}
 	}
 	if out.BitrateKbps <= 0 {
-		out.BitrateKbps = 48
+		out.BitrateKbps = 64
 	} else if out.BitrateKbps < 16 {
 		out.BitrateKbps = 16
 	} else if out.BitrateKbps > 128 {
