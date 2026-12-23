@@ -779,8 +779,8 @@
     <div class="modal-card modal-wide">
       <div class="modal-head">
         <div>
-          <h3 id="voiceSettingsTitle">语音与降噪设置</h3>
-          <span class="panel-kicker">OPUS / PCM · AEC · 降噪 · 双模 SFU 路由</span>
+          <h3 id="voiceSettingsTitle">语音设置</h3>
+          <span class="panel-kicker">48kHz Fullband Opus · DeepFilterNet3 AI 降噪</span>
         </div>
         <button id="closeVoiceSettings" class="btn btn-sm" type="button">关闭</button>
       </div>
@@ -807,15 +807,20 @@
           <label for="voiceOutputDevice">输出设备（耳机 / 扬声器）</label>
           <select id="voiceOutputDevice"><option value="">系统默认输出</option></select>
         </div>
+      </div>
+
+      <div id="voiceDeviceHint" class="voice-device-hint">正在检测系统音频设备...</div>
+
+      <div id="voiceInputModeRow" class="form-grid two voice-input-mode-grid vad-only">
         <div class="field">
           <label for="voiceInputMode">收音模式</label>
           <select id="voiceInputMode">
-            <option value="vad">自由麦（VAD 自动人声检测）</option>
+            <option value="vad">自由麦（自动检测人声）</option>
             <option value="ptt">按键说话（PTT 全局热键）</option>
           </select>
         </div>
-        <div class="field">
-          <label for="voicePTTHotkey">按键说话热键（Windows 支持游戏内全局生效）</label>
+        <div id="voicePTTHotkeyWrap" class="field" hidden>
+          <label for="voicePTTHotkey">按键说话热键（Windows 游戏内全局生效）</label>
           <select id="voicePTTHotkey">
             <option value="V">V 键</option>
             <option value="Alt">Alt 键</option>
@@ -828,10 +833,8 @@
         </div>
       </div>
 
-      <div id="voiceDeviceHint" class="voice-device-hint">正在检测系统音频设备...</div>
-
-      <div class="field">
-        <label for="voiceVADThreshold">自由麦灵敏度阈值（实时音量电平）<span id="voiceVADVal" class="mono muted" style="margin-left:8px;">2.5%</span></label>
+      <div id="voiceVADWrap" class="field">
+        <label for="voiceVADThreshold">自由麦灵敏度（实时音量电平）<span id="voiceVADVal" class="mono muted" style="margin-left:8px;">2.5%</span></label>
         <div class="vad-meter-wrap">
           <div id="voiceSettingsMeterFill" class="vad-meter-fill"></div>
           <div id="voiceSettingsThresholdMark" class="vad-threshold-mark" style="left: 12%;"></div>
@@ -845,31 +848,40 @@
           <input id="voiceDenoiseCheck" type="checkbox" checked>
         </label>
         <label class="switch-row compact">
-          <span class="switch-text"><strong>回声消除 (AEC)</strong><span>消除扬声器外放回声</span></span>
-          <input id="voiceAECCheck" type="checkbox" checked>
-        </label>
-        <label class="switch-row compact">
-          <span class="switch-text"><strong>自动增益 (AGC)</strong><span>降噪后温和平衡远近音量</span></span>
-          <input id="voiceAGCCheck" type="checkbox" checked>
-        </label>
-        <label class="switch-row compact">
-          <span class="switch-text"><strong>本地试麦 (Loopback)</strong><span>监听 48kHz Opus 降噪效果（支持离线）</span></span>
+          <span class="switch-text"><strong>本地试麦</strong><span>监听 48kHz Opus 降噪效果（支持离线）</span></span>
           <input id="voiceLoopbackCheck" type="checkbox">
         </label>
       </div>
 
-      <div class="field">
-        <label for="voiceRoutePref">语音网络路由策略</label>
-        <select id="voiceRoutePref">
-          <option value="auto">自动优选（房主直连优先，掉线/弱网自动切 VPS 中转）</option>
-          <option value="force_vps">强制使用 VPS 语音中转（不经房主转发）</option>
-        </select>
-      </div>
-
-      <label id="voiceRoomPolicyWrap" class="switch-row compact" hidden>
-        <span class="switch-text"><strong>作为房主同步应用到全房</strong><span>房主切换路由策略时将自动同步广播给房间所有成员</span></span>
-        <input id="voiceApplyRoomPolicy" type="checkbox" checked>
-      </label>
+      <details id="voiceAdvancedDetails" class="voice-advanced-details">
+        <summary class="voice-advanced-summary">
+          <span class="voice-advanced-title">高级设置</span>
+          <span id="voiceAdvancedHint" class="voice-advanced-hint">回声消除 / 自动增益已开启 · 自动路由</span>
+        </summary>
+        <div class="voice-advanced-body">
+          <div class="voice-toggles-grid">
+            <label class="switch-row compact">
+              <span class="switch-text"><strong>回声消除 (AEC)</strong><span>消除扬声器外放回声</span></span>
+              <input id="voiceAECCheck" type="checkbox" checked>
+            </label>
+            <label class="switch-row compact">
+              <span class="switch-text"><strong>自动增益 (AGC)</strong><span>降噪后温和平衡远近音量</span></span>
+              <input id="voiceAGCCheck" type="checkbox" checked>
+            </label>
+          </div>
+          <div class="field">
+            <label for="voiceRoutePref">语音网络路由策略</label>
+            <select id="voiceRoutePref">
+              <option value="auto">自动优选（房主直连优先，掉线/弱网自动切 VPS 中转）</option>
+              <option value="force_vps">强制使用 VPS 语音中转（不经房主转发）</option>
+            </select>
+          </div>
+          <label id="voiceRoomPolicyWrap" class="switch-row compact" hidden>
+            <span class="switch-text"><strong>作为房主同步应用到全房</strong><span>房主切换路由策略时将自动同步广播给房间所有成员</span></span>
+            <input id="voiceApplyRoomPolicy" type="checkbox" checked>
+          </label>
+        </div>
+      </details>
 
       <div class="modal-actions">
         <button id="saveVoiceSettingsBtn" class="btn btn-primary" type="button">应用设置</button>

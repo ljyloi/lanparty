@@ -1803,7 +1803,80 @@ tbody tr[data-room]:hover {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
   gap: 8px;
-  margin-bottom: 12px;
+}
+
+.voice-input-mode-grid.vad-only {
+  grid-template-columns: 1fr;
+}
+
+#voicePTTHotkeyWrap[hidden],
+#voiceVADWrap[hidden] {
+  display: none !important;
+}
+
+.voice-advanced-details {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.voice-advanced-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.voice-advanced-summary::-webkit-details-marker {
+  display: none;
+}
+
+.voice-advanced-summary:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.voice-advanced-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.voice-advanced-title::before {
+  content: "▸";
+  display: inline-block;
+  font-size: 11px;
+  color: var(--text-muted);
+  transition: transform 150ms ease;
+}
+
+.voice-advanced-details[open] .voice-advanced-title::before {
+  transform: rotate(90deg);
+}
+
+.voice-advanced-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.voice-advanced-body {
+  display: grid;
+  gap: 10px;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--border);
 }
 
 .switch-row.compact {

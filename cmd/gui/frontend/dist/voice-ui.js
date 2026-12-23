@@ -2089,6 +2089,32 @@
     }
   }
 
+  function updateInputModeUI() {
+    const isPTT = ($('voiceInputMode') && $('voiceInputMode').value) === 'ptt';
+    const row = $('voiceInputModeRow');
+    if (row) row.classList.toggle('vad-only', !isPTT);
+    if ($('voicePTTHotkeyWrap')) $('voicePTTHotkeyWrap').hidden = !isPTT;
+    if ($('voiceVADWrap')) $('voiceVADWrap').hidden = isPTT;
+  }
+
+  function updateAdvancedSummaryHint() {
+    const el = $('voiceAdvancedHint');
+    if (!el) return;
+    const aec = $('voiceAECCheck') ? !!$('voiceAECCheck').checked : !!voiceSettings.aec_enabled;
+    const agc = $('voiceAGCCheck') ? !!$('voiceAGCCheck').checked : !!voiceSettings.agc_enabled;
+    const route = ($('voiceRoutePref') && $('voiceRoutePref').value) || voiceSettings.route_preference || 'auto';
+    let dspText = '回声消除 / 自动增益已开启';
+    if (!aec && !agc) {
+      dspText = '回声消除 / 自动增益已关闭';
+    } else if (!aec) {
+      dspText = '回声消除已关闭 · 自动增益已开启';
+    } else if (!agc) {
+      dspText = '回声消除已开启 · 自动增益已关闭';
+    }
+    const routeText = route === 'force_vps' ? '强制 VPS 中转' : '自动路由';
+    el.textContent = dspText + ' · ' + routeText;
+  }
+
   async function openVoiceSettingsModal() {
     if (backend() && typeof backend().VoiceSettings === 'function') {
       try {
@@ -2109,7 +2135,10 @@
     if ($('voiceAGCCheck')) $('voiceAGCCheck').checked = !!voiceSettings.agc_enabled;
     if ($('voiceLoopbackCheck')) $('voiceLoopbackCheck').checked = !!voiceSettings.loopback_test;
     if ($('voiceRoutePref')) $('voiceRoutePref').value = voiceSettings.route_preference || 'auto';
+    if ($('voiceAdvancedDetails')) $('voiceAdvancedDetails').open = false;
+    updateInputModeUI();
     updateDenoiseRuntimeHint();
+    updateAdvancedSummaryHint();
 
     const st = app() ? app().getStatus() : {};
     const hostPolicyWrap = $('voiceRoomPolicyWrap');
@@ -2411,6 +2440,10 @@
       });
     }
     if ($('saveVoiceSettingsBtn')) $('saveVoiceSettingsBtn').addEventListener('click', saveVoiceSettings);
+    if ($('voiceInputMode')) $('voiceInputMode').addEventListener('change', updateInputModeUI);
+    if ($('voiceAECCheck')) $('voiceAECCheck').addEventListener('change', updateAdvancedSummaryHint);
+    if ($('voiceAGCCheck')) $('voiceAGCCheck').addEventListener('change', updateAdvancedSummaryHint);
+    if ($('voiceRoutePref')) $('voiceRoutePref').addEventListener('change', updateAdvancedSummaryHint);
     if ($('voiceVADThreshold')) $('voiceVADThreshold').addEventListener('input', updateVADThresholdUI);
     if ($('voiceDenoiseCheck')) {
       $('voiceDenoiseCheck').addEventListener('change', function () {
