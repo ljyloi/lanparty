@@ -1256,8 +1256,13 @@
     const peers = voiceState.peers || [];
     const cfg = app() ? app().getServerConfig() : { playerName: 'Player' };
     const selfName = cfg.playerName || 'Player';
-    const membersKey = voiceState.channel_id + '|' + selfName + '|' + peers.map(function (p) {
-      return p.peer_id + ':' + (p.player_name || '') + ':' + (p.local_muted ? 1 : 0);
+    const roomSt = app() ? app().getStatus() : {};
+    const decoupledVoiceHub = !!(roomSt && roomSt.running &&
+      roomSt.room_code && voiceState.channel_id === roomSt.room_code &&
+      roomSt.topology_mode !== 'mesh' &&
+      roomSt.hub_peer_id && roomSt.owner_peer_id && String(roomSt.hub_peer_id) !== String(roomSt.owner_peer_id));
+    const membersKey = voiceState.channel_id + '|' + selfName + '|' + (decoupledVoiceHub ? 1 : 0) + '|' + peers.map(function (p) {
+      return p.peer_id + ':' + (p.player_name || '') + ':' + (p.local_muted ? 1 : 0) + ':' + (p.is_host ? 1 : 0);
     }).join(',');
 
     if (!force && membersKey === lastActiveMembersKey && !wrap.hidden) {
@@ -1333,9 +1338,6 @@
       pill.setAttribute('data-voice-peer-dot', String(p.peer_id));
       applyPillAppearance(pill, p.speaking, p.muted, p.deafened, p.local_muted);
 
-      const roomSt = app() ? app().getStatus() : {};
-      const decoupledVoiceHub = !!(roomSt && roomSt.running && roomSt.topology_mode !== 'mesh' &&
-        roomSt.hub_peer_id && roomSt.owner_peer_id && String(roomSt.hub_peer_id) !== String(roomSt.owner_peer_id));
       const nameEl = document.createElement('span');
       nameEl.className = 'voice-active-member-name';
       nameEl.textContent = (p.player_name || ('Peer ' + p.peer_id)) + (p.is_host ? (decoupledVoiceHub ? ' (语音中心)' : ' (房主)') : '');

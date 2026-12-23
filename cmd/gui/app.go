@@ -382,7 +382,19 @@ func (a *App) beforeClose(ctx context.Context) (prevent bool) {
 	isOwner := a.status.IsOwner
 	isHub := a.status.IsHub
 	topoMode := a.status.TopologyMode
-	memberCount := len(a.roster)
+	topoRev := a.status.TopologyRev
+	memberCount := 0
+	for _, m := range a.roster {
+		if m.Online {
+			memberCount++
+		}
+	}
+	if memberCount == 0 && running {
+		memberCount = len(a.roster)
+		if memberCount == 0 {
+			memberCount = 1
+		}
+	}
 	a.mu.Unlock()
 
 	if force {
@@ -417,6 +429,7 @@ func (a *App) beforeClose(ctx context.Context) (prevent bool) {
 			"is_owner":         isOwner,
 			"is_hub":           isHub,
 			"topology_mode":    topoMode,
+			"topology_rev":     topoRev,
 			"member_count":     memberCount,
 			"in_room":          running,
 			"in_voice":         inVoice,
@@ -958,11 +971,11 @@ func (a *App) StartAgent(req ConnectRequest) error {
 			if a.streamBridge != nil {
 				_, _ = a.streamBridge.ensureStarted()
 			}
-			a.emit("stream:state", eng.Snapshot())
+			a.emit("stream:state", toStreamTelemetryView(eng.Snapshot()))
 		}),
 		agent.WithStreamCallbacks(
 			func(snap stream.TelemetrySnapshot) {
-				a.emit("stream:state", snap)
+				a.emit("stream:state", toStreamTelemetryView(snap))
 			},
 			func(frame stream.DecodedFrame) {
 				if a.streamBridge != nil {
@@ -1161,14 +1174,13 @@ func (a *App) StartAgent(req ConnectRequest) error {
 				Reason:      evt.Reason,
 			}
 			a.mu.Unlock()
-			if isLiveOwner || isLiveVoiceHub {
-				a.voice.mu.Lock()
-				eng := a.voice.engine
-				inRoom := a.voice.inGameRoom
-				a.voice.mu.Unlock()
-				if inRoom && eng != nil {
-					eng.SetSuppressHostRecovery(false)
-				}
+			a.voice.mu.Lock()
+			eng := a.voice.engine
+			inRoom := a.voice.inGameRoom
+			wantVPS := a.voice.settings.RoutePreference == "force_vps"
+			a.voice.mu.Unlock()
+			if inRoom && eng != nil {
+				eng.SetSuppressHostRecovery(!isLiveOwner && !isLiveVoiceHub && wantVPS)
 			}
 			a.emit("agent:state", status)
 			a.emit("topology:update", topoEvt)

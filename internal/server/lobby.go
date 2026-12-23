@@ -555,9 +555,17 @@ func (l *Lobby) JoinOrResumeWithTopology(req protocol.JoinRoomRequest) (*Member,
 			return nil, nil, nil, nil, false, ErrInvalidPassword
 		}
 		// Reject legacy clients (without dynamic topology support) from joining a room already
-		// running Mesh or a decoupled Star Hub so they never mount a broken tunnel.
-		if !capable && (room.TopologyMode != protocol.TopologyStar || room.HubPeerID != room.OwnerPeerID) {
-			return nil, nil, nil, nil, false, fmt.Errorf("%w: room is using dynamic topology", ErrUpgradeRequired)
+		// running Mesh, a decoupled Star Hub, or a migrated non-default Hub IP so they never
+		// mount a broken tunnel or poison dynamic topology transitions for v0.7.0 members.
+		if !capable {
+			hub := room.hubLocked()
+			if room.TopologyMode != protocol.TopologyStar ||
+				room.HubPeerID != room.OwnerPeerID ||
+				room.TopologyRev > 1 ||
+				hub == nil ||
+				hub.VirtualIP != DefaultHostIP {
+				return nil, nil, nil, nil, false, fmt.Errorf("%w: room is using dynamic topology", ErrUpgradeRequired)
+			}
 		}
 		if len(room.Members) >= room.MaxPlayers {
 			return nil, nil, nil, nil, false, ErrRoomFull
@@ -917,23 +925,37 @@ func (l *Lobby) removeMemberLocked(roomCode string, room *Room, member *Member) 
 		}
 	}
 
-	// Backward-compatibility guardrail for deployed v0.6.1 agents:
-	// if the host left and NO remaining member supports dynamic topology, close the room
-	// cleanly with RoomClosed=true so legacy clients exit instead of becoming zombie tunnels.
-	if (wasOwner || wasHub) && !room.anyMemberSupportsDynamicTopologyLocked() {
-		evicted := make([]uint64, 0, len(room.Members)+1)
-		evicted = append(evicted, member.PeerID)
-		for pid := range room.Members {
-			evicted = append(evicted, pid)
+	evictedPeers := []uint64{member.PeerID}
+
+	// Backward-compatibility guardrail for deployed v0.6.x agents:
+	// when the Owner or Hub leaves, any legacy member that cannot process MsgRoomTopologyUpdate
+	// would become a blackholed 0-peer zombie (and block future topology changes). Evict legacy
+	// members cleanly, and close the room if no dynamic-topology-capable members remain.
+	if wasOwner || wasHub {
+		if !room.anyMemberSupportsDynamicTopologyLocked() {
+			evicted := make([]uint64, 0, len(room.Members)+1)
+			evicted = append(evicted, member.PeerID)
+			for pid := range room.Members {
+				evicted = append(evicted, pid)
+			}
+			delete(l.rooms, roomCode)
+			return LeaveResult{
+				Left:               snapshot,
+				EvictedPeerIDs:     evicted,
+				RoomClosed:         true,
+				PrevMode:           prevMode,
+				PrevHubPeerID:      prevHub,
+				PrevVoiceHubPeerID: prevVoiceHub,
+			}
 		}
-		delete(l.rooms, roomCode)
-		return LeaveResult{
-			Left:               snapshot,
-			EvictedPeerIDs:     evicted,
-			RoomClosed:         true,
-			PrevMode:           prevMode,
-			PrevHubPeerID:      prevHub,
-			PrevVoiceHubPeerID: prevVoiceHub,
+		for pid, m := range room.Members {
+			if !m.SupportsDynamicTopology {
+				evictedPeers = append(evictedPeers, pid)
+				delete(room.Members, pid)
+				if octet, parsed := parseLastOctet(m.VirtualIP); parsed {
+					delete(room.UsedIPs, octet)
+				}
+			}
 		}
 	}
 
@@ -964,7 +986,10 @@ func (l *Lobby) removeMemberLocked(roomCode string, room *Room, member *Member) 
 		topo.PrevMode = prevMode
 		topo.PrevHubPeerID = prevHub
 		topo.PrevVoiceHubPeerID = prevVoiceHub
-		if room.Stream != nil && (wasHub || (room.TopologyMode == protocol.TopologyMesh && wasOwner)) {
+		// Only recompute the stream tree if the broadcaster is NOT departing (otherwise
+		// HandleStreamPeerUnavailable terminates the stream and topo.StreamSync must stay nil
+		// so applyTopologyTransitionLocked does not resurrect a dead stream).
+		if room.Stream != nil && room.Stream.info.StreamerPeerID != member.PeerID && (wasHub || (room.TopologyMode == protocol.TopologyMesh && wasOwner)) {
 			placed := l.recomputeTreeLocked(room, time.Now())
 			l.pruneUnplacedAndRefreshLocked(room, placed)
 			evt := l.streamSyncLocked(room)
@@ -973,7 +998,7 @@ func (l *Lobby) removeMemberLocked(roomCode string, room *Room, member *Member) 
 	}
 	return LeaveResult{
 		Left:               snapshot,
-		EvictedPeerIDs:     []uint64{member.PeerID},
+		EvictedPeerIDs:     evictedPeers,
 		RoomClosed:         false,
 		PrevMode:           prevMode,
 		PrevHubPeerID:      prevHub,

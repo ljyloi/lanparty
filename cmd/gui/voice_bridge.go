@@ -1256,19 +1256,30 @@ func (a *App) handleRoomSignalingError(ep protocol.ErrorPayload) {
 		return
 	}
 
-	a.voice.mu.Lock()
-	errCh := a.voice.joinErrCh
-	if errCh != nil {
-		a.voice.joinWaitCh = nil
-		a.voice.joinErrCh = nil
-		a.voice.joinWaitChannel = ""
+	// Topology/owner control-plane errors must NEVER hijack a concurrent JoinVoiceChannel wait.
+	isTopologyErr := ep.Code == "upgrade_required" ||
+		ep.Code == "unsupported_type" ||
+		strings.Contains(lowerMsg, "topology") ||
+		strings.Contains(lowerMsg, "owner")
+
+	var errCh chan error
+	if !isTopologyErr {
+		a.voice.mu.Lock()
+		errCh = a.voice.joinErrCh
+		if errCh != nil {
+			a.voice.joinWaitCh = nil
+			a.voice.joinErrCh = nil
+			a.voice.joinWaitChannel = ""
+		}
+		a.voice.mu.Unlock()
 	}
-	a.voice.mu.Unlock()
 
 	msg := rawMsg
 	switch {
 	case ep.Code == "upgrade_required":
 		msg = "房间内存在旧版本客户端，需全员升级后才能切换拓扑或转让房主"
+	case ep.Code == "unsupported_type":
+		msg = "当前信令服务端版本较旧，不支持动态拓扑切换或房主转让（请升级服务端至 v0.7.0+）"
 	case strings.Contains(lowerMsg, "topology switch cooldown"):
 		msg = "拓扑切换过于频繁，请稍候再试"
 	case msg == "":
@@ -1684,12 +1695,14 @@ func (a *App) SetVoiceRoutePreference(pref string, applyRoomPolicy bool) voice.T
 	chanID := a.voice.channelID
 	a.voice.mu.Unlock()
 
-	if inRoom && chanID != "" {
-		a.mu.Lock()
-		sig := a.agentSig
-		isOwner, isVoiceHub := a.localVoiceRolesLocked()
-		a.mu.Unlock()
+	a.mu.Lock()
+	sig := a.agentSig
+	roomRunning := a.status.Running
+	roomCode := a.status.RoomCode
+	isOwner, isVoiceHub := a.localVoiceRolesLocked()
+	a.mu.Unlock()
 
+	if inRoom && chanID != "" {
 		if isOwner {
 			if applyRoomPolicy {
 				if eng != nil {
@@ -1721,16 +1734,28 @@ func (a *App) SetVoiceRoutePreference(pref string, applyRoomPolicy bool) voice.T
 		} else if isVoiceHub {
 			// Active decoupled Star Voice Hub cannot unilaterally degrade its own HostSFU via
 			// guest degraded reports (which would trigger a 10s HostSFU re-announce flap loop).
+			if pref == "force_vps" {
+				a.voice.mu.Lock()
+				a.voice.settings.RoutePreference = "auto"
+				a.voice.mu.Unlock()
+			}
 			if eng != nil {
 				eng.SetSuppressHostRecovery(false)
 				synced := s
 				synced.RoutePreference = "auto"
 				eng.SetSettings(synced)
 			}
+			const hubNote = "当前本机担任房间语音转发中心，无法单方面强制走 VPS 中转；如需全房切换，请由房主在语音设置中开启同步策略"
 			a.emit("agent:log", LogEvent{
 				Tag:     "voice",
-				Message: "当前本机担任房间语音转发中心；如需全房强制走 VPS 中转，请由房主在语音设置中开启同步策略",
+				Message: hubNote,
 			})
+			if pref == "force_vps" {
+				a.emit("agent:error", map[string]string{
+					"code":    "voice_hub_policy",
+					"message": hubNote,
+				})
+			}
 		} else {
 			// Keep regular guest engine synced to server's room route (never split-brain locally),
 			// suppress automatic recovery to Host SFU while force_vps is desired, and notify server.
@@ -1753,8 +1778,17 @@ func (a *App) SetVoiceRoutePreference(pref string, applyRoomPolicy bool) voice.T
 				})
 			}
 		}
-	} else if eng != nil {
-		eng.SetSettings(s)
+	} else {
+		// Allow Room Owner to push room-wide voice policy even before joining voice themselves.
+		if roomRunning && roomCode != "" && isOwner && applyRoomPolicy && sig != nil {
+			_ = sig.Send(protocol.MsgVoiceSetPolicy, protocol.VoiceSetPolicyRequest{
+				ChannelID: roomCode,
+				ForceVPS:  pref == "force_vps",
+			})
+		}
+		if eng != nil {
+			eng.SetSettings(s)
+		}
 	}
 
 	snap := a.VoiceState()

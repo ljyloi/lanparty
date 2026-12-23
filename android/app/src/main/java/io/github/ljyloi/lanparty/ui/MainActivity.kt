@@ -688,6 +688,18 @@ private fun TunnelStatusAndStreamingCard(
             }
 
             if (state.virtualIp.isNotBlank()) {
+                val otherOnline = state.members.firstOrNull { !it.isSelf && it.online && it.virtualIp.isNotBlank() }
+                val remoteHostIp = when {
+                    state.hostIp.isNotBlank() && state.hostIp != state.virtualIp -> state.hostIp
+                    otherOnline != null -> otherOnline.virtualIp
+                    else -> ""
+                }
+                val hostBoxLabel = when {
+                    state.isOwner && state.hostIp == state.virtualIp -> "房主 (本机)"
+                    state.topologyMode == "mesh" -> "全互联 Mesh · 房主 IP"
+                    state.hubIp.isNotBlank() && state.hostIp.isNotBlank() && state.hubIp != state.hostIp -> "房主 IP (中心 ${state.hubIp})"
+                    else -> "房主 / 主机 IP"
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -700,19 +712,20 @@ private fun TunnelStatusAndStreamingCard(
                     )
                     MetricBox(
                         modifier = Modifier.weight(1f),
-                        label = "房主 / 主机 IP",
-                        value = state.hostIp.ifBlank { "10.10.0.1" },
+                        label = hostBoxLabel,
+                        value = remoteHostIp.ifBlank { state.hostIp.ifBlank { "-" } },
                         accent = AccentEmerald,
                     )
                 }
 
-                val targetHostIp = state.hostIp.ifBlank { "10.10.0.1" }
+                val targetHostIp = remoteHostIp
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Button(
-                        onClick = { onOpenMoonlight(targetHostIp) },
+                        onClick = { if (targetHostIp.isNotBlank()) onOpenMoonlight(targetHostIp) },
+                        enabled = targetHostIp.isNotBlank(),
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = AccentEmerald,
@@ -725,7 +738,8 @@ private fun TunnelStatusAndStreamingCard(
                         Text("启动 Moonlight", fontSize = 13.sp, fontWeight = FontWeight.Bold)
                     }
                     OutlinedButton(
-                        onClick = { onCopyHostIp(targetHostIp) },
+                        onClick = { if (targetHostIp.isNotBlank()) onCopyHostIp(targetHostIp) },
+                        enabled = targetHostIp.isNotBlank(),
                         border = BorderStroke(1.dp, BorderSubtle),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                     ) {
@@ -734,8 +748,8 @@ private fun TunnelStatusAndStreamingCard(
                         Text("复制 IP", color = TextPrimary, fontSize = 12.sp)
                     }
                     OutlinedButton(
-                        onClick = { onPingHost(targetHostIp) },
-                        enabled = !pingLoading,
+                        onClick = { if (targetHostIp.isNotBlank()) onPingHost(targetHostIp) },
+                        enabled = !pingLoading && targetHostIp.isNotBlank(),
                         border = BorderStroke(1.dp, BorderSubtle),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                     ) {
@@ -1073,9 +1087,15 @@ private fun MembersCard(members: List<MemberUi>) {
                                     fontFamily = FontFamily.Monospace,
                                 )
                             }
+                            val roleLabel = when {
+                                m.isOwner && m.isHub -> "房主·转发中心"
+                                m.isOwner -> "房主"
+                                m.isHub -> "转发中心"
+                                else -> "成员"
+                            }
                             Text(
                                 text = listOfNotNull(
-                                    if (m.role == "host") "房主" else "成员",
+                                    roleLabel,
                                     m.networkLabel.takeIf { it.isNotBlank() },
                                     formatThroughput(m.rxBps, m.txBps),
                                 ).joinToString(" · "),

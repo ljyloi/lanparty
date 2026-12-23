@@ -190,6 +190,11 @@ class LanPartyVpnService : VpnService() {
                 roomCode = "",
                 virtualIp = "",
                 hostIp = "",
+                hubIp = "",
+                topologyMode = "star",
+                topologyRev = 0L,
+                isOwner = false,
+                isHub = false,
                 subnetCidr = "",
                 hostPathKind = "",
                 hostPathTier = "",
@@ -389,8 +394,14 @@ class LanPartyVpnService : VpnService() {
                 }
                 val latest = VpnStateStore.state.value
                 when (type) {
-                    "ready", "path", "snapshot", "signaling" -> {
+                    "ready", "path", "snapshot", "signaling", "topology" -> {
                         notifSubtitle = buildNotificationText(latest)
+                    }
+                    "error" -> {
+                        val errMsg = evt.optString("message").ifBlank { evt.optString("error") }
+                        if (errMsg.isNotBlank()) {
+                            VpnStateStore.updateState { cur -> cur.copy(lastError = errMsg) }
+                        }
                     }
                     "stopped" -> {
                         val err = evt.optString("error")

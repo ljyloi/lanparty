@@ -333,21 +333,213 @@ func (a *App) StreamBridgeInfo() (StreamBridgeInfo, error) {
 	return a.streamBridge.ensureStarted()
 }
 
+// StreamChildEndpointView is a JS-safe DTO for protocol.StreamChildEndpoint with stringified PeerID.
+type StreamChildEndpointView struct {
+	PeerID     string `json:"peer_id"`
+	PlayerName string `json:"player_name,omitempty"`
+	VirtualIP  string `json:"virtual_ip"`
+	StreamPort uint16 `json:"stream_port"`
+}
+
+// StreamTreeEdgeView is a JS-safe DTO for protocol.StreamTreeEdge with stringified PeerIDs.
+type StreamTreeEdgeView struct {
+	PeerID           string                    `json:"peer_id"`
+	PlayerName       string                    `json:"player_name,omitempty"`
+	VirtualIP        string                    `json:"virtual_ip"`
+	StreamPort       uint16                    `json:"stream_port"`
+	Depth            int                       `json:"depth"`
+	ParentPeerID     string                    `json:"parent_peer_id,omitempty"`
+	ParentIP         string                    `json:"parent_virtual_ip,omitempty"`
+	ParentPort       uint16                    `json:"parent_port,omitempty"`
+	Children         []StreamChildEndpointView `json:"children,omitempty"`
+	AllowRelay       bool                      `json:"allow_relay"`
+	UploadBudgetMbps int                       `json:"upload_budget_mbps"`
+	DecodeHint       string                    `json:"decode_hint,omitempty"`
+}
+
+// StreamTopologyView is a JS-safe DTO for protocol.StreamTopologyEvent.
+type StreamTopologyView struct {
+	RoomCode        string               `json:"room_code"`
+	StreamID        string               `json:"stream_id"`
+	Version         uint64               `json:"version"`
+	Active          bool                 `json:"active"`
+	NegotiatedCodec protocol.StreamCodec `json:"negotiated_codec,omitempty"`
+	Nodes           []StreamTreeEdgeView `json:"nodes,omitempty"`
+}
+
+// StreamInfoView is a JS-safe DTO for protocol.StreamInfo with stringified StreamerPeerID.
+type StreamInfoView struct {
+	StreamID         string                 `json:"stream_id"`
+	StreamerPeerID   string                 `json:"streamer_peer_id"`
+	StreamerName     string                 `json:"streamer_name"`
+	StreamerIP       string                 `json:"streamer_virtual_ip"`
+	StreamPort       uint16                 `json:"stream_port"`
+	Title            string                 `json:"title,omitempty"`
+	Codec            protocol.StreamCodec   `json:"codec"`
+	Encoders         []protocol.StreamCodec `json:"encoders,omitempty"`
+	Width            int                    `json:"width"`
+	Height           int                    `json:"height"`
+	FPS              int                    `json:"fps"`
+	BitrateKbps      int                    `json:"bitrate_kbps"`
+	UploadBudgetMbps int                    `json:"upload_budget_mbps"`
+	AudioEnabled     bool                   `json:"audio_enabled"`
+	StartedAtMs      int64                  `json:"started_at_ms"`
+	ViewerCount      int                    `json:"viewer_count"`
+}
+
+// StreamTelemetryView is a JS-safe GUI view of stream.TelemetrySnapshot where all 64-bit
+// PeerID fields are encoded as strings so WebView JSON.parse never loses precision above 2^53-1.
+type StreamTelemetryView struct {
+	RoomActive         bool                      `json:"room_active"`
+	Mode               string                    `json:"mode"`
+	Stream             *StreamInfoView           `json:"stream,omitempty"`
+	Topology           *StreamTopologyView       `json:"topology,omitempty"`
+	LocalPeerID        string                    `json:"local_peer_id"`
+	LocalPort          uint16                    `json:"local_port"`
+	Depth              int                       `json:"depth"`
+	ParentPeerID       string                    `json:"parent_peer_id,omitempty"`
+	ParentName         string                    `json:"parent_name,omitempty"`
+	ParentPathLabel    string                    `json:"parent_path_label,omitempty"`
+	Children           []StreamChildEndpointView `json:"children,omitempty"`
+	Codec              protocol.StreamCodec      `json:"codec,omitempty"`
+	DecodeHint         string                    `json:"decode_hint,omitempty"`
+	Width              int                       `json:"width"`
+	Height             int                       `json:"height"`
+	FPS                int                       `json:"fps"`
+	TargetBitrateKbps  int                       `json:"target_bitrate_kbps"`
+	SendKbps           uint32                    `json:"send_kbps"`
+	RecvKbps           uint32                    `json:"recv_kbps"`
+	RelayMbps          float64                   `json:"relay_mbps"`
+	LossPercent        float64                   `json:"loss_percent"`
+	RTTMs              int                       `json:"rtt_ms"`
+	PacketsSent        uint64                    `json:"packets_sent"`
+	PacketsRecv        uint64                    `json:"packets_recv"`
+	FramesDelivered    uint64                    `json:"frames_delivered"`
+	NACKsSent          uint64                    `json:"nacks_sent"`
+	LocalNACKHits      uint64                    `json:"local_nack_hits"`
+	BulkDropped        uint64                    `json:"bulk_dropped"`
+	AllowRelay         bool                      `json:"allow_relay"`
+	UploadBudgetMbps   int                       `json:"upload_budget_mbps"`
+	RelayBlocked       bool                      `json:"relay_blocked"`
+	RelayBlockedReason string                    `json:"relay_blocked_reason,omitempty"`
+	PausedByBackground bool                      `json:"paused_by_background"`
+}
+
+func toStreamChildViews(children []protocol.StreamChildEndpoint) []StreamChildEndpointView {
+	if len(children) == 0 {
+		return nil
+	}
+	out := make([]StreamChildEndpointView, 0, len(children))
+	for _, c := range children {
+		out = append(out, StreamChildEndpointView{
+			PeerID:     formatOptionalPeerID(c.PeerID),
+			PlayerName: c.PlayerName,
+			VirtualIP:  c.VirtualIP,
+			StreamPort: c.StreamPort,
+		})
+	}
+	return out
+}
+
+func toStreamTelemetryView(s stream.TelemetrySnapshot) StreamTelemetryView {
+	out := StreamTelemetryView{
+		RoomActive:         s.RoomActive,
+		Mode:               s.Mode,
+		LocalPeerID:        formatOptionalPeerID(s.LocalPeerID),
+		LocalPort:          s.LocalPort,
+		Depth:              s.Depth,
+		ParentPeerID:       formatOptionalPeerID(s.ParentPeerID),
+		ParentName:         s.ParentName,
+		ParentPathLabel:    s.ParentPathLabel,
+		Children:           toStreamChildViews(s.Children),
+		Codec:              s.Codec,
+		DecodeHint:         s.DecodeHint,
+		Width:              s.Width,
+		Height:             s.Height,
+		FPS:                s.FPS,
+		TargetBitrateKbps:  s.TargetBitrateKbps,
+		SendKbps:           s.SendKbps,
+		RecvKbps:           s.RecvKbps,
+		RelayMbps:          s.RelayMbps,
+		LossPercent:        s.LossPercent,
+		RTTMs:              s.RTTMs,
+		PacketsSent:        s.PacketsSent,
+		PacketsRecv:        s.PacketsRecv,
+		FramesDelivered:    s.FramesDelivered,
+		NACKsSent:          s.NACKsSent,
+		LocalNACKHits:      s.LocalNACKHits,
+		BulkDropped:        s.BulkDropped,
+		AllowRelay:         s.AllowRelay,
+		UploadBudgetMbps:   s.UploadBudgetMbps,
+		RelayBlocked:       s.RelayBlocked,
+		RelayBlockedReason: s.RelayBlockedReason,
+		PausedByBackground: s.PausedByBackground,
+	}
+	if s.Stream != nil {
+		out.Stream = &StreamInfoView{
+			StreamID:         s.Stream.StreamID,
+			StreamerPeerID:   formatOptionalPeerID(s.Stream.StreamerPeerID),
+			StreamerName:     s.Stream.StreamerName,
+			StreamerIP:       s.Stream.StreamerIP,
+			StreamPort:       s.Stream.StreamPort,
+			Title:            s.Stream.Title,
+			Codec:            s.Stream.Codec,
+			Encoders:         append([]protocol.StreamCodec(nil), s.Stream.Encoders...),
+			Width:            s.Stream.Width,
+			Height:           s.Stream.Height,
+			FPS:              s.Stream.FPS,
+			BitrateKbps:      s.Stream.BitrateKbps,
+			UploadBudgetMbps: s.Stream.UploadBudgetMbps,
+			AudioEnabled:     s.Stream.AudioEnabled,
+			StartedAtMs:      s.Stream.StartedAtMs,
+			ViewerCount:      s.Stream.ViewerCount,
+		}
+	}
+	if s.Topology != nil {
+		nodes := make([]StreamTreeEdgeView, 0, len(s.Topology.Nodes))
+		for _, n := range s.Topology.Nodes {
+			nodes = append(nodes, StreamTreeEdgeView{
+				PeerID:           formatOptionalPeerID(n.PeerID),
+				PlayerName:       n.PlayerName,
+				VirtualIP:        n.VirtualIP,
+				StreamPort:       n.StreamPort,
+				Depth:            n.Depth,
+				ParentPeerID:     formatOptionalPeerID(n.ParentPeerID),
+				ParentIP:         n.ParentIP,
+				ParentPort:       n.ParentPort,
+				Children:         toStreamChildViews(n.Children),
+				AllowRelay:       n.AllowRelay,
+				UploadBudgetMbps: n.UploadBudgetMbps,
+				DecodeHint:       n.DecodeHint,
+			})
+		}
+		out.Topology = &StreamTopologyView{
+			RoomCode:        s.Topology.RoomCode,
+			StreamID:        s.Topology.StreamID,
+			Version:         s.Topology.Version,
+			Active:          s.Topology.Active,
+			NegotiatedCodec: s.Topology.NegotiatedCodec,
+			Nodes:           nodes,
+		}
+	}
+	return out
+}
+
 // StreamState returns the live stream engine's current telemetry & relay tree snapshot.
-func (a *App) StreamState() stream.TelemetrySnapshot {
+func (a *App) StreamState() StreamTelemetryView {
 	a.mu.Lock()
 	eng := a.streamEng
 	allowRelay := a.streamAllowRelay
 	budget := a.streamUploadBudgetMbps
 	a.mu.Unlock()
 	if eng == nil {
-		return stream.TelemetrySnapshot{
+		return StreamTelemetryView{
 			Mode:             "idle",
 			AllowRelay:       allowRelay,
 			UploadBudgetMbps: budget,
 		}
 	}
-	return eng.Snapshot()
+	return toStreamTelemetryView(eng.Snapshot())
 }
 
 // StartLiveStream acquires the room's single-broadcaster lock and starts live streaming.

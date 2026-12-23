@@ -413,10 +413,25 @@ function isLocalRoomOwner() {
   return currentStatus.role === 'host';
 }
 
+let ownerTransferPending = false;
+
+function serverSupportsDynamicTopology() {
+  return !!(currentStatus && Number(currentStatus.topology_rev) > 0);
+}
+
+function syncMemberRoleButtonsDisabled() {
+  const disabled = !!(topologySwitchPending || ownerTransferPending);
+  document.querySelectorAll('.member-role-btn').forEach(function (btn) {
+    btn.disabled = disabled;
+  });
+}
+
 function renderTopologyControls() {
   const running = !!(currentStatus && currentStatus.running);
   const mode = currentTopologyMode();
   const isOwner = isLocalRoomOwner();
+  const topoSupported = serverSupportsDynamicTopology();
+  const busy = topologySwitchPending || ownerTransferPending;
   const starBtn = $('topoModeStarBtn');
   const meshBtn = $('topoModeMeshBtn');
   const hubWrap = $('topoHubPickerWrap');
@@ -430,19 +445,27 @@ function renderTopologyControls() {
   }
   if (starBtn) {
     starBtn.classList.toggle('active', mode !== 'mesh');
-    starBtn.disabled = !running || !isOwner || topologySwitchPending;
+    starBtn.disabled = !running || !isOwner || !topoSupported || busy;
   }
   if (meshBtn) {
     meshBtn.classList.toggle('active', mode === 'mesh');
-    meshBtn.disabled = !running || !isOwner || topologySwitchPending;
+    meshBtn.disabled = !running || !isOwner || !topoSupported || busy;
   }
   if (hint) {
-    hint.hidden = !running || isOwner;
+    if (running && isOwner && !topoSupported) {
+      hint.textContent = '当前信令服务端版本较旧（v0.6.x），升级服务端至 v0.7.0+ 后支持热切拓扑与房主转让';
+      hint.hidden = false;
+    } else if (running && !isOwner) {
+      hint.textContent = '仅当前房主可切换星形/网状拓扑或指定转发中心';
+      hint.hidden = false;
+    } else {
+      hint.hidden = true;
+    }
   }
 
   const onlineMembers = (currentMembers || []).filter(function (m) { return m.online && m.peer_id; });
   if (hubWrap && hubSelect) {
-    const showHubPicker = running && isOwner && mode === 'star' && onlineMembers.length > 0;
+    const showHubPicker = running && isOwner && topoSupported && mode === 'star' && onlineMembers.length > 0;
     hubWrap.hidden = !showHubPicker;
     if (showHubPicker) {
       const currentHubID = (currentStatus && currentStatus.hub_peer_id) ||
@@ -461,13 +484,14 @@ function renderTopologyControls() {
         hubSelect.dataset.renderSig = sig;
       }
       hubSelect.value = String(currentHubID);
-      hubSelect.disabled = topologySwitchPending;
+      hubSelect.disabled = busy;
     }
   }
 
   if (tip) {
     tip.hidden = !(running && mode === 'mesh' && (currentMembers || []).length > 8);
   }
+  syncMemberRoleButtonsDisabled();
 }
 
 async function switchRoomTopology(mode, hubPeerID) {
@@ -475,7 +499,11 @@ async function switchRoomTopology(mode, hubPeerID) {
     toast('只有当前房主才能切换房间网络拓扑');
     return;
   }
-  if (topologySwitchPending) return;
+  if (!serverSupportsDynamicTopology()) {
+    toast('当前信令服务端版本较旧，不支持动态拓扑切换（请升级服务端至 v0.7.0+）');
+    return;
+  }
+  if (topologySwitchPending || ownerTransferPending) return;
   topologySwitchPending = true;
   renderTopologyControls();
   try {
@@ -486,7 +514,7 @@ async function switchRoomTopology(mode, hubPeerID) {
       const target = (currentMembers || []).find(function (m) { return String(m.peer_id) === String(hubPeerID); });
       toast('已请求将星形转发中心切换为 ' + (target ? target.player_name : '指定成员'), true);
     } else {
-      toast('已请求热切换为星形 Star 拓扑', true);
+      toast('已请求热切换为星形 Star 拓扑（自动优选中心）', true);
     }
   } catch (err) {
     toast(errorText(err));
@@ -503,13 +531,25 @@ async function transferRoomOwnerTo(peerID, playerName) {
     toast('只有当前房主才能转让房主权限');
     return;
   }
+  if (!serverSupportsDynamicTopology()) {
+    toast('当前信令服务端版本较旧，不支持房主转让（请升级服务端至 v0.7.0+）');
+    return;
+  }
+  if (ownerTransferPending || topologySwitchPending) return;
   const ok = window.confirm('确定将房主权限转让给「' + (playerName || '该成员') + '」吗？\n转让后对方将获得切换拓扑与管理房间的权限，现有连接不会中断。');
   if (!ok) return;
+  ownerTransferPending = true;
+  renderTopologyControls();
   try {
     await backend().TransferRoomOwner(String(peerID));
     toast('已发送房主转让请求给 ' + (playerName || '指定成员'), true);
   } catch (err) {
     toast(errorText(err));
+  } finally {
+    setTimeout(function () {
+      ownerTransferPending = false;
+      renderTopologyControls();
+    }, 420);
   }
 }
 
@@ -660,7 +700,7 @@ function renderTopology(members) {
 
       const rawName = (m.is_owner ? '👑' : '') + (m.player_name || 'Player');
       const dispName = (rawName.length > 10 ? (rawName.slice(0, 9) + '…') : rawName) + (m.is_self ? '(我)' : '');
-      const nameY = isTopHalf ? (n.y - 22) : (n.y + 26);
+      const nameY = isTopHalf ? (n.y - 25) : (n.y + 29);
       const nameTxt = svgEl('text', {
         x: n.x, y: nameY, 'text-anchor': 'middle',
         fill: m.is_self ? cText : cTextSec,
@@ -801,8 +841,8 @@ function renderTopology(members) {
 
     const rawName = (m.is_owner ? '👑' : '') + (m.player_name || 'Player');
     const dispName = (rawName.length > 11 ? (rawName.slice(0, 10) + '…') : rawName) + (m.is_self ? ' (我)' : '');
-    const nameY = isTopHalf ? (n.y - 22) : (n.y + 27);
-    const natY = isTopHalf ? (n.y - 35) : (n.y + 38);
+    const nameY = isTopHalf ? (n.y - 24) : (n.y + 29);
+    const natY = isTopHalf ? (n.y - 36) : (n.y + 41);
 
     const nameTxt = svgEl('text', {
       x: n.x, y: nameY, 'text-anchor': 'middle',
@@ -932,7 +972,8 @@ function renderMembers(members) {
   }
 
   const topoMode = currentTopologyMode();
-  const canManage = isLocalRoomOwner();
+  const canManage = isLocalRoomOwner() && serverSupportsDynamicTopology();
+  const roleBtnsBusy = !!(topologySwitchPending || ownerTransferPending);
 
   currentMembers.forEach(function (m) {
     const row = document.createElement('tr');
@@ -1048,6 +1089,7 @@ function renderMembers(members) {
         const selfHubBtn = document.createElement('button');
         selfHubBtn.type = 'button';
         selfHubBtn.className = 'copy-mini member-role-btn hub-btn';
+        selfHubBtn.disabled = roleBtnsBusy;
         selfHubBtn.textContent = '⭐ 中心';
         selfHubBtn.title = '将星形拓扑转发中心切回本机（热切换，不断线）';
         selfHubBtn.addEventListener('click', function () {
@@ -1084,6 +1126,7 @@ function renderMembers(members) {
         const hubBtn = document.createElement('button');
         hubBtn.type = 'button';
         hubBtn.className = 'copy-mini member-role-btn hub-btn';
+        hubBtn.disabled = roleBtnsBusy;
         hubBtn.textContent = '⭐ 中心';
         hubBtn.title = '将 ' + m.player_name + ' 设为星形拓扑转发中心（热切换，不断线）';
         hubBtn.addEventListener('click', function () {
@@ -1095,6 +1138,7 @@ function renderMembers(members) {
         const ownerBtn = document.createElement('button');
         ownerBtn.type = 'button';
         ownerBtn.className = 'copy-mini member-role-btn owner-btn';
+        ownerBtn.disabled = roleBtnsBusy;
         ownerBtn.textContent = '👑 转让';
         ownerBtn.title = '将房主管理权限转让给 ' + m.player_name;
         ownerBtn.addEventListener('click', function () {
@@ -1910,16 +1954,18 @@ function updateStatus(status) {
   }
   $('statusRole').textContent = roleSummary;
 
-  const targetDisplayIP = topoMode === 'star'
-    ? (status.hub_ip || status.host_ip || '10.10.0.1')
-    : (status.host_ip || '10.10.0.1');
+  // Always show & copy the Room Owner's game-connect IP in the primary banner card so players
+  // pasting the IP into Minecraft/Terraria/Palworld connect to the game host even when Star
+  // forwarding is delegated to a separate Hub member (shown clearly in subtext).
+  const targetDisplayIP = status.host_ip || status.hub_ip || '10.10.0.1';
+  const decoupledHub = topoMode === 'star' && status.hub_ip && status.host_ip && status.hub_ip !== status.host_ip;
   const hubLabelEl = $('statusHubLabel');
   const hubSubEl = $('statusHubSub');
   if (hubLabelEl) {
     if (topoMode === 'mesh') {
       hubLabelEl.textContent = '全互联 MESH · 房主 IP';
-    } else if (status.hub_ip && status.host_ip && status.hub_ip !== status.host_ip) {
-      hubLabelEl.textContent = '⭐ 转发中心 HUB IP';
+    } else if (decoupledHub) {
+      hubLabelEl.textContent = '👑 房主游戏 IP';
     } else {
       hubLabelEl.textContent = '房主 HUB IP';
     }
@@ -1929,8 +1975,8 @@ function updateStatus(status) {
       hubSubEl.textContent = '游戏直连目标地址';
     } else if (topoMode === 'mesh') {
       hubSubEl.textContent = '全员直连 · 无需中心转发';
-    } else if (status.hub_ip && status.host_ip && status.hub_ip !== status.host_ip) {
-      hubSubEl.textContent = '星形转发中心 · 房主 ' + status.host_ip;
+    } else if (decoupledHub) {
+      hubSubEl.textContent = '⭐ 星形转发中心 ' + status.hub_ip + ' · 联机请填上方 IP';
     } else {
       hubSubEl.textContent = '游戏直连与星形转发中心';
     }
@@ -2452,13 +2498,25 @@ function showCloseGuard(evt) {
     const room = evt.room_code ? ('#' + evt.room_code) : '当前房间';
     const isOwner = typeof evt.is_owner === 'boolean' ? evt.is_owner : (evt.role === 'host');
     const isHub = !!evt.is_hub;
+    const topoMode = evt.topology_mode || 'star';
+    const topoSupported = Number(evt.topology_rev) > 0;
     const memberCount = Number(evt.member_count) || 0;
     let roleLabel = '成员';
     if (isOwner) {
-      roleLabel = memberCount > 1
-        ? '房主（退出后房主与转发中心将自动移交给下一位在线成员，房间继续保留）'
-        : '房主（当前仅剩你一人，退出后房间将自动回收）';
-    } else if (isHub) {
+      if (!topoSupported) {
+        roleLabel = memberCount > 1
+          ? '房主 HUB（旧版服务端，退出将导致全房断连）'
+          : '房主 HUB';
+      } else if (memberCount <= 1) {
+        roleLabel = '房主（当前仅剩你一人，退出后房间将自动回收）';
+      } else if (topoMode === 'mesh') {
+        roleLabel = '房主（退出后房主权限将自动移交给下一位在线成员，房间继续保留）';
+      } else if (isHub) {
+        roleLabel = '房主兼转发中心（退出后房主与转发中心将自动移交给下一位在线成员，房间继续保留）';
+      } else {
+        roleLabel = '房主（退出后房主权限将自动移交给下一位在线成员，当前转发中心与房间继续保留）';
+      }
+    } else if (isHub && topoSupported) {
       roleLabel = '星形转发中心（退出后系统将自动切由其他在线成员接管，房间继续保留）';
     }
     parts.push('游戏房间 ' + room + '（' + roleLabel + '）');
@@ -3061,20 +3119,18 @@ function init() {
     });
   }
   $('copyHostIP').addEventListener('click', function () {
-    const mode = currentTopologyMode();
-    const targetIP = mode === 'star' ? (currentStatus.hub_ip || currentStatus.host_ip || '10.10.0.1') : (currentStatus.host_ip || '10.10.0.1');
-    copyText(targetIP, mode === 'star' ? '转发中心虚拟 IP' : '房主虚拟 IP');
+    const targetIP = currentStatus.host_ip || currentStatus.hub_ip || '10.10.0.1';
+    copyText(targetIP, '房主虚拟 IP');
   });
   $('pingHostBtn').addEventListener('click', function () {
-    const mode = currentTopologyMode();
-    const targetIP = mode === 'star' ? (currentStatus.hub_ip || currentStatus.host_ip || '10.10.0.1') : (currentStatus.host_ip || '10.10.0.1');
-    pingVirtualTarget(targetIP, mode === 'star' ? '转发中心' : '房主');
+    const targetIP = currentStatus.host_ip || currentStatus.hub_ip || '10.10.0.1';
+    pingVirtualTarget(targetIP, '房主');
   });
   if ($('topoModeStarBtn')) {
     $('topoModeStarBtn').addEventListener('click', function () {
       if (currentTopologyMode() === 'star') return;
-      const preferredHub = (currentStatus && currentStatus.peer_id) || '';
-      switchRoomTopology('star', preferredHub);
+      // Pass empty hubPeerID so the server automatically elects the best-NAT/IPv6 online member as Star Hub.
+      switchRoomTopology('star', '');
     });
   }
   if ($('topoModeMeshBtn')) {
@@ -3128,6 +3184,7 @@ function init() {
     if (!evt || !evt.message) return;
     toast(evt.message, false);
     topologySwitchPending = false;
+    ownerTransferPending = false;
     renderTopologyControls();
   });
   window.runtime.EventsOn('topology:update', function (evt) {
@@ -3205,6 +3262,9 @@ function init() {
       }
       if (window.LPTransferUI && typeof window.LPTransferUI.onRoomStatusChange === 'function') {
         window.LPTransferUI.onRoomStatusChange(st);
+      }
+      if (window.LPStreamUI && typeof window.LPStreamUI.onRoomStatusChange === 'function') {
+        window.LPStreamUI.onRoomStatusChange(st);
       }
     }).catch(function () {
       connectSignalingAndRefresh(false);

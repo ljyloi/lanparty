@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ljyloi/lanparty/internal/agent/stream"
 	"github.com/ljyloi/lanparty/pkg/protocol"
 )
 
@@ -70,5 +71,72 @@ func TestRedactDiagnosticTextCoversQuotedJSONBearerAndLanpartyLinks(t *testing.T
 	report := app.ExportDiagnostics("bad-url group_secret=myTopSecret", nil)
 	if strings.Contains(report, "myTopSecret") {
 		t.Fatalf("ExportDiagnostics leaked unparsed serverURL secret: %s", report)
+	}
+}
+
+func TestStreamTelemetryViewPreserves64BitPeerIDs(t *testing.T) {
+	const largeA uint64 = 18446744073709551609
+	const largeB uint64 = 18446744073709551611
+	view := toStreamTelemetryView(stream.TelemetrySnapshot{
+		RoomActive:   true,
+		Mode:         "watching",
+		LocalPeerID:  largeA,
+		ParentPeerID: largeB,
+		Stream: &protocol.StreamInfo{
+			StreamID:       "st-1",
+			StreamerPeerID: largeB,
+			StreamerName:   "Alice",
+		},
+		Topology: &protocol.StreamTopologyEvent{
+			RoomCode: "R1",
+			Active:   true,
+			Nodes: []protocol.StreamTreeEdge{
+				{
+					PeerID:       largeA,
+					ParentPeerID: largeB,
+					Children:     []protocol.StreamChildEndpoint{{PeerID: largeB}},
+				},
+			},
+		},
+	})
+	raw, err := json.Marshal(view)
+	if err != nil {
+		t.Fatalf("marshal StreamTelemetryView: %v", err)
+	}
+	s := string(raw)
+	for _, want := range []string{
+		`"local_peer_id":"18446744073709551609"`,
+		`"parent_peer_id":"18446744073709551611"`,
+		`"streamer_peer_id":"18446744073709551611"`,
+		`"peer_id":"18446744073709551609"`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("expected stringified 64-bit PeerID %s in JSON, got %s", want, s)
+		}
+	}
+}
+
+func TestHandleRoomSignalingErrorDoesNotHijackVoiceJoinOnTopologyErrors(t *testing.T) {
+	app := NewApp()
+	errCh := make(chan error, 1)
+	app.voice.mu.Lock()
+	app.voice.joinErrCh = errCh
+	app.voice.mu.Unlock()
+
+	app.handleRoomSignalingError(protocol.ErrorPayload{
+		Code:    "unsupported_type",
+		Message: "unsupported signaling message type",
+	})
+	select {
+	case err := <-errCh:
+		t.Fatalf("topology/unsupported_type error must not hijack concurrent voice joinErrCh, got: %v", err)
+	default:
+	}
+
+	app.voice.mu.Lock()
+	stillWaiting := app.voice.joinErrCh == errCh
+	app.voice.mu.Unlock()
+	if !stillWaiting {
+		t.Fatalf("joinErrCh should remain intact after unrelated unsupported_type error")
 	}
 }

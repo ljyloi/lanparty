@@ -838,6 +838,8 @@ func (s *Server) onStreamStart(client *wsClient, env protocol.Envelope) {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
 	}
+	s.topoMu.RLock()
+	defer s.topoMu.RUnlock()
 	evt, err := s.lobby.StartStream(roomCode, peerID, req)
 	if err != nil {
 		client.sendError(errorCodeFor(err), err.Error())
@@ -857,6 +859,8 @@ func (s *Server) onStreamStop(client *wsClient, env protocol.Envelope) {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
 	}
+	s.topoMu.RLock()
+	defer s.topoMu.RUnlock()
 	evt, err := s.lobby.StopStream(roomCode, peerID, req.StreamID)
 	if err != nil {
 		client.sendError(errorCodeFor(err), err.Error())
@@ -876,6 +880,8 @@ func (s *Server) onStreamSubscribe(client *wsClient, env protocol.Envelope) {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
 	}
+	s.topoMu.RLock()
+	defer s.topoMu.RUnlock()
 	evt, err := s.lobby.SubscribeStream(roomCode, peerID, req)
 	if err != nil {
 		client.sendError(errorCodeFor(err), err.Error())
@@ -895,6 +901,8 @@ func (s *Server) onStreamUnsubscribe(client *wsClient, env protocol.Envelope) {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
 	}
+	s.topoMu.RLock()
+	defer s.topoMu.RUnlock()
 	if evt, changed := s.lobby.UnsubscribeStream(roomCode, peerID, req.StreamID); changed {
 		s.broadcastStreamSync(roomCode, roomID, evt)
 	}
@@ -911,6 +919,8 @@ func (s *Server) onStreamParentReport(client *wsClient, env protocol.Envelope) {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
 	}
+	s.topoMu.RLock()
+	defer s.topoMu.RUnlock()
 	if evt, changed := s.lobby.ReportStreamParent(roomCode, peerID, req); changed {
 		s.broadcastStreamSync(roomCode, roomID, evt)
 	}
