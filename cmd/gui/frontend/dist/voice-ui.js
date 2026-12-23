@@ -554,10 +554,6 @@
       updateDenoiseRuntimeHint();
     },
 
-    setExternalDenoise(active) {
-      this.setExternalDenoiseKind(active ? 'rnnoise' : '');
-    },
-
     _fallbackFromDFWorker(worker, isOverload) {
       if (isOverload) {
         this.dfOverloaded = true;
@@ -595,9 +591,9 @@
       if (typeof MessageChannel !== 'function') return false;
       try {
         const ch = new MessageChannel();
+        this.dfWorker.postMessage({ type: 'set-enabled', enabled: true });
         this.captureNode.port.postMessage({ type: 'attach-worker-port', port: ch.port1 }, [ch.port1]);
         this.dfWorker.postMessage({ type: 'attach-port', port: ch.port2 }, [ch.port2]);
-        this.dfWorker.postMessage({ type: 'set-enabled', enabled: true });
         this.captureNode.port.postMessage({ type: 'rnnoise-enable', enabled: false });
         this.captureNode.port.postMessage({ type: 'set-worker-forward', enabled: true });
         this.setExternalDenoiseKind('dfn3');
@@ -2177,7 +2173,11 @@
   }
 
   async function handleLiveDenoiseModeChange() {
-    const next = readModalVoiceSettings();
+    const denoiseOn = $('voiceDenoiseCheck') ? !!$('voiceDenoiseCheck').checked : true;
+    const next = Object.assign({}, voiceSettings, {
+      denoise_enabled: denoiseOn,
+      denoise_mode: denoiseOn ? 'ai' : 'off'
+    });
     voiceSettings = next;
     persistVoiceSettings();
     audioBridge.setDenoiseMode(next.denoise_mode, true);

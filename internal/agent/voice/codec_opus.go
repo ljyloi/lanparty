@@ -243,9 +243,11 @@ func (c *Opus48kCodec) ID() protocol.VoiceCodec {
 	return protocol.VoiceCodecOpus
 }
 
-// SetBitrate updates the live Opus encoder target bitrate in kbps (clamped to [16, 128]).
+// SetBitrate updates the live Opus encoder target bitrate in kbps (default 64, clamped to [16, 128]).
 func (c *Opus48kCodec) SetBitrate(kbps int) {
-	if kbps < 16 {
+	if kbps <= 0 {
+		kbps = opusDefaultBitrateKbps
+	} else if kbps < 16 {
 		kbps = 16
 	} else if kbps > 128 {
 		kbps = 128
@@ -311,7 +313,7 @@ func (c *Opus48kCodec) Decode(data []byte) ([]int16, error) {
 	if len(data) == 0 || len(data) > opusMaxPacketBytes {
 		return nil, ErrInvalidEncodedFrame
 	}
-	return c.decodeInternal(data, FrameSamples, 0)
+	return c.decodeInternal(data, opusMaxFrameSamples, 0)
 }
 
 // DecodeFEC recovers a lost previous frame using In-Band FEC embedded in the next Opus packet.

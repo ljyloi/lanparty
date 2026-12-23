@@ -131,7 +131,7 @@ func (s Settings) Normalized() Settings {
 	case DenoiseModeStrong:
 		out.DenoiseMode = DenoiseModeStrong
 		out.DenoiseEnabled = true
-	case DenoiseModeAI:
+	case DenoiseModeAI, "ai_lite":
 		out.DenoiseMode = DenoiseModeAI
 		out.DenoiseEnabled = true
 	default:

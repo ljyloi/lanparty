@@ -181,11 +181,18 @@ type spectralDenoiser struct {
 
 func newSpectralDenoiser() *spectralDenoiser {
 	sd := &spectralDenoiser{}
+	sd.reset()
+	return sd
+}
+
+// reset clears rolling overlap-add buffers and MCRA-2 noise tracking state so resuming
+// Go STFT after a bypass period (e.g., DFN3 fallback or denoise toggle) produces no stale pop.
+func (sd *spectralDenoiser) reset() {
+	*sd = spectralDenoiser{}
 	for b := 0; b < numBarkBands; b++ {
 		sd.prevGain[b] = 1.0
 		sd.prevGamma[b] = 1.0
 	}
-	return sd
 }
 
 // processHop runs one 480-sample (10 ms) STFT overlap-add hop in place (writing cleaned output

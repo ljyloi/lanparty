@@ -212,7 +212,7 @@ func TestVoiceEngineOpus48kNegotiationPLCAndLegacyFallback(t *testing.T) {
 				mu.Lock()
 				sentCodecs = append(sentCodecs, protocol.CodecFromVoiceFlags(f.Flags))
 				dropSeq++
-				shouldDrop := dropSeq == 6 // Drop frame #6 to exercise native Opus DecodePLC
+				shouldDrop := dropSeq == 6 // Drop frame #6 (buffered seq+1 triggers In-Band FEC)
 				dst := rxEngine
 				mu.Unlock()
 				if !shouldDrop && dst != nil {
@@ -282,7 +282,7 @@ func TestVoiceEngineOpus48kNegotiationPLCAndLegacyFallback(t *testing.T) {
 		t.Fatalf("e1 ActiveCodec = %q, want opus_48k", snap.ActiveCodec)
 	}
 
-	// Send 12 active 48 kHz voice frames (frame #6 dropped to trigger native Opus PLC).
+	// Send 12 active 48 kHz voice frames (frame #6 dropped to trigger In-Band FEC).
 	for i := 0; i < 12; i++ {
 		if i == 8 {
 			s64 := cfg
@@ -306,29 +306,292 @@ func TestVoiceEngineOpus48kNegotiationPLCAndLegacyFallback(t *testing.T) {
 		t.Fatalf("expected >=8 decoded 48kHz Opus playback frames with audio energy, got %d", nonZeroFrames)
 	}
 
-	// Simulate legacy v0.7.0 peer joining -> server broadcasts VoiceCodecADPCM24k fallback.
+	// Simulate legacy v0.7.0 peer joining -> server broadcasts VoiceCodecADPCM24k fallback,
+	// then legacy peer leaving -> server upgrades back to VoiceCodecOpus.
 	routeLegacy := routeOpus
 	routeLegacy.Codec = protocol.VoiceCodecADPCM24k
 	e1.ApplyRouteUpdate(routeLegacy)
+	e2.ApplyRouteUpdate(routeLegacy)
 	if snap := e1.Snapshot(); snap.ActiveCodec != "adpcm_24k" {
 		t.Fatalf("e1 ActiveCodec after legacy fallback = %q, want adpcm_24k", snap.ActiveCodec)
 	}
-	if err := e1.FeedCapturePCM(generateSine48k(440, 12000, 20*FrameSamples, FrameSamples)); err != nil {
-		t.Fatalf("FeedCapturePCM legacy fallback: %v", err)
+	for i := 0; i < 3; i++ {
+		if err := e1.FeedCapturePCM(generateSine48k(440, 12000, (20+i)*FrameSamples, FrameSamples)); err != nil {
+			t.Fatalf("FeedCapturePCM legacy fallback %d: %v", i, err)
+		}
+	}
+	var legacyAudioFrames int
+	for i := 0; i < 6; i++ {
+		if FrameRMS(e2.PullPlaybackPCM()) > 0.05 {
+			legacyAudioFrames++
+		}
+	}
+	if legacyAudioFrames == 0 {
+		t.Fatalf("expected receiver playback audio after mid-call Opus -> ADPCM24k switch")
+	}
+
+	// Switch back to Opus and verify receiver continues decoding smoothly.
+	e1.ApplyRouteUpdate(routeOpus)
+	e2.ApplyRouteUpdate(routeOpus)
+	for i := 0; i < 4; i++ {
+		if err := e1.FeedCapturePCM(generateSine48k(520, 12000, (30+i)*FrameSamples, FrameSamples)); err != nil {
+			t.Fatalf("FeedCapturePCM back to Opus %d: %v", i, err)
+		}
+	}
+	var opusResumeFrames int
+	for i := 0; i < 8; i++ {
+		if FrameRMS(e2.PullPlaybackPCM()) > 0.05 {
+			opusResumeFrames++
+		}
+	}
+	if opusResumeFrames == 0 {
+		t.Fatalf("expected receiver playback audio after mid-call ADPCM24k -> Opus switch")
 	}
 
 	mu.Lock()
 	gotCodecs := append([]protocol.VoiceCodec(nil), sentCodecs...)
 	mu.Unlock()
-	if len(gotCodecs) != 13 {
-		t.Fatalf("expected 13 transmitted frames, got %d", len(gotCodecs))
+	if len(gotCodecs) != 19 {
+		t.Fatalf("expected 19 transmitted frames, got %d", len(gotCodecs))
 	}
 	for i := 0; i < 12; i++ {
 		if gotCodecs[i] != protocol.VoiceCodecOpus {
 			t.Fatalf("frame %d codec = %d, want VoiceCodecOpus", i, gotCodecs[i])
 		}
 	}
-	if gotCodecs[12] != protocol.VoiceCodecADPCM24k {
-		t.Fatalf("frame 12 codec = %d, want VoiceCodecADPCM24k after legacy downgrade", gotCodecs[12])
+	for i := 12; i < 15; i++ {
+		if gotCodecs[i] != protocol.VoiceCodecADPCM24k {
+			t.Fatalf("frame %d codec = %d, want VoiceCodecADPCM24k after legacy downgrade", i, gotCodecs[i])
+		}
+	}
+	for i := 15; i < 19; i++ {
+		if gotCodecs[i] != protocol.VoiceCodecOpus {
+			t.Fatalf("frame %d codec = %d, want VoiceCodecOpus after legacy peer leaves", i, gotCodecs[i])
+		}
+	}
+}
+
+func TestOpus48kCodec_EdgeCasesAndSettingsDefaults(t *testing.T) {
+	if got := DefaultSettings().BitrateKbps; got != 64 {
+		t.Fatalf("DefaultSettings().BitrateKbps = %d, want 64", got)
+	}
+	if got := (Settings{}).Normalized().BitrateKbps; got != 64 {
+		t.Fatalf("Settings{}.Normalized().BitrateKbps = %d, want 64", got)
+	}
+	legacyAI := (Settings{DenoiseMode: "ai_lite"}).Normalized()
+	if legacyAI.DenoiseMode != DenoiseModeAI || !legacyAI.DenoiseEnabled {
+		t.Fatalf("legacy ai_lite normalized to (%q, enabled=%v), want (%q, true)", legacyAI.DenoiseMode, legacyAI.DenoiseEnabled, DenoiseModeAI)
+	}
+
+	c, err := NewOpus48kCodec(0)
+	if err != nil {
+		t.Fatalf("NewOpus48kCodec(0): %v", err)
+	}
+	if c.bitrateKbps != 64 {
+		t.Fatalf("initial bitrateKbps for 0 = %d, want 64", c.bitrateKbps)
+	}
+	c.SetBitrate(32)
+	if c.bitrateKbps != 32 {
+		t.Fatalf("after SetBitrate(32), bitrateKbps = %d, want 32", c.bitrateKbps)
+	}
+	c.SetBitrate(0)
+	if c.bitrateKbps != 64 {
+		t.Fatalf("after SetBitrate(0), bitrateKbps = %d, want 64", c.bitrateKbps)
+	}
+
+	// Empty, oversized, and corrupt packets must fail cleanly without panicking.
+	if _, err := c.Decode(nil); err == nil {
+		t.Fatalf("Decode(nil) expected error")
+	}
+	if _, err := c.Decode(make([]byte, opusMaxPacketBytes+1)); err == nil {
+		t.Fatalf("Decode(oversized) expected error")
+	}
+	if _, err := c.DecodeFEC(nil, FrameSamples); err == nil {
+		t.Fatalf("DecodeFEC(nil) expected error")
+	}
+	if got := c.Encode(nil); got != nil {
+		t.Fatalf("Encode(nil) = %v, want nil", got)
+	}
+
+	// Close must be idempotent, and calls after Close must fail cleanly.
+	if err := c.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if got := c.Encode(make([]int16, FrameSamples)); got != nil {
+		t.Fatalf("Encode after Close = %v, want nil", got)
+	}
+	if _, err := c.Decode([]byte{0xf8, 0xff, 0xfe}); err == nil {
+		t.Fatalf("Decode after Close expected error")
+	}
+	if _, err := c.DecodePLC(FrameSamples); err == nil {
+		t.Fatalf("DecodePLC after Close expected error")
+	}
+}
+
+func TestVoiceEngine_OpusConsecutiveLossPLCOutOfOrderAndDTXFade(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		captured [][]byte
+		cfg      = DefaultSettings()
+	)
+	cfg.DenoiseMode = DenoiseModeOff
+	cfg.AGCEnabled = false
+
+	e1, err := NewEngine(Config{
+		LocalPeerID:  1,
+		SessionToken: 201,
+		Settings:     cfg,
+		SendVPS: func(raw []byte) error {
+			if protocol.ClassifyPacket(raw) == protocol.PacketVoiceData {
+				cp := append([]byte(nil), raw...)
+				mu.Lock()
+				captured = append(captured, cp)
+				mu.Unlock()
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine e1: %v", err)
+	}
+	defer e1.Close()
+
+	e2, err := NewEngine(Config{
+		LocalPeerID:  2,
+		SessionToken: 202,
+		Settings:     cfg,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine e2: %v", err)
+	}
+	defer e2.Close()
+
+	roster := protocol.VoiceRosterEvent{
+		ChannelID: "opus-plc",
+		Members: []protocol.VoiceMember{
+			{PeerID: 1, PlayerName: "Alice", VoicePubKey: e1.PublicKeyBase64()},
+			{PeerID: 2, PlayerName: "Bob", VoicePubKey: e2.PublicKeyBase64()},
+		},
+	}
+	var keyMsgs []protocol.VoiceKeyDistribute
+	e1.cfg.SendSignaling = func(mt protocol.MessageType, payload any) error {
+		if mt == protocol.MsgVoiceKeyDistribute {
+			if km, ok := payload.(protocol.VoiceKeyDistribute); ok {
+				km.FromPeerID = 1
+				km.FromPubKey = e1.PublicKeyBase64()
+				keyMsgs = append(keyMsgs, km)
+			}
+		}
+		return nil
+	}
+	route := protocol.VoiceRouteUpdate{
+		ChannelID:      "opus-plc",
+		ActiveHub:      protocol.VoiceHubVPS,
+		Reason:         protocol.VoiceReasonLobbyChannel,
+		VPSChannelID:   501,
+		KeyCoordinator: 1,
+		Codec:          protocol.VoiceCodecOpus,
+	}
+	e1.ApplyRoster(roster)
+	e2.ApplyRoster(roster)
+	e1.ApplyRouteUpdate(route)
+	e2.ApplyRouteUpdate(route)
+	for _, km := range keyMsgs {
+		if err := e2.HandleKeyDistribute(km); err != nil {
+			t.Fatalf("e2 HandleKeyDistribute: %v", err)
+		}
+	}
+
+	// Encode 12 speech frames.
+	for i := 0; i < 12; i++ {
+		if err := e1.FeedCapturePCM(generateSine48k(440, 12000, i*FrameSamples, FrameSamples)); err != nil {
+			t.Fatalf("FeedCapturePCM %d: %v", i, err)
+		}
+	}
+	mu.Lock()
+	pkts := append([][]byte(nil), captured...)
+	mu.Unlock()
+	if len(pkts) != 12 {
+		t.Fatalf("captured %d packets, want 12", len(pkts))
+	}
+
+	// Deliver with out-of-order (swap #2 and #3) AND 2 consecutive lost frames (#6 and #7 -> true DecodePLC on #6).
+	deliverOrder := []int{0, 1, 3, 2, 4, 5, 8, 9, 10, 11}
+	for _, idx := range deliverOrder {
+		e2.HandleInboundUDP(protocol.PacketVoiceData, nil, pkts[idx])
+	}
+
+	// Pull all 12 frames through the jitter buffer + post-JB Opus decoder (covering out-of-order, PLC, FEC).
+	var voicedCount int
+	for i := 0; i < 12; i++ {
+		out := e2.PullPlaybackPCM()
+		if FrameRMS(out) > 0.05 {
+			voicedCount++
+		}
+	}
+	if voicedCount < 8 {
+		t.Fatalf("expected >=8 voiced frames across out-of-order + 2-frame burst loss PLC, got %d", voicedCount)
+	}
+
+	// End of talkspurt (!HasFuture): DTX fade-out must monotonically decay across maxPLCFrames
+	// ticks and reach exact silence afterward (never holding an indefinite PLC buzz).
+	fade1 := FrameRMS(e2.PullPlaybackPCM())
+	fade2 := FrameRMS(e2.PullPlaybackPCM())
+	fade3 := FrameRMS(e2.PullPlaybackPCM())
+	if !(fade1 > fade2 && fade2 > fade3) {
+		t.Fatalf("expected monotonic DTX fade-out decay, got RMS %.4f -> %.4f -> %.4f", fade1, fade2, fade3)
+	}
+	for i := 0; i < maxPLCFrames; i++ {
+		_ = e2.PullPlaybackPCM()
+	}
+	dtxSilence := e2.PullPlaybackPCM()
+	if rms := FrameRMS(dtxSilence); rms != 0 {
+		t.Fatalf("expected exact silence after DTX fade-out completes, got RMS=%.4f", rms)
+	}
+}
+
+func TestCaptureDSP_STFTResetOnDFN3Fallback(t *testing.T) {
+	cfg := DefaultSettings()
+	cfg.DenoiseEnabled = true
+	cfg.DenoiseMode = DenoiseModeAI
+	cfg.AGCEnabled = false
+
+	dsp := NewCaptureDSP(cfg)
+	if got := dsp.ActiveDenoiserEngine(); got != "stft_strong" {
+		t.Fatalf("initial engine = %q, want stft_strong", got)
+	}
+
+	// Prime Go STFT with loud speech so its overlap-add tail (inPrev/olaTail) is non-zero.
+	for i := 0; i < 15; i++ {
+		dsp.Process(generateSine48k(440, 16000, i*FrameSamples, FrameSamples), false)
+	}
+
+	// Activate DeepFilterNet3 -> Go STFT is bypassed and reset; feed silent frames while DFN3 runs.
+	dsp.SetExternalDenoise(ExternalDenoiseDFN3)
+	if got := dsp.ActiveDenoiserEngine(); got != "deepfilternet3" {
+		t.Fatalf("engine with DFN3 = %q, want deepfilternet3", got)
+	}
+	silence := make([]int16, FrameSamples)
+	for i := 0; i < 5; i++ {
+		dsp.Process(silence, false)
+	}
+
+	// Simulate CPU overload fallback: DFN3 -> RNNoise -> None (Go STFT resumes on silence).
+	dsp.SetExternalDenoise(ExternalDenoiseRNNoise)
+	if got := dsp.ActiveDenoiserEngine(); got != "rnnoise" {
+		t.Fatalf("engine with RNNoise = %q, want rnnoise", got)
+	}
+	dsp.SetExternalDenoise(ExternalDenoiseNone)
+	if got := dsp.ActiveDenoiserEngine(); got != "stft_strong" {
+		t.Fatalf("engine after fallback to None = %q, want stft_strong", got)
+	}
+
+	// First silent frame after STFT resume must have zero stale olaTail pop from before DFN3 bypass.
+	res := dsp.Process(silence, false)
+	if rms := FrameRMS(res.PCM); rms > 0.001 {
+		t.Fatalf("expected clean silence after STFT reset on DFN3 fallback, got stale residual RMS=%.5f", rms)
 	}
 }

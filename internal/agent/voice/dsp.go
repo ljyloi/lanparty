@@ -78,11 +78,15 @@ func NewCaptureDSP(settings Settings) *CaptureDSP {
 	}
 }
 
-// Configure updates the DSP settings live without resetting audio filter continuity.
+// Configure updates the DSP settings live without resetting unrelated audio filter continuity.
 func (d *CaptureDSP) Configure(settings Settings) {
 	norm := settings.Normalized()
 	d.mu.Lock()
+	denoiseChanged := norm.DenoiseEnabled != d.settings.DenoiseEnabled || norm.DenoiseMode != d.settings.DenoiseMode
 	d.settings = norm
+	if denoiseChanged && d.spectral != nil {
+		d.spectral.reset()
+	}
 	if norm.LoopbackTest {
 		d.refEnergy = 0
 	}
@@ -109,7 +113,12 @@ func (d *CaptureDSP) SetExternalDenoise(kind string) {
 		kind = ExternalDenoiseNone
 	}
 	d.mu.Lock()
-	d.externalDenoiseKind = kind
+	if kind != d.externalDenoiseKind {
+		d.externalDenoiseKind = kind
+		if d.spectral != nil {
+			d.spectral.reset()
+		}
+	}
 	d.mu.Unlock()
 }
 
