@@ -33,7 +33,8 @@
 
   function normalizeDenoiseMode(mode, enabledFallback) {
     const m = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
-    if (m === 'off' || m === 'standard' || m === 'strong' || m === 'ai') return m;
+    if (m === 'off') return 'off';
+    if (m) return 'ai';
     return enabledFallback === false ? 'off' : 'ai';
   }
 
@@ -45,7 +46,7 @@
     denoise_enabled: true,
     denoise_mode: 'ai',
     agc_enabled: true,
-    bitrate_kbps: 48,
+    bitrate_kbps: 64,
     route_preference: 'auto',
     loopback_test: false
   };
@@ -97,7 +98,7 @@
         denoise_enabled: dMode !== 'off',
         denoise_mode: dMode,
         agc_enabled: parsed.agc_enabled !== false,
-        bitrate_kbps: typeof parsed.bitrate_kbps === 'number' && parsed.bitrate_kbps >= 16 ? parsed.bitrate_kbps : 48,
+        bitrate_kbps: 64,
         route_preference: parsed.route_preference === 'force_vps' ? 'force_vps' : 'auto',
         // Never auto-enable loopback test across app restarts.
         loopback_test: false
@@ -112,7 +113,7 @@
     } catch (_) {}
   }
 
-  // --- Inline AudioWorklet Processor Source (Capture + RNNoise WASM + Smooth Ring-Buffer Playback) ---
+  // --- Inline AudioWorklet Processor Source (Capture + Worker Port Forwarding / RNNoise WASM + Smooth Ring-Buffer Playback) ---
   const WORKLET_PROCESSOR_SOURCE = [
     'class LPCaptureProcessor extends AudioWorkletProcessor {',
     '  constructor(options) {',
@@ -121,6 +122,8 @@
     '    this.targetRate = po.targetRate || 48000;',
     '    this.frameSamples = po.frameSamples || 960;',
     '    this.rnnoiseEnabled = !!po.rnnoiseEnabled;',
+    '    this.forwardToWorker = false;',
+    '    this.workerPort = null;',
     '    this.acc = new Float32Array(this.frameSamples * 4);',
     '    this.accLen = 0;',
     '    this.rsPos = 0;',
@@ -140,7 +143,12 @@
     '      if (!msg || typeof msg !== "object") return;',
     '      if (msg.type === "rnnoise-enable") {',
     '        this.rnnoiseEnabled = !!msg.enabled;',
-    '        this.port.postMessage({ type: "rnnoise-status", ready: !!this.rnn, active: !!(this.rnn && this.rnnoiseEnabled) });',
+    '        this.port.postMessage({ type: "rnnoise-status", ready: !!this.rnn, active: !!(this.rnn && this.rnnoiseEnabled && !this.forwardToWorker) });',
+    '      } else if (msg.type === "attach-worker-port" && msg.port) {',
+    '        if (this.workerPort) { try { this.workerPort.close(); } catch (_) {} }',
+    '        this.workerPort = msg.port;',
+    '      } else if (msg.type === "set-worker-forward") {',
+    '        this.forwardToWorker = !!(msg.enabled && this.workerPort);',
     '      } else if (msg.type === "rnnoise-wasm" && msg.bytes instanceof ArrayBuffer) {',
     '        this.initRNNoise(msg.bytes);',
     '      } else if (msg.type === "dispose") {',
@@ -187,13 +195,18 @@
     '      this.rnnState = st;',
     '      this.rnnInPtr = inPtr;',
     '      this.rnnOutPtr = outPtr;',
-    '      this.port.postMessage({ type: "rnnoise-status", ready: true, active: !!this.rnnoiseEnabled });',
+    '      this.port.postMessage({ type: "rnnoise-status", ready: true, active: !!(this.rnnoiseEnabled && !this.forwardToWorker) });',
     '    }).catch(() => {',
     '      this.port.postMessage({ type: "rnnoise-status", ready: false, active: false });',
     '    });',
     '  }',
     '  disposeRNNoise() {',
     '    this.disposed = true;',
+    '    this.forwardToWorker = false;',
+    '    if (this.workerPort) {',
+    '      try { this.workerPort.close(); } catch (_) {}',
+    '      this.workerPort = null;',
+    '    }',
     '    if (this.rnn) {',
     '      try {',
     '        if (this.rnnInPtr && this.rnn.i) this.rnn.i(this.rnnInPtr);',
@@ -272,35 +285,42 @@
     '    this.acc.set(data, this.accLen);',
     '    this.accLen += data.length;',
     '    let offset = 0;',
-    '    const useRNN = !!(this.rnnoiseEnabled && this.rnn && this.rnnState && this.targetRate === 48000 && (this.frameSamples % 480 === 0));',
+    '    const useWorker = !!(this.forwardToWorker && this.workerPort && this.targetRate === 48000);',
+    '    const useRNN = !useWorker && !!(this.rnnoiseEnabled && this.rnn && this.rnnState && this.targetRate === 48000 && (this.frameSamples % 480 === 0));',
     '    while (offset + this.frameSamples <= this.accLen) {',
-    '      const pcm = new Int16Array(this.frameSamples);',
-    '      if (useRNN) {',
-    '        const hops = this.frameSamples / 480;',
-    '        for (let h = 0; h < hops; h++) {',
-    '          const base = offset + h * 480;',
-    '          const inView = new Float32Array(this.rnnMem.buffer, this.rnnInPtr, 480);',
-    '          for (let i = 0; i < 480; i++) {',
-    '            let s = this.acc[base + i];',
-    '            if (s > 1) s = 1; else if (s < -1) s = -1;',
-    '            inView[i] = s * 32768.0;',
-    '          }',
-    '          this.rnn.j(this.rnnState, this.rnnOutPtr, this.rnnInPtr);',
-    '          const outView = new Float32Array(this.rnnMem.buffer, this.rnnOutPtr, 480);',
-    '          const dstBase = h * 480;',
-    '          for (let i = 0; i < 480; i++) {',
-    '            let v = Math.round(outView[i]);',
-    '            if (v > 32767) v = 32767; else if (v < -32768) v = -32768;',
-    '            pcm[dstBase + i] = v;',
-    '          }',
-    '        }',
+    '      if (useWorker) {',
+    '        const f32 = new Float32Array(this.frameSamples);',
+    '        f32.set(this.acc.subarray(offset, offset + this.frameSamples), 0);',
+    '        this.workerPort.postMessage(f32, [f32.buffer]);',
     '      } else {',
-    '        for (let i = 0; i < this.frameSamples; i++) {',
-    '          const s = Math.max(-1, Math.min(1, this.acc[offset + i]));',
-    '          pcm[i] = s < 0 ? (s * 32768) : (s * 32767);',
+    '        const pcm = new Int16Array(this.frameSamples);',
+    '        if (useRNN) {',
+    '          const hops = this.frameSamples / 480;',
+    '          for (let h = 0; h < hops; h++) {',
+    '            const base = offset + h * 480;',
+    '            const inView = new Float32Array(this.rnnMem.buffer, this.rnnInPtr, 480);',
+    '            for (let i = 0; i < 480; i++) {',
+    '              let s = this.acc[base + i];',
+    '              if (s > 1) s = 1; else if (s < -1) s = -1;',
+    '              inView[i] = s * 32768.0;',
+    '            }',
+    '            this.rnn.j(this.rnnState, this.rnnOutPtr, this.rnnInPtr);',
+    '            const outView = new Float32Array(this.rnnMem.buffer, this.rnnOutPtr, 480);',
+    '            const dstBase = h * 480;',
+    '            for (let i = 0; i < 480; i++) {',
+    '              let v = Math.round(outView[i]);',
+    '              if (v > 32767) v = 32767; else if (v < -32768) v = -32768;',
+    '              pcm[dstBase + i] = v;',
+    '            }',
+    '          }',
+    '        } else {',
+    '          for (let i = 0; i < this.frameSamples; i++) {',
+    '            const s = Math.max(-1, Math.min(1, this.acc[offset + i]));',
+    '            pcm[i] = s < 0 ? (s * 32768) : (s * 32767);',
+    '          }',
     '        }',
+    '        this.port.postMessage(pcm.buffer, [pcm.buffer]);',
     '      }',
-    '      this.port.postMessage(pcm.buffer, [pcm.buffer]);',
     '      offset += this.frameSamples;',
     '    }',
     '    if (offset > 0) {',
@@ -501,6 +521,13 @@
     activeAGC: true,
     rnnoiseReady: false,
     rnnoiseActive: false,
+    dfWorker: null,
+    dfReady: false,
+    dfLoading: false,
+    dfOverloaded: false,
+    dfFailed: false,
+    dfInitMs: 0,
+    externalDenoiseKind: '',
     startGen: 0,
     reconnectTimer: null,
     reconnectAttempts: 0,
@@ -510,34 +537,197 @@
     },
 
     hasActiveResources() {
-      return !!(this.ctx || this.stream || this.ws || this.reconnectTimer || this.sinkAudio);
+      return !!(this.ctx || this.stream || this.ws || this.reconnectTimer || this.sinkAudio || this.dfWorker);
     },
 
-    setExternalDenoise(active) {
-      const next = !!active;
-      this.rnnoiseActive = next;
-      if (backend() && typeof backend().SetVoiceExternalDenoise === 'function') {
-        try { backend().SetVoiceExternalDenoise(next); } catch (_) {}
+    setExternalDenoiseKind(kind) {
+      const norm = (kind === 'dfn3' || kind === 'rnnoise') ? kind : '';
+      this.externalDenoiseKind = norm;
+      this.rnnoiseActive = (norm === 'rnnoise');
+      if (backend()) {
+        if (typeof backend().SetVoiceExternalDenoiseKind === 'function') {
+          try { backend().SetVoiceExternalDenoiseKind(norm); } catch (_) {}
+        } else if (typeof backend().SetVoiceExternalDenoise === 'function') {
+          try { backend().SetVoiceExternalDenoise(norm !== ''); } catch (_) {}
+        }
       }
       updateDenoiseRuntimeHint();
     },
 
-    setDenoiseMode(mode) {
+    _fallbackFromDFWorker(worker, isOverload) {
+      if (isOverload) {
+        this.dfOverloaded = true;
+      } else {
+        this.dfFailed = true;
+      }
+      this.dfReady = false;
+      this.dfLoading = false;
+      if (worker && this.dfWorker === worker) {
+        try {
+          worker.onmessage = null;
+          worker.onerror = null;
+          worker.postMessage({ type: 'dispose' });
+          worker.terminate();
+        } catch (_) {}
+        this.dfWorker = null;
+      }
+      const wantAI = this.activeDenoiseMode === 'ai';
+      if (this.captureNode && this.usingWorklet && this.captureNode.port) {
+        try {
+          this.captureNode.port.postMessage({ type: 'set-worker-forward', enabled: false });
+          this.captureNode.port.postMessage({ type: 'rnnoise-enable', enabled: wantAI });
+        } catch (_) {}
+      }
+      this.setExternalDenoiseKind(wantAI && this.rnnoiseReady ? 'rnnoise' : '');
+      if (isOverload && app()) {
+        app().addLog('voice', '检测到 CPU 负载较高，AI 降噪已自动切换为轻量 RNNoise 保障游戏帧率');
+      }
+    },
+
+    _attachWorkerToCapture() {
+      if (!this.dfWorker || !this.dfReady || !this.captureNode || !this.usingWorklet || !this.captureNode.port) {
+        return false;
+      }
+      if (typeof MessageChannel !== 'function') return false;
+      try {
+        const ch = new MessageChannel();
+        this.dfWorker.postMessage({ type: 'set-enabled', enabled: true });
+        this.captureNode.port.postMessage({ type: 'attach-worker-port', port: ch.port1 }, [ch.port1]);
+        this.dfWorker.postMessage({ type: 'attach-port', port: ch.port2 }, [ch.port2]);
+        this.captureNode.port.postMessage({ type: 'rnnoise-enable', enabled: false });
+        this.captureNode.port.postMessage({ type: 'set-worker-forward', enabled: true });
+        this.setExternalDenoiseKind('dfn3');
+        return true;
+      } catch (_) {
+        return false;
+      }
+    },
+
+    _startDFWorker(gen) {
+      if (this.dfOverloaded || this.dfFailed || typeof Worker !== 'function') {
+        return;
+      }
+      if (this.dfWorker) {
+        if (this.dfReady && this.activeDenoiseMode === 'ai' && this.externalDenoiseKind !== 'dfn3') {
+          if (this.usingWorklet) {
+            if (!this._attachWorkerToCapture()) {
+              this._fallbackFromDFWorker(this.dfWorker, false);
+            }
+          } else {
+            this.dfWorker.postMessage({ type: 'set-enabled', enabled: true });
+            this.setExternalDenoiseKind('dfn3');
+          }
+        }
+        return;
+      }
+      this.dfLoading = true;
+      updateDenoiseRuntimeHint();
+      let worker;
+      try {
+        worker = new Worker('vendor/deepfilternet/df-worker.js');
+      } catch (_) {
+        this.dfLoading = false;
+        this.dfFailed = true;
+        updateDenoiseRuntimeHint();
+        return;
+      }
+      this.dfWorker = worker;
+      worker.onmessage = (ev) => {
+        if (gen !== this.startGen || this.dfWorker !== worker) return;
+        const msg = ev && ev.data;
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'ready') {
+          this.dfReady = true;
+          this.dfLoading = false;
+          this.dfInitMs = msg.initMs || 0;
+          if (this.activeDenoiseMode === 'ai' && !this.dfOverloaded) {
+            if (this.usingWorklet) {
+              if (!this._attachWorkerToCapture()) {
+                this._fallbackFromDFWorker(worker, false);
+                return;
+              }
+            } else {
+              worker.postMessage({ type: 'set-enabled', enabled: true });
+              this.setExternalDenoiseKind('dfn3');
+            }
+          } else {
+            worker.postMessage({ type: 'set-enabled', enabled: false });
+          }
+          updateDenoiseRuntimeHint();
+        } else if (msg.type === 'frame' && msg.buffer instanceof ArrayBuffer) {
+          if (this.activeDenoiseMode === 'ai' && this.dfReady && !this.dfOverloaded &&
+              this.ws && this.ws.readyState === WebSocket.OPEN) {
+            this.ws.send(msg.buffer);
+          }
+        } else if (msg.type === 'overload') {
+          this._fallbackFromDFWorker(worker, true);
+        } else if (msg.type === 'error') {
+          this._fallbackFromDFWorker(worker, false);
+        }
+      };
+      worker.onerror = () => {
+        if (gen !== this.startGen || this.dfWorker !== worker) return;
+        this._fallbackFromDFWorker(worker, false);
+      };
+      try {
+        worker.postMessage({
+          type: 'init',
+          wasmUrl: 'df_bg.wasm.gz',
+          modelUrl: 'DeepFilterNet3_onnx.tar.gz',
+          speechAttenuationDb: 25,
+          maxLoad: 0.75
+        });
+      } catch (_) {
+        this._fallbackFromDFWorker(worker, false);
+      }
+    },
+
+    setDenoiseMode(mode, userTriggered) {
       const norm = normalizeDenoiseMode(mode, true);
       this.activeDenoiseMode = norm;
       this.activeDenoise = norm !== 'off';
       const wantAI = norm === 'ai';
-      if (this.captureNode && this.usingWorklet && this.captureNode.port) {
-        try {
-          this.captureNode.port.postMessage({ type: 'rnnoise-enable', enabled: wantAI });
-        } catch (_) {}
-        if (!wantAI) {
-          this.setExternalDenoise(false);
-        } else if (this.rnnoiseReady) {
-          this.setExternalDenoise(true);
+
+      if (wantAI && userTriggered) {
+        // Explicit user re-enabling of AI denoise allows retrying after a transient CPU spike.
+        this.dfOverloaded = false;
+        this.dfFailed = false;
+      }
+
+      if (wantAI && !this.dfOverloaded && !this.dfFailed && this.dfReady && this.dfWorker) {
+        if (this.externalDenoiseKind === 'dfn3') {
+          // Already attached and streaming through DeepFilterNet3 Worker: avoid recreating MessageChannel.
+          updateDenoiseRuntimeHint();
+          return;
         }
+        if (this.captureNode && this.usingWorklet && this.captureNode.port) {
+          if (this._attachWorkerToCapture()) {
+            return;
+          }
+        } else if (this.captureNode) {
+          try { this.dfWorker.postMessage({ type: 'set-enabled', enabled: true }); } catch (_) {}
+          this.setExternalDenoiseKind('dfn3');
+          return;
+        }
+      }
+
+      // Disable DFN3 worker forwarding whenever not actively running DFN3.
+      if (this.captureNode && this.usingWorklet && this.captureNode.port) {
+        try { this.captureNode.port.postMessage({ type: 'set-worker-forward', enabled: false }); } catch (_) {}
+      }
+      if (this.dfWorker) {
+        try { this.dfWorker.postMessage({ type: 'set-enabled', enabled: false }); } catch (_) {}
+      }
+
+      if (this.captureNode && this.usingWorklet && this.captureNode.port) {
+        try { this.captureNode.port.postMessage({ type: 'rnnoise-enable', enabled: wantAI }); } catch (_) {}
+        this.setExternalDenoiseKind(wantAI && this.rnnoiseReady ? 'rnnoise' : '');
       } else {
-        this.setExternalDenoise(false);
+        this.setExternalDenoiseKind('');
+      }
+
+      if (wantAI && this.isRunning() && this.captureNode && !this.dfOverloaded && !this.dfFailed && !this.dfLoading) {
+        this._startDFWorker(this.startGen);
       }
     },
 
@@ -571,6 +761,17 @@
         clearTimeout(this.reconnectTimer);
         this.reconnectTimer = null;
       }
+      if (this.dfWorker) {
+        try {
+          this.dfWorker.onmessage = null;
+          this.dfWorker.onerror = null;
+          this.dfWorker.postMessage({ type: 'dispose' });
+          this.dfWorker.terminate();
+        } catch (_) {}
+        this.dfWorker = null;
+      }
+      this.dfReady = false;
+      this.dfLoading = false;
       if (this.captureNode) {
         try {
           if (this.captureNode.port) {
@@ -628,7 +829,7 @@
       }
       this.usingWorklet = false;
       this.rnnoiseReady = false;
-      this.setExternalDenoise(false);
+      this.setExternalDenoiseKind('');
       this.pcmAcc = new Float32Array(0);
     },
 
@@ -794,7 +995,7 @@
 
         if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
           // Disable browser built-in noiseSuppression and autoGainControl so:
-          //   1) RNNoise WASM / Go 48kHz STFT MMSE-LSA receives clean raw audio (no double-suppression distortion)
+          //   1) DeepFilterNet3 / RNNoise WASM / Go 48kHz STFT receives clean raw audio (no double-suppression distortion)
           //   2) Go post-denoise AGC runs strictly AFTER denoising (no pre-denoise noise pumping).
           // Keep Chromium WebRTC AEC3 when AEC is enabled.
           const audioConstraints = {
@@ -855,7 +1056,9 @@
                   }
                 } else if (d && typeof d === 'object' && d.type === 'rnnoise-status') {
                   this.rnnoiseReady = !!d.ready;
-                  this.setExternalDenoise(!!d.active);
+                  if (this.externalDenoiseKind !== 'dfn3') {
+                    this.setExternalDenoiseKind(d.active ? 'rnnoise' : '');
+                  }
                 }
               };
               this.captureNode = capNode;
@@ -863,20 +1066,24 @@
               capNode.connect(silent);
               silent.connect(this.ctx.destination);
 
-              // Load local embedded rnnoise.wasm asynchronously and hand it to AudioWorklet.
-              // Until ready (or if unavailable), Go CaptureDSP automatically runs strong STFT MMSE-LSA.
+              // Load local embedded rnnoise.wasm for instant warm-up and automatic CPU-overload fallback.
               loadRNNoiseWasmBytes().then((bytes) => {
                 if (gen !== this.startGen || this.captureNode !== capNode || !bytes) return;
                 const copy = bytes.slice(0);
                 capNode.port.postMessage({ type: 'rnnoise-wasm', bytes: copy }, [copy]);
               }).catch(() => {
-                if (gen === this.startGen) {
+                if (gen === this.startGen && this.externalDenoiseKind !== 'dfn3') {
                   this.rnnoiseReady = false;
-                  this.setExternalDenoise(false);
+                  this.setExternalDenoiseKind('');
                 }
               });
+
+              // Launch flagship DeepFilterNet3 48kHz Dedicated Web Worker when in 'ai' mode.
+              if (this.activeDenoiseMode === 'ai') {
+                this._startDFWorker(gen);
+              }
             } else {
-              // Fallback for WebViews without AudioWorklet support.
+              // Fallback for WebViews without AudioWorklet support (still supports DeepFilterNet3 Worker!).
               const proc = this.ctx.createScriptProcessor(1024, 1, 1);
               this.captureNode = proc;
               this.pcmAcc = new Float32Array(0);
@@ -890,13 +1097,20 @@
                 combined.set(this.pcmAcc, 0);
                 combined.set(resampled, this.pcmAcc.length);
                 let offset = 0;
+                const useDF = this.activeDenoiseMode === 'ai' && this.dfReady && !this.dfOverloaded && this.dfWorker;
                 while (offset + this.frameSamples <= combined.length) {
-                  const out = new Int16Array(this.frameSamples);
-                  for (let i = 0; i < this.frameSamples; i++) {
-                    const s = Math.max(-1, Math.min(1, combined[offset + i]));
-                    out[i] = s < 0 ? s * 32768 : s * 32767;
+                  if (useDF) {
+                    const f32 = new Float32Array(this.frameSamples);
+                    f32.set(combined.subarray(offset, offset + this.frameSamples), 0);
+                    this.dfWorker.postMessage({ type: 'process', pcm: f32 }, [f32.buffer]);
+                  } else {
+                    const out = new Int16Array(this.frameSamples);
+                    for (let i = 0; i < this.frameSamples; i++) {
+                      const s = Math.max(-1, Math.min(1, combined[offset + i]));
+                      out[i] = s < 0 ? s * 32768 : s * 32767;
+                    }
+                    this.ws.send(out.buffer);
                   }
-                  this.ws.send(out.buffer);
                   offset += this.frameSamples;
                 }
                 this.pcmAcc = combined.slice(offset);
@@ -904,6 +1118,9 @@
               this.source.connect(proc);
               proc.connect(silent);
               silent.connect(this.ctx.destination);
+              if (this.activeDenoiseMode === 'ai') {
+                this._startDFWorker(gen);
+              }
             }
           } catch (micErr) {
             if (gen === this.startGen && app()) {
@@ -924,6 +1141,8 @@
     stop() {
       this.startGen++;
       this.reconnectAttempts = 0;
+      this.dfOverloaded = false;
+      this.dfFailed = false;
       this._cleanup();
     }
   };
@@ -1071,11 +1290,17 @@
         rttEl.textContent = '';
       }
     }
+    const codecTag = voiceState.active_codec === 'opus_48k'
+      ? 'Opus 48kHz'
+      : (voiceState.active_codec === 'adpcm_24k' ? 'ADPCM 24kHz 兼容' : '');
     const detailEl = $('voiceRouteDetail');
     if (detailEl) {
-      detailEl.textContent = previewOnly
-        ? '本地试麦（未发往网络）· 可调节降噪与阈值'
-        : (badge.detail || '大厅直接开麦 · 房主掉线自动切 VPS 不断麦');
+      if (previewOnly) {
+        detailEl.textContent = '本地试麦（48kHz Opus · 未发往网络）· 可调节降噪与阈值';
+      } else {
+        const baseDetail = badge.detail || '大厅直接开麦 · 房主掉线自动切 VPS 不断麦';
+        detailEl.textContent = (connected && codecTag) ? (codecTag + ' · ' + baseDetail) : baseDetail;
+      }
     }
 
     const meterWrap = $('voiceMicMeterWrap');
@@ -1100,9 +1325,12 @@
       renderBadgeContent(modalBadge, badge.mode, badge.label || '未连接语音', previewOnly);
     }
     if (modalDesc) {
-      modalDesc.textContent = previewOnly
-        ? '本地试麦已开启：可实时查看麦克风电平、VAD 阈值线并监听降噪效果'
-        : (badge.detail || '可在大厅直接开麦，或进入游戏房后自动优选房主直连');
+      if (previewOnly) {
+        modalDesc.textContent = '本地试麦已开启（48kHz Opus）：可实时查看电平、VAD 阈值线并对比降噪效果';
+      } else {
+        const baseDesc = badge.detail || '可在大厅直接开麦，或进入游戏房后自动优选房主直连';
+        modalDesc.textContent = (connected && codecTag) ? (codecTag + ' · ' + baseDesc) : baseDesc;
+      }
     }
 
     const muteBtn = $('voiceMuteBtn');
@@ -1837,23 +2065,54 @@
   function updateDenoiseRuntimeHint() {
     const el = $('voiceDenoiseRuntimeHint');
     if (!el) return;
-    const mode = normalizeDenoiseMode(
-      ($('voiceDenoiseMode') && $('voiceDenoiseMode').value) || voiceSettings.denoise_mode,
-      voiceSettings.denoise_enabled !== false
-    );
-    if (mode === 'off') {
-      el.textContent = '已关闭（仅 80Hz 高通滤波）';
-    } else if (mode === 'standard') {
-      el.textContent = '纯 Go 48kHz MMSE-LSA 频域 · 自然人声';
-    } else if (mode === 'strong') {
-      el.textContent = '纯 Go 48kHz MMSE-LSA 强力频域 + 键盘抑制';
-    } else if (audioBridge.rnnoiseActive) {
-      el.textContent = 'RNNoise AI 引擎运行中（10ms 极低延迟）';
-    } else if (audioBridge.isRunning()) {
-      el.textContent = 'RNNoise 加载中 / 已自动切换 Go 强力频域兜底';
+    const enabled = $('voiceDenoiseCheck')
+      ? !!$('voiceDenoiseCheck').checked
+      : (normalizeDenoiseMode(voiceSettings.denoise_mode, voiceSettings.denoise_enabled !== false) !== 'off');
+    if (!enabled) {
+      el.textContent = '已关闭（仅保留 80Hz 防喷麦滤波）';
+    } else if (audioBridge.externalDenoiseKind === 'dfn3') {
+      el.textContent = 'DeepFilterNet3 48kHz 运行中 · 防吞尾音';
+    } else if (audioBridge.dfOverloaded) {
+      el.textContent = audioBridge.externalDenoiseKind === 'rnnoise'
+        ? 'CPU 负载偏高 · 已自动切轻量 RNNoise 护帧'
+        : 'CPU 负载偏高 · 已自动切纯频域兜底护帧';
+    } else if (audioBridge.dfLoading) {
+      el.textContent = audioBridge.externalDenoiseKind === 'rnnoise'
+        ? 'DeepFilterNet3 加载中（RNNoise 热接管）'
+        : 'DeepFilterNet3 48kHz 加载中…';
+    } else if (audioBridge.dfFailed) {
+      el.textContent = audioBridge.externalDenoiseKind === 'rnnoise'
+        ? '已自动回退轻量 RNNoise AI 运行中'
+        : '已自动回退 48kHz 频域引擎运行中';
     } else {
-      el.textContent = 'RNNoise AI（10ms 极低延迟，离线内置）';
+      el.textContent = 'DeepFilterNet3 48kHz · 防吞尾音';
     }
+  }
+
+  function updateInputModeUI() {
+    const isPTT = ($('voiceInputMode') && $('voiceInputMode').value) === 'ptt';
+    const row = $('voiceInputModeRow');
+    if (row) row.classList.toggle('vad-only', !isPTT);
+    if ($('voicePTTHotkeyWrap')) $('voicePTTHotkeyWrap').hidden = !isPTT;
+    if ($('voiceVADWrap')) $('voiceVADWrap').hidden = isPTT;
+  }
+
+  function updateAdvancedSummaryHint() {
+    const el = $('voiceAdvancedHint');
+    if (!el) return;
+    const aec = $('voiceAECCheck') ? !!$('voiceAECCheck').checked : !!voiceSettings.aec_enabled;
+    const agc = $('voiceAGCCheck') ? !!$('voiceAGCCheck').checked : !!voiceSettings.agc_enabled;
+    const route = ($('voiceRoutePref') && $('voiceRoutePref').value) || voiceSettings.route_preference || 'auto';
+    let dspText = '回声消除 / 自动增益已开启';
+    if (!aec && !agc) {
+      dspText = '回声消除 / 自动增益已关闭';
+    } else if (!aec) {
+      dspText = '回声消除已关闭 · 自动增益已开启';
+    } else if (!agc) {
+      dspText = '回声消除已开启 · 自动增益已关闭';
+    }
+    const routeText = route === 'force_vps' ? '强制 VPS 中转' : '自动路由';
+    el.textContent = dspText + ' · ' + routeText;
   }
 
   async function openVoiceSettingsModal() {
@@ -1871,13 +2130,15 @@
       $('voiceVADThreshold').value = String(voiceSettings.vad_threshold || 0.025);
       updateVADThresholdUI();
     }
+    if ($('voiceDenoiseCheck')) $('voiceDenoiseCheck').checked = dMode !== 'off';
     if ($('voiceAECCheck')) $('voiceAECCheck').checked = !!voiceSettings.aec_enabled;
-    if ($('voiceDenoiseMode')) $('voiceDenoiseMode').value = dMode;
     if ($('voiceAGCCheck')) $('voiceAGCCheck').checked = !!voiceSettings.agc_enabled;
     if ($('voiceLoopbackCheck')) $('voiceLoopbackCheck').checked = !!voiceSettings.loopback_test;
     if ($('voiceRoutePref')) $('voiceRoutePref').value = voiceSettings.route_preference || 'auto';
-    if ($('voiceBitrate')) $('voiceBitrate').value = String(voiceSettings.bitrate_kbps || 48);
+    if ($('voiceAdvancedDetails')) $('voiceAdvancedDetails').open = false;
+    updateInputModeUI();
     updateDenoiseRuntimeHint();
+    updateAdvancedSummaryHint();
 
     const st = app() ? app().getStatus() : {};
     const hostPolicyWrap = $('voiceRoomPolicyWrap');
@@ -1900,16 +2161,17 @@
   }
 
   function readModalVoiceSettings() {
-    const dMode = normalizeDenoiseMode($('voiceDenoiseMode') && $('voiceDenoiseMode').value, true);
+    const denoiseOn = $('voiceDenoiseCheck') ? !!$('voiceDenoiseCheck').checked : true;
+    const dMode = denoiseOn ? 'ai' : 'off';
     return {
       input_mode: ($('voiceInputMode') && $('voiceInputMode').value) || 'vad',
       vad_threshold: Number(($('voiceVADThreshold') && $('voiceVADThreshold').value) || 0.025),
       ptt_hotkey: ($('voicePTTHotkey') && $('voicePTTHotkey').value) || 'V',
       aec_enabled: !!($('voiceAECCheck') && $('voiceAECCheck').checked),
-      denoise_enabled: dMode !== 'off',
+      denoise_enabled: denoiseOn,
       denoise_mode: dMode,
       agc_enabled: !!($('voiceAGCCheck') && $('voiceAGCCheck').checked),
-      bitrate_kbps: Number(($('voiceBitrate') && $('voiceBitrate').value) || 48),
+      bitrate_kbps: 64,
       route_preference: ($('voiceRoutePref') && $('voiceRoutePref').value) || 'auto',
       loopback_test: !!($('voiceLoopbackCheck') && $('voiceLoopbackCheck').checked)
     };
@@ -1930,7 +2192,7 @@
     if (!audioBridge.isRunning() || micConstraintsChanged) {
       await audioBridge.start();
     } else {
-      // Seamless hot-switch of denoise mode (RNNoise vs Go STFT vs Off) and output device without dropping capture.
+      // Seamless hot-switch of AI denoise and output device without dropping capture.
       audioBridge.setDenoiseMode(next.denoise_mode);
       if (selectedOutputDeviceId !== prevOutDev) {
         await audioBridge.setOutputDevice(selectedOutputDeviceId);
@@ -1940,10 +2202,14 @@
   }
 
   async function handleLiveDenoiseModeChange() {
-    const next = readModalVoiceSettings();
+    const denoiseOn = $('voiceDenoiseCheck') ? !!$('voiceDenoiseCheck').checked : true;
+    const next = Object.assign({}, voiceSettings, {
+      denoise_enabled: denoiseOn,
+      denoise_mode: denoiseOn ? 'ai' : 'off'
+    });
     voiceSettings = next;
     persistVoiceSettings();
-    audioBridge.setDenoiseMode(next.denoise_mode);
+    audioBridge.setDenoiseMode(next.denoise_mode, true);
     if (backend() && typeof backend().SetVoiceSettings === 'function') {
       const snap = await backend().SetVoiceSettings(next);
       applyVoiceSnapshot(snap, false);
@@ -2174,9 +2440,13 @@
       });
     }
     if ($('saveVoiceSettingsBtn')) $('saveVoiceSettingsBtn').addEventListener('click', saveVoiceSettings);
+    if ($('voiceInputMode')) $('voiceInputMode').addEventListener('change', updateInputModeUI);
+    if ($('voiceAECCheck')) $('voiceAECCheck').addEventListener('change', updateAdvancedSummaryHint);
+    if ($('voiceAGCCheck')) $('voiceAGCCheck').addEventListener('change', updateAdvancedSummaryHint);
+    if ($('voiceRoutePref')) $('voiceRoutePref').addEventListener('change', updateAdvancedSummaryHint);
     if ($('voiceVADThreshold')) $('voiceVADThreshold').addEventListener('input', updateVADThresholdUI);
-    if ($('voiceDenoiseMode')) {
-      $('voiceDenoiseMode').addEventListener('change', function () {
+    if ($('voiceDenoiseCheck')) {
+      $('voiceDenoiseCheck').addEventListener('change', function () {
         handleLiveDenoiseModeChange().catch(function () {});
       });
     }

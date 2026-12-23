@@ -535,6 +535,7 @@ type VoiceJoinRequest struct {
 	VoicePubKey   string `json:"voice_pubkey"`
 	Muted         bool   `json:"muted,omitempty"`
 	Deafened      bool   `json:"deafened,omitempty"`
+	SupportsOpus  bool   `json:"supports_opus,omitempty"` // True for clients with built-in 48 kHz Fullband Opus
 }
 
 // VoiceMember describes one participant currently connected to a voice channel.
@@ -561,6 +562,7 @@ type VoiceRouteUpdate struct {
 	MinEpoch       uint16       `json:"min_epoch,omitempty"`
 	HostOnline     bool         `json:"host_online"`
 	ForceVPS       bool         `json:"force_vps,omitempty"`
+	Codec          VoiceCodec   `json:"codec,omitempty"` // Negotiated channel codec (VoiceCodecOpus when all members support Opus, else VoiceCodecADPCM24k)
 }
 
 // VoiceJoinedResponse confirms entry into a voice channel and provides relay credentials, roster, and route.

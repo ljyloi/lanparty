@@ -6,9 +6,17 @@ import (
 )
 
 const (
-	// VADHangoverFrames keeps speech active for 300 ms (15 x 20 ms frames) after level drops
-	// below threshold so word endings are never clipped.
-	VADHangoverFrames = 15
+	// VADHangoverFrames keeps speech active for 500 ms (25 x 20 ms frames) after level drops
+	// below hold threshold so trailing syllables and quiet word endings are never clipped.
+	VADHangoverFrames = 25
+
+	// VADFadeOutFrames smoothly tapers the final 100 ms (5 x 20 ms frames) of the VAD hangover
+	// window with a half-cosine envelope before DTX silence cutoff, eliminating abrupt clicks.
+	VADFadeOutFrames = 5
+
+	// vadHoldRatio lowers the continuation threshold to 45% (~-7 dB) of the onset threshold
+	// while speech is already active (dual-threshold hysteresis) to protect quiet word endings.
+	vadHoldRatio = 0.45
 
 	// hpfAlpha is the 1st-order 80 Hz high-pass filter coefficient at 48 kHz:
 	// alpha = RC / (RC + dt), RC = 1 / (2*pi*80), dt = 1 / 48000.
@@ -23,14 +31,15 @@ type CaptureResult struct {
 }
 
 // CaptureDSP implements a pure-Go 48 kHz voice front-end:
-// 80 Hz high-pass / DC blocker -> 48 kHz 24-Bark STFT MMSE-LSA spectral denoiser
-// (or light residual polish when desktop RNNoise WASM is active) -> echo reference ducking ->
-// post-denoise gentle AGC -> speech-band VAD with 300 ms hangover.
+// 80 Hz high-pass / DC blocker -> adaptive 50/60 Hz hum notch ->
+// 48 kHz 24-Bark STFT MMSE-LSA spectral denoiser (bypassed when DeepFilterNet3 is active,
+// light polish when RNNoise is active) -> echo reference ducking -> post-denoise gentle AGC ->
+// dual-threshold hysteresis speech-band VAD with 500 ms hangover and 100 ms cosine fade-out.
 type CaptureDSP struct {
 	mu sync.Mutex
 
-	settings              Settings
-	externalDenoiseActive bool
+	settings            Settings
+	externalDenoiseKind string
 
 	// 80 Hz high-pass / DC-blocking state.
 	hpfPrevIn  float64
@@ -53,7 +62,7 @@ type CaptureDSP struct {
 	// Lightweight playback reference energy tracker for echo suppression.
 	refEnergy float64
 
-	// VAD 300 ms hangover counter.
+	// VAD 500 ms hangover counter.
 	hangoverLeft int
 }
 
@@ -69,11 +78,15 @@ func NewCaptureDSP(settings Settings) *CaptureDSP {
 	}
 }
 
-// Configure updates the DSP settings live without resetting audio filter continuity.
+// Configure updates the DSP settings live without resetting unrelated audio filter continuity.
 func (d *CaptureDSP) Configure(settings Settings) {
 	norm := settings.Normalized()
 	d.mu.Lock()
+	denoiseChanged := norm.DenoiseEnabled != d.settings.DenoiseEnabled || norm.DenoiseMode != d.settings.DenoiseMode
 	d.settings = norm
+	if denoiseChanged && d.spectral != nil {
+		d.spectral.reset()
+	}
 	if norm.LoopbackTest {
 		d.refEnergy = 0
 	}
@@ -84,9 +97,54 @@ func (d *CaptureDSP) Configure(settings Settings) {
 // (such as desktop AudioWorklet RNNoise WASM) is actively cleaning the microphone stream,
 // avoiding double-suppression voice artifacts while preserving automatic Go STFT fallback.
 func (d *CaptureDSP) SetExternalDenoiseActive(active bool) {
+	if active {
+		d.SetExternalDenoise(ExternalDenoiseRNNoise)
+	} else {
+		d.SetExternalDenoise(ExternalDenoiseNone)
+	}
+}
+
+// SetExternalDenoise sets the exact upstream frontend neural denoiser kind
+// (ExternalDenoiseDFN3, ExternalDenoiseRNNoise, or ExternalDenoiseNone).
+func (d *CaptureDSP) SetExternalDenoise(kind string) {
+	switch kind {
+	case ExternalDenoiseDFN3, ExternalDenoiseRNNoise:
+	default:
+		kind = ExternalDenoiseNone
+	}
 	d.mu.Lock()
-	d.externalDenoiseActive = active
+	if kind != d.externalDenoiseKind {
+		d.externalDenoiseKind = kind
+		if d.spectral != nil {
+			d.spectral.reset()
+		}
+	}
 	d.mu.Unlock()
+}
+
+// ActiveDenoiserEngine reports the effective denoiser label for live UI telemetry.
+func (d *CaptureDSP) ActiveDenoiserEngine() string {
+	d.mu.Lock()
+	cfg := d.settings
+	ext := d.externalDenoiseKind
+	d.mu.Unlock()
+
+	if !cfg.DenoiseEnabled || cfg.DenoiseMode == DenoiseModeOff {
+		return "off"
+	}
+	if cfg.DenoiseMode == DenoiseModeAI {
+		switch ext {
+		case ExternalDenoiseDFN3:
+			return "deepfilternet3"
+		case ExternalDenoiseRNNoise:
+			return "rnnoise"
+		}
+		return "stft_strong"
+	}
+	if cfg.DenoiseMode == DenoiseModeStrong {
+		return "stft_strong"
+	}
+	return "stft_standard"
 }
 
 // FeedPlaybackReference records the energy of the most recent mixed playback frame
@@ -114,6 +172,12 @@ func (d *CaptureDSP) FeedPlaybackReference(ref48k []int16) {
 // Process processes one 48 kHz mono capture frame and returns the cleaned PCM,
 // speaking gate state, and normalized RMS level in [0, 1].
 func (d *CaptureDSP) Process(pcm48k []int16, pttActive bool) CaptureResult {
+	return d.ProcessWithHint(pcm48k, pttActive, 0)
+}
+
+// ProcessWithHint processes one 48 kHz mono capture frame with an optional upstream neural
+// speech hint (>0 = speech active, <0 = confirmed background pause, 0 = none).
+func (d *CaptureDSP) ProcessWithHint(pcm48k []int16, pttActive bool, speechHint int8) CaptureResult {
 	n := len(pcm48k)
 	if n == 0 {
 		return CaptureResult{}
@@ -123,6 +187,11 @@ func (d *CaptureDSP) Process(pcm48k []int16, pttActive bool) CaptureResult {
 	defer d.mu.Unlock()
 
 	cfg := d.settings
+	extKind := d.externalDenoiseKind
+	externalFullband := cfg.DenoiseEnabled &&
+		cfg.DenoiseMode == DenoiseModeAI &&
+		extKind == ExternalDenoiseDFN3
+
 	work := make([]float64, n)
 
 	// 1. 80 Hz high-pass / DC-blocking filter (removes mic rumble and breath pops).
@@ -135,7 +204,7 @@ func (d *CaptureDSP) Process(pcm48k []int16, pttActive bool) CaptureResult {
 	}
 
 	// 1b. Adaptive 50/60 Hz AC mains hum & harmonic notch filter (runs in all active
-	//     denoise modes, including alongside external RNNoise WASM to clean residual
+	//     denoise modes, including alongside external neural denoisers to clean residual
 	//     100/150/200 Hz ground-loop hum that neural models can mistake for low voice pitch).
 	if cfg.DenoiseEnabled && cfg.DenoiseMode != DenoiseModeOff && d.hum != nil {
 		d.hum.Process(work)
@@ -148,8 +217,8 @@ func (d *CaptureDSP) Process(pcm48k []int16, pttActive bool) CaptureResult {
 	rawRMS := math.Sqrt(sumSq / float64(n))
 
 	// 2. Frequency-domain 48 kHz STFT MMSE-LSA spectral denoiser (for standard 480-sample hops),
-	//    or broadband fallback if an unusual non-480-multiple frame length is supplied.
-	prof := profileForMode(cfg.DenoiseMode, d.externalDenoiseActive)
+	//    completely bypassed when desktop DeepFilterNet3 fullband neural suppression is active.
+	prof := profileForModeKind(cfg.DenoiseMode, extKind)
 	if !cfg.DenoiseEnabled {
 		prof.enabled = false
 	}
@@ -162,6 +231,9 @@ func (d *CaptureDSP) Process(pcm48k []int16, pttActive bool) CaptureResult {
 		maxSpeechSNR  float64
 		frameClick    bool
 	)
+
+	openThresh := float64(cfg.VADThreshold)
+	holdThresh := openThresh * vadHoldRatio
 
 	if prof.enabled && n >= stftHop && n%stftHop == 0 {
 		usedSTFT = true
@@ -177,15 +249,21 @@ func (d *CaptureDSP) Process(pcm48k []int16, pttActive bool) CaptureResult {
 			if !m.isClick {
 				frameClick = false
 			}
-			// A hop is speech-active if its cleaned RMS crosses VADThreshold (after AGC
-			// preview or raw) and is not purely an isolated high-frequency click.
+			// Dual-threshold hysteresis: onset uses openThresh; continuation uses holdThresh
+			// so decaying vowels and quiet word endings stay cleanly above gate, while checking
+			// m.inRMS prevents overlap-add ringout on abrupt silence from extending hangover by 1 frame.
 			hopLevel := m.postRMS * d.agcGain
-			active := !m.isClick && hopLevel >= float64(cfg.VADThreshold) && (m.speechBandSNR >= 1.35 || m.speechBandRMS >= float64(cfg.VADThreshold)*0.55)
-			if active {
+			onsetActive := !m.isClick && m.inRMS*d.agcGain >= openThresh*0.5 && hopLevel >= openThresh && (m.speechBandSNR >= 1.35 || m.speechBandRMS >= openThresh*0.55)
+			holdActive := !m.isClick && m.inRMS*d.agcGain >= holdThresh*0.5 && hopLevel >= holdThresh && (m.speechBandSNR >= 1.15 || m.speechBandRMS >= holdThresh*0.55)
+			if onsetActive {
 				anyHopActive = true
 			}
 			if h == numHops-1 {
-				lastHopActive = active
+				if d.hangoverLeft > 0 {
+					lastHopActive = holdActive
+				} else {
+					lastHopActive = onsetActive
+				}
 			}
 		}
 	}
@@ -206,7 +284,7 @@ func (d *CaptureDSP) Process(pcm48k []int16, pttActive bool) CaptureResult {
 	}
 
 	targetSuppress := 1.0
-	if !usedSTFT && cfg.DenoiseEnabled {
+	if !usedSTFT && cfg.DenoiseEnabled && !externalFullband {
 		snr := rawRMS / math.Max(d.noiseFloor, 1e-6)
 		const lowSNR = 1.5
 		const highSNR = 3.2
@@ -256,9 +334,11 @@ func (d *CaptureDSP) Process(pcm48k []int16, pttActive bool) CaptureResult {
 		const targetSpeechRMS = 0.14
 		var speechPresent bool
 		if usedSTFT {
-			speechPresent = !frameClick && cleanedRMS > float64(cfg.VADThreshold)*0.8 && maxSpeechSNR > 2.0
+			speechPresent = !frameClick && cleanedRMS > openThresh*0.8 && maxSpeechSNR > 2.0
+		} else if externalFullband {
+			speechPresent = cleanedRMS > openThresh*0.7 && speechHint >= 0
 		} else {
-			speechPresent = cleanedRMS > math.Max(d.noiseFloor*2.2, float64(cfg.VADThreshold)*0.8)
+			speechPresent = cleanedRMS > math.Max(d.noiseFloor*2.2, openThresh*0.8)
 		}
 		if speechPresent && cleanedRMS > 1e-5 {
 			desired := clampFloat64(targetSpeechRMS/cleanedRMS, 0.40, 2.4)
@@ -278,22 +358,33 @@ func (d *CaptureDSP) Process(pcm48k []int16, pttActive bool) CaptureResult {
 	}
 	endAGC := d.agcGain
 
-	// 4. Apply smoothly interpolated residual suppressor + AGC gains and soft-limit into int16.
-	out := make([]int16, n)
+	// 4. Apply smoothly interpolated residual suppressor + AGC gains and soft-limit.
+	processed := make([]float64, n)
 	var postSumSq float64
+	var tailSumSq float64
+	tailStart := n / 2
 	invN := 1.0 / float64(n)
 	for i, x := range cleaned {
 		frac := float64(i) * invN
 		g := (startSuppress + (endSuppress-startSuppress)*frac) * (startAGC + (endAGC-startAGC)*frac)
 		y := softLimitSample(x * g)
-		postSumSq += y * y
-		out[i] = floatToInt16(y)
+		sq := y * y
+		postSumSq += sq
+		if i >= tailStart {
+			tailSumSq += sq
+		}
+		processed[i] = y
 	}
 	postRMS := math.Sqrt(postSumSq * invN)
+	tailRMS := postRMS
+	if tailLen := n - tailStart; tailLen > 0 {
+		tailRMS = math.Sqrt(tailSumSq / float64(tailLen))
+	}
 	level := float32(clampFloat64(postRMS, 0, 1))
 
-	// 5. Speaking gate: PTT or speech-band VAD with exact 300 ms (15-frame) hangover.
+	// 5. Speaking gate: PTT or dual-threshold hysteresis VAD with 500 ms hangover + 100 ms cosine fade-out.
 	var speaking bool
+	applyFadeIdx := -1
 	if cfg.InputMode == "ptt" {
 		speaking = pttActive
 		d.hangoverLeft = 0
@@ -303,13 +394,32 @@ func (d *CaptureDSP) Process(pcm48k []int16, pttActive bool) CaptureResult {
 			if d.hangoverLeft == 0 {
 				// Onset: open immediately if either 10 ms hop contains speech.
 				triggered = anyHopActive
-			} else {
-				// Continuation: require the newest 10 ms hop to still carry speech so the
-				// 10 ms overlap-add tail on abrupt silence does not extend hangover by 1 frame.
+			} else if d.hangoverLeft == VADHangoverFrames {
+				// First frame after active speech: check hop 1 so the 80 Hz HPF / 10 ms OLA
+				// decay tail at the start of abrupt silence never extends hangover by 1 frame.
 				triggered = lastHopActive
+			} else {
+				// Mid/late hangover & fade-out: allow fresh speech onset in hop 0 OR continuation in hop 1.
+				triggered = anyHopActive || lastHopActive
 			}
 		} else {
-			triggered = level >= cfg.VADThreshold
+			if d.hangoverLeft == 0 {
+				thresh := openThresh
+				if speechHint > 0 {
+					thresh = openThresh * 0.70
+				} else if speechHint < 0 {
+					thresh = openThresh * 1.45
+				}
+				triggered = postRMS >= thresh
+			} else {
+				// Continuation checks the newest half-frame (last 10 ms) so 80 Hz HPF decay
+				// at the start of abrupt silence does not falsely re-trigger holdThresh.
+				thresh := holdThresh
+				if speechHint > 0 {
+					thresh = openThresh * 0.30
+				}
+				triggered = tailRMS >= thresh
+			}
 		}
 		if triggered {
 			d.hangoverLeft = VADHangoverFrames
@@ -317,8 +427,26 @@ func (d *CaptureDSP) Process(pcm48k []int16, pttActive bool) CaptureResult {
 		} else if d.hangoverLeft > 0 {
 			d.hangoverLeft--
 			speaking = true
+			if d.hangoverLeft < VADFadeOutFrames {
+				applyFadeIdx = VADFadeOutFrames - 1 - d.hangoverLeft
+			}
 		} else {
 			speaking = false
+		}
+	}
+
+	out := make([]int16, n)
+	if applyFadeIdx >= 0 {
+		t0 := float64(applyFadeIdx) / float64(VADFadeOutFrames)
+		t1 := float64(applyFadeIdx+1) / float64(VADFadeOutFrames)
+		for i, y := range processed {
+			t := t0 + (t1-t0)*float64(i)*invN
+			fade := 0.5 * (1.0 + math.Cos(math.Pi*t))
+			out[i] = floatToInt16(y * fade)
+		}
+	} else {
+		for i, y := range processed {
+			out[i] = floatToInt16(y)
 		}
 	}
 

@@ -27,9 +27,10 @@ const (
 )
 
 type voiceMemberEntry struct {
-	Member   protocol.VoiceMember
-	Client   *wsClient
-	JoinedAt time.Time
+	Member       protocol.VoiceMember
+	Client       *wsClient
+	JoinedAt     time.Time
+	SupportsOpus bool
 }
 
 type voiceSurvivalToken struct {
@@ -64,6 +65,7 @@ type VoiceChannelState struct {
 	ForceVPS       bool
 	KeyCoordinator uint64
 	LastEpoch      uint16
+	Codec          protocol.VoiceCodec
 
 	SurvivalTokens map[uint64]voiceSurvivalToken
 	SurviveUntil   time.Time
@@ -191,6 +193,19 @@ func (ch *VoiceChannelState) recomputeRouteLocked() {
 		ch.Reason = protocol.VoiceReasonHostDegraded
 	}
 	ch.KeyCoordinator = ch.electKeyCoordinatorLocked()
+	ch.Codec = ch.negotiateCodecLocked()
+}
+
+func (ch *VoiceChannelState) negotiateCodecLocked() protocol.VoiceCodec {
+	if len(ch.Members) == 0 {
+		return 0
+	}
+	for _, entry := range ch.Members {
+		if !entry.SupportsOpus {
+			return protocol.VoiceCodecADPCM24k
+		}
+	}
+	return protocol.VoiceCodecOpus
 }
 
 func (ch *VoiceChannelState) routeSnapshotLocked(relayAddr string) protocol.VoiceRouteUpdate {
@@ -206,6 +221,7 @@ func (ch *VoiceChannelState) routeSnapshotLocked(relayAddr string) protocol.Voic
 		MinEpoch:       ch.LastEpoch,
 		HostOnline:     ch.HostOnline,
 		ForceVPS:       ch.ForceVPS,
+		Codec:          ch.Codec,
 	}
 }
 
@@ -703,8 +719,9 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 				Deafened:    req.Deafened,
 				IsHost:      isHost,
 			},
-			Client:   client,
-			JoinedAt: now,
+			Client:       client,
+			JoinedAt:     now,
+			SupportsOpus: req.SupportsOpus,
 		}
 		ch.recomputeRouteLocked()
 		route = ch.routeSnapshotLocked(relayAddr)
