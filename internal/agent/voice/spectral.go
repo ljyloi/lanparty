@@ -86,7 +86,7 @@ func profileForModeKind(mode string, externalKind string) spectralProfile {
 	switch mode {
 	case DenoiseModeOff:
 		return spectralProfile{enabled: false}
-	case DenoiseModeAI, DenoiseModeAILite:
+	case DenoiseModeAI:
 		switch externalKind {
 		case ExternalDenoiseDFN3:
 			// Desktop DeepFilterNet3 48 kHz two-stage neural suppression + Pause Gate already

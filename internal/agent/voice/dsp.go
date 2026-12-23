@@ -123,7 +123,7 @@ func (d *CaptureDSP) ActiveDenoiserEngine() string {
 	if !cfg.DenoiseEnabled || cfg.DenoiseMode == DenoiseModeOff {
 		return "off"
 	}
-	if cfg.DenoiseMode == DenoiseModeAI || cfg.DenoiseMode == DenoiseModeAILite {
+	if cfg.DenoiseMode == DenoiseModeAI {
 		switch ext {
 		case ExternalDenoiseDFN3:
 			return "deepfilternet3"
@@ -180,7 +180,7 @@ func (d *CaptureDSP) ProcessWithHint(pcm48k []int16, pttActive bool, speechHint 
 	cfg := d.settings
 	extKind := d.externalDenoiseKind
 	externalFullband := cfg.DenoiseEnabled &&
-		(cfg.DenoiseMode == DenoiseModeAI || cfg.DenoiseMode == DenoiseModeAILite) &&
+		cfg.DenoiseMode == DenoiseModeAI &&
 		extKind == ExternalDenoiseDFN3
 
 	work := make([]float64, n)

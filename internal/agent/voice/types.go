@@ -59,9 +59,6 @@ const (
 	DenoiseModeStandard = "standard"
 	// DenoiseModeStrong runs aggressive pure-Go 48 kHz STFT MMSE-LSA + transient click suppression (~-32 dB floor).
 	DenoiseModeStrong = "strong"
-	// DenoiseModeAILite prefers desktop AudioWorklet RNNoise WASM (~10ms latency, ultra-low CPU)
-	// and falls back to strong pure-Go STFT MMSE-LSA when unavailable.
-	DenoiseModeAILite = "ai_lite"
 	// DenoiseModeAI prefers desktop Dedicated-Worker DeepFilterNet3 48 kHz two-stage neural suppression
 	// + Pause Gate, automatically falling back to RNNoise or strong pure-Go STFT MMSE-LSA if unavailable.
 	DenoiseModeAI = "ai"
@@ -83,7 +80,7 @@ type Settings struct {
 	PTTHotkey       string  `json:"ptt_hotkey"`    // e.g. "V", "Alt", "CapsLock", "F2"
 	AECEnabled      bool    `json:"aec_enabled"`
 	DenoiseEnabled  bool    `json:"denoise_enabled"`
-	DenoiseMode     string  `json:"denoise_mode,omitempty"` // "off" | "standard" | "strong" | "ai_lite" | "ai"
+	DenoiseMode     string  `json:"denoise_mode,omitempty"` // "off" | "standard" | "strong" | "ai"
 	AGCEnabled      bool    `json:"agc_enabled"`
 	BitrateKbps     int     `json:"bitrate_kbps"`     // default 48
 	RoutePreference string  `json:"route_preference"` // "auto" | "force_vps"
@@ -133,9 +130,6 @@ func (s Settings) Normalized() Settings {
 		out.DenoiseEnabled = true
 	case DenoiseModeStrong:
 		out.DenoiseMode = DenoiseModeStrong
-		out.DenoiseEnabled = true
-	case DenoiseModeAILite:
-		out.DenoiseMode = DenoiseModeAILite
 		out.DenoiseEnabled = true
 	case DenoiseModeAI:
 		out.DenoiseMode = DenoiseModeAI

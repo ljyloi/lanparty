@@ -115,9 +115,6 @@ func TestCaptureDSPAntiTailClippingAndDFN3Bypass(t *testing.T) {
 	if pDFN3.enabled {
 		t.Fatalf("expected Go STFT disabled when DeepFilterNet3 is active, got %+v", pDFN3)
 	}
-	if sLite := (Settings{DenoiseMode: DenoiseModeAILite}).Normalized(); sLite.DenoiseMode != DenoiseModeAILite || !sLite.DenoiseEnabled {
-		t.Fatalf("expected ai_lite normalization, got %+v", sLite)
-	}
 
 	// 2. Dual-threshold hysteresis protects soft trailing syllables (0.60 * VADThreshold)
 	//    from being clipped, and neural speechHint=+1 protects even quieter endings (0.35 * VADThreshold).
