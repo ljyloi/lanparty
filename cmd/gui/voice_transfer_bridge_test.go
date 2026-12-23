@@ -303,13 +303,20 @@ func TestSetVoiceDenoiseModeAndExternalDenoiseBridge(t *testing.T) {
 		t.Fatalf("expected DenoiseMode=%q DenoiseEnabled=true, got %+v", voice.DenoiseModeStrong, got)
 	}
 
-	// Verify SetVoiceExternalDenoise toggles cleanly across active previewEngine and persisted session state.
+	// Verify SetVoiceExternalDenoise and SetVoiceExternalDenoiseKind toggle cleanly across active previewEngine and session state.
 	app.SetVoiceExternalDenoise(true)
 	app.voice.mu.Lock()
-	extOn := app.voice.externalDenoise
+	extKind := app.voice.externalDenoiseKind
 	app.voice.mu.Unlock()
-	if !extOn {
-		t.Fatalf("expected externalDenoise=true after SetVoiceExternalDenoise(true)")
+	if extKind != voice.ExternalDenoiseRNNoise {
+		t.Fatalf("expected externalDenoiseKind=%q after SetVoiceExternalDenoise(true), got %q", voice.ExternalDenoiseRNNoise, extKind)
+	}
+	app.SetVoiceExternalDenoiseKind(voice.ExternalDenoiseDFN3)
+	app.voice.mu.Lock()
+	extKind = app.voice.externalDenoiseKind
+	app.voice.mu.Unlock()
+	if extKind != voice.ExternalDenoiseDFN3 {
+		t.Fatalf("expected externalDenoiseKind=%q after SetVoiceExternalDenoiseKind(dfn3), got %q", voice.ExternalDenoiseDFN3, extKind)
 	}
 	app.SetVoiceExternalDenoise(false)
 

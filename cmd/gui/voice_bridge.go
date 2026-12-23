@@ -68,17 +68,17 @@ type voiceSession struct {
 	inGameRoom    bool
 	surviving     bool
 
-	engine          *voice.VoiceEngine
-	previewEngine   *voice.VoiceEngine
-	previewCancel   context.CancelFunc
-	standalone      *signaling.Client
-	cancelLoop      context.CancelFunc
-	settings        voice.Settings
-	externalDenoise bool
-	muted           bool
-	deafened        bool
-	lastBadge       voice.RouteBadge
-	lastRoster      []protocol.VoiceMember
+	engine              *voice.VoiceEngine
+	previewEngine       *voice.VoiceEngine
+	previewCancel       context.CancelFunc
+	standalone          *signaling.Client
+	cancelLoop          context.CancelFunc
+	settings            voice.Settings
+	externalDenoiseKind string
+	muted               bool
+	deafened            bool
+	lastBadge           voice.RouteBadge
+	lastRoster          []protocol.VoiceMember
 
 	joinWaitChannel string
 	joinWaitCh      chan protocol.VoiceJoinedResponse
@@ -274,7 +274,8 @@ func (vs *voiceSession) ensureAudioBridge() (VoiceAudioBridgeInfo, error) {
 			}
 		}()
 
-		// Capture pump: receive 20ms Int16 PCM frames from WebView mic AudioWorklet -> VoiceEngine.
+		// Capture pump: receive 20ms Int16 PCM frames from WebView mic AudioWorklet/Worker -> VoiceEngine.
+		// Supports both raw 1920-byte frames and 1922-byte frames carrying a 2-byte trailer [0xA5, speechHint].
 		pcmBuf := make([]int16, voice.FrameSamples)
 		for {
 			mt, data, err := conn.ReadMessage()
@@ -293,14 +294,21 @@ func (vs *voiceSession) ensureAudioBridge() (VoiceAudioBridgeInfo, error) {
 			if eng == nil {
 				continue
 			}
-			samples := len(data) / 2
+			const rawBytes = voice.FrameSamples * 2
+			var speechHint int8
+			pcmBytes := data
+			if len(data) == rawBytes+2 && data[rawBytes] == 0xA5 {
+				speechHint = int8(data[rawBytes+1])
+				pcmBytes = data[:rawBytes]
+			}
+			samples := len(pcmBytes) / 2
 			if samples > len(pcmBuf) {
 				samples = len(pcmBuf)
 			}
 			for i := 0; i < samples; i++ {
-				pcmBuf[i] = int16(binary.LittleEndian.Uint16(data[i*2 : i*2+2]))
+				pcmBuf[i] = int16(binary.LittleEndian.Uint16(pcmBytes[i*2 : i*2+2]))
 			}
-			_ = eng.FeedCapturePCM(pcmBuf[:samples])
+			_ = eng.FeedCapturePCMWithHint(pcmBuf[:samples], speechHint)
 		}
 	})
 
@@ -424,7 +432,7 @@ func (a *App) ensurePreviewEngine(settings voice.Settings) {
 	}
 	muted := a.voice.muted
 	deafened := a.voice.deafened
-	extDenoise := a.voice.externalDenoise
+	extKind := a.voice.externalDenoiseKind
 	a.voice.mu.Unlock()
 
 	var eng *voice.VoiceEngine
@@ -443,7 +451,7 @@ func (a *App) ensurePreviewEngine(settings voice.Settings) {
 	}
 	eng.SetMuted(muted)
 	eng.SetDeafened(deafened)
-	eng.SetExternalDenoiseActive(extDenoise)
+	eng.SetExternalDenoise(extKind)
 
 	a.mu.Lock()
 	parent := a.ctx
@@ -669,9 +677,9 @@ func (a *App) joinInRoomVoice(
 	eng.SetMuted(muted)
 	eng.SetDeafened(deafened)
 	a.voice.mu.Lock()
-	extDenoise := a.voice.externalDenoise
+	extKind := a.voice.externalDenoiseKind
 	a.voice.mu.Unlock()
-	eng.SetExternalDenoiseActive(extDenoise)
+	eng.SetExternalDenoise(extKind)
 
 	a.mu.Lock()
 	parent := a.ctx
@@ -740,13 +748,14 @@ func (a *App) joinInRoomVoice(
 
 	// Send voice_join over the room's active signaling connection and wait for voice_joined or error.
 	if err := roomSig.Send(protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
-		ChannelID:   channelID,
-		Title:       title,
-		GroupSecret: groupSecret,
-		PlayerName:  playerName,
-		VoicePubKey: kp.PublicKeyBase64(),
-		Muted:       muted,
-		Deafened:    deafened,
+		ChannelID:    channelID,
+		Title:        title,
+		GroupSecret:  groupSecret,
+		PlayerName:   playerName,
+		VoicePubKey:  kp.PublicKeyBase64(),
+		Muted:        muted,
+		Deafened:     deafened,
+		SupportsOpus: true,
 	}); err != nil {
 		clearWaiters()
 		_ = a.leaveVoiceIfGen(myGen)
@@ -846,6 +855,7 @@ func (a *App) joinStandaloneVoiceWithToken(
 		VoicePubKey:   kp.PublicKeyBase64(),
 		Muted:         muted,
 		Deafened:      deafened,
+		SupportsOpus:  true,
 	})
 	if err != nil {
 		_ = client.Close()
@@ -896,9 +906,9 @@ func (a *App) joinStandaloneVoiceWithToken(
 	eng.SetMuted(muted)
 	eng.SetDeafened(deafened)
 	a.voice.mu.Lock()
-	extDenoise := a.voice.externalDenoise
+	extKind := a.voice.externalDenoiseKind
 	a.voice.mu.Unlock()
-	eng.SetExternalDenoiseActive(extDenoise)
+	eng.SetExternalDenoise(extKind)
 
 	a.mu.Lock()
 	parent := a.ctx
@@ -1064,6 +1074,7 @@ func (a *App) joinStandaloneVoiceWithToken(
 					VoicePubKey:   kp.PublicKeyBase64(),
 					Muted:         curMuted,
 					Deafened:      curDeafened,
+					SupportsOpus:  true,
 				})
 				if err != nil {
 					rCancel()
@@ -1171,6 +1182,7 @@ func (a *App) handleRoomSignalingReconnected(client *signaling.Client) {
 			VoicePubKey:   pubKey,
 			Muted:         muted,
 			Deafened:      deafened,
+			SupportsOpus:  true,
 		}); err != nil {
 			log.Printf("[voice] room reconnect voice_join failed: %v", err)
 		}
@@ -1527,19 +1539,37 @@ func (a *App) VoiceSettings() VoiceSettingsGUI {
 	}
 }
 
-// SetVoiceExternalDenoise informs Go CaptureDSP whether the frontend WebView AudioWorklet
-// RNNoise WASM neural denoiser is currently active, preventing double-suppression artifacts.
+// SetVoiceExternalDenoise informs Go CaptureDSP whether a frontend neural denoiser
+// (RNNoise WASM) is currently active, kept for backward compatibility.
 func (a *App) SetVoiceExternalDenoise(active bool) {
+	if active {
+		a.SetVoiceExternalDenoiseKind(voice.ExternalDenoiseRNNoise)
+	} else {
+		a.SetVoiceExternalDenoiseKind(voice.ExternalDenoiseNone)
+	}
+}
+
+// SetVoiceExternalDenoiseKind informs Go CaptureDSP which frontend neural denoiser engine
+// ("dfn3", "rnnoise", or "") is currently active so Go skips double-suppression appropriately.
+func (a *App) SetVoiceExternalDenoiseKind(kind string) {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case voice.ExternalDenoiseDFN3:
+		kind = voice.ExternalDenoiseDFN3
+	case voice.ExternalDenoiseRNNoise:
+		kind = voice.ExternalDenoiseRNNoise
+	default:
+		kind = voice.ExternalDenoiseNone
+	}
 	a.voice.mu.Lock()
-	a.voice.externalDenoise = active
+	a.voice.externalDenoiseKind = kind
 	eng := a.voice.engine
 	preview := a.voice.previewEngine
 	a.voice.mu.Unlock()
 	if eng != nil {
-		eng.SetExternalDenoiseActive(active)
+		eng.SetExternalDenoise(kind)
 	}
 	if preview != nil {
-		preview.SetExternalDenoiseActive(active)
+		preview.SetExternalDenoise(kind)
 	}
 }
 

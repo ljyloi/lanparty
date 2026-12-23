@@ -233,6 +233,31 @@ func (jb *JitterBuffer) Push(pkt JitterPacket, arrival time.Time) {
 	}
 }
 
+// JitterPopResult carries the popped packet plus loss-concealment metadata needed for
+// sequential Opus decoding, In-Band FEC recovery, mid-stream PLC, and DTX tail fade-out.
+type JitterPopResult struct {
+	Packet      JitterPacket
+	OK          bool
+	PLC         bool
+	HasFuture   bool   // true = genuine mid-stream packet loss; false = end-of-talkspurt DTX fade-out
+	NextPayload []byte // raw encoded payload of seq+1 when already buffered (for Opus In-Band FEC)
+}
+
+// UpdateLastGoodPCM records externally decoded PCM (e.g. post-jitter-buffer Opus decoding)
+// so end-of-talkspurt DTX fade-out smoothly tapers the real decoded waveform.
+func (jb *JitterBuffer) UpdateLastGoodPCM(pcm []int16) {
+	if len(pcm) == 0 {
+		return
+	}
+	jb.mu.Lock()
+	if cap(jb.lastGoodPCM) < len(pcm) {
+		jb.lastGoodPCM = make([]int16, len(pcm))
+	}
+	jb.lastGoodPCM = jb.lastGoodPCM[:len(pcm)]
+	copy(jb.lastGoodPCM, pcm)
+	jb.mu.Unlock()
+}
+
 // Pop pulls the next 20 ms PCM frame in sequence order.
 // Returns (pcm, ok, plc):
 //   - ok == false: buffer is empty / priming / idle (caller treats as silence)
@@ -248,21 +273,36 @@ func (jb *JitterBuffer) Pop() (pcm []int16, ok bool, plc bool) {
 
 // PopPacket pulls the next sequenced JitterPacket (or generates a smooth fade-out PLC frame on drop).
 func (jb *JitterBuffer) PopPacket() (pkt JitterPacket, ok bool, plc bool) {
+	res := jb.PopEx()
+	if !res.OK {
+		return JitterPacket{}, false, false
+	}
+	// Preserve legacy contract for PopPacket callers: do not emit empty-PCM PLC frames when lastGoodPCM is empty.
+	if res.PLC && len(res.Packet.PCM) == 0 {
+		return JitterPacket{}, false, false
+	}
+	return res.Packet, true, res.PLC
+}
+
+// PopEx pulls the next sequenced JitterPacket with explicit HasFuture and NextPayload hints so
+// stateful codecs like Opus can decode strictly in-order, recover lost frames via In-Band FEC,
+// invoke native PLC only on genuine mid-stream loss, and smoothly fade out on DTX silence.
+func (jb *JitterBuffer) PopEx() JitterPopResult {
 	jb.mu.Lock()
 	defer jb.mu.Unlock()
 
 	if !jb.initialized {
-		return JitterPacket{}, false, false
+		return JitterPopResult{}
 	}
 
 	// Wait until target playout depth is primed (bounded to 2 ticks so single-packet bursts aren't stuck).
 	if !jb.primed {
 		if len(jb.packets) == 0 {
-			return JitterPacket{}, false, false
+			return JitterPopResult{}
 		}
 		if len(jb.packets) < jb.targetFrames && jb.primeWaits < jb.targetFrames {
 			jb.primeWaits++
-			return JitterPacket{}, false, false
+			return JitterPopResult{}
 		}
 		jb.primed = true
 		jb.primeWaits = 0
@@ -280,35 +320,61 @@ func (jb *JitterBuffer) PopPacket() (pkt JitterPacket, ok bool, plc bool) {
 			jb.lastGoodPCM = jb.lastGoodPCM[:len(p.PCM)]
 			copy(jb.lastGoodPCM, p.PCM)
 		}
-		return p, true, false
+		return JitterPopResult{
+			Packet: p,
+			OK:     true,
+			PLC:    false,
+		}
 	}
 
 	// Missing frame: check whether future packets exist (definite packet loss) or stream is fading out.
 	hasFuture := jb.hasFuturePacketLocked()
+	var nextPayload []byte
+	missingSeq := jb.nextSeq
 	if hasFuture {
+		if np, ok := jb.packets[missingSeq+1]; ok && len(np.Payload) > 0 {
+			nextPayload = append([]byte(nil), np.Payload...)
+		}
 		jb.lostTotal++
 		jb.recordOutcomeLocked(false)
 		jb.nextSeq++
 	} else if jb.consecutiveMisses == 0 && len(jb.lastGoodPCM) == 0 {
 		jb.primed = false
-		return JitterPacket{}, false, false
+		return JitterPopResult{}
 	} else {
 		// Stream may have ended or packet is delayed; still advance smoothly for up to maxPLCFrames
 		// only if future frames arrive or to gracefully fade out the tail.
 		if jb.consecutiveMisses >= maxPLCFrames {
 			jb.primed = false
 			jb.lastGoodPCM = nil
-			return JitterPacket{}, false, false
+			return JitterPopResult{}
 		}
 	}
 
 	jb.consecutiveMisses++
-	if jb.consecutiveMisses > maxPLCFrames || len(jb.lastGoodPCM) == 0 {
+	if jb.consecutiveMisses > maxPLCFrames {
 		if !hasFuture {
 			jb.primed = false
 			jb.lastGoodPCM = nil
 		}
-		return JitterPacket{}, false, false
+		return JitterPopResult{}
+	}
+
+	if len(jb.lastGoodPCM) == 0 {
+		if !hasFuture {
+			jb.primed = false
+			return JitterPopResult{}
+		}
+		// Genuine mid-stream loss on an encoded-only stream (e.g. Opus before first decoded PCM):
+		// still signal PLC+HasFuture+NextPayload so caller can invoke DecodeFEC/DecodePLC.
+		jb.plcCount++
+		return JitterPopResult{
+			Packet:      JitterPacket{Seq: missingSeq, Speaking: true},
+			OK:          true,
+			PLC:         true,
+			HasFuture:   true,
+			NextPayload: nextPayload,
+		}
 	}
 
 	// Smooth fade-out PLC: ramp attenuation smoothly across the frame to avoid clicks.
@@ -322,11 +388,17 @@ func (jb *JitterBuffer) PopPacket() (pkt JitterPacket, ok bool, plc bool) {
 		concealed[i] = clampInt16(int(math.Round(float64(s) * g)))
 	}
 	jb.plcCount++
-	return JitterPacket{
-		Seq:      jb.nextSeq - 1,
-		PCM:      concealed,
-		Speaking: true,
-	}, true, true
+	return JitterPopResult{
+		Packet: JitterPacket{
+			Seq:      missingSeq,
+			PCM:      concealed,
+			Speaking: true,
+		},
+		OK:          true,
+		PLC:         true,
+		HasFuture:   hasFuture,
+		NextPayload: nextPayload,
+	}
 }
 
 // Stats returns a snapshot of packet loss percentage, jitter in ms, and buffer metrics.

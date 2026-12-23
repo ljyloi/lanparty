@@ -7,6 +7,7 @@ toolchain go1.24.3
 require (
 	github.com/godbus/dbus/v5 v5.1.0
 	github.com/gorilla/websocket v1.5.3
+	github.com/tetratelabs/wazero v1.9.0
 	github.com/vishvananda/netlink v1.3.1
 	github.com/wailsapp/wails/v2 v2.9.2
 	golang.org/x/crypto v0.28.0

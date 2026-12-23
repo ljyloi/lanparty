@@ -75,11 +75,25 @@ type spectralProfile struct {
 }
 
 func profileForMode(mode string, externalActive bool) spectralProfile {
+	kind := ExternalDenoiseNone
+	if externalActive {
+		kind = ExternalDenoiseRNNoise
+	}
+	return profileForModeKind(mode, kind)
+}
+
+func profileForModeKind(mode string, externalKind string) spectralProfile {
 	switch mode {
 	case DenoiseModeOff:
 		return spectralProfile{enabled: false}
-	case DenoiseModeAI:
-		if externalActive {
+	case DenoiseModeAI, DenoiseModeAILite:
+		switch externalKind {
+		case ExternalDenoiseDFN3:
+			// Desktop DeepFilterNet3 48 kHz two-stage neural suppression + Pause Gate already
+			// performs fullband noise reduction; bypass Go STFT completely to avoid double-suppression
+			// artifacts and eliminate the extra 10 ms STFT overlap-add latency.
+			return spectralProfile{enabled: false}
+		case ExternalDenoiseRNNoise:
 			// Desktop RNNoise WASM already cleaned the audio stream in AudioWorklet.
 			// Avoid double-suppression artifacts: apply only gentle sub-80Hz rumble removal
 			// and ultra-light residual floor polish (never aggressively subtracting voice).
@@ -93,7 +107,7 @@ func profileForMode(mode string, externalActive bool) spectralProfile {
 				maxNoiseInit: 2e-5,
 			}
 		}
-		// Fallback when RNNoise WASM is unavailable (Android, CLI, older WebView):
+		// Fallback when frontend neural WASM is unavailable (Android, CLI, older WebView):
 		// engage strong pure-Go STFT MMSE-LSA spectral suppression.
 		return spectralProfile{
 			enabled:      true,
@@ -129,6 +143,7 @@ func profileForMode(mode string, externalActive bool) spectralProfile {
 
 // hopMetrics summarizes cleaned speech-band activity for one 10 ms STFT hop.
 type hopMetrics struct {
+	inRMS         float64
 	postRMS       float64
 	speechBandRMS float64
 	speechBandSNR float64
@@ -431,6 +446,7 @@ func (sd *spectralDenoiser) processHop(dst, src []float64, prof spectralProfile)
 	}
 
 	return hopMetrics{
+		inRMS:         hopRMS,
 		postRMS:       math.Sqrt(postSumSq / float64(stftHop)),
 		speechBandRMS: speechBandRMS,
 		speechBandSNR: speechBandSNR,

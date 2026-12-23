@@ -840,11 +840,12 @@
       </div>
 
       <div class="field">
-        <label for="voiceDenoiseMode">智能降噪引擎（支持试麦时实时切换对比）<span id="voiceDenoiseRuntimeHint" class="mono muted" style="margin-left:8px;font-size:11px;">RNNoise AI · 10ms 极低延迟</span></label>
+        <label for="voiceDenoiseMode">智能降噪引擎（支持试麦时实时切换对比）<span id="voiceDenoiseRuntimeHint" class="mono muted" style="margin-left:8px;font-size:11px;">DeepFilterNet3 48kHz · 防吞尾音</span></label>
         <select id="voiceDenoiseMode">
-          <option value="ai" selected>AI 智能降噪（RNNoise · 推荐：压制风扇、电流底噪与键盘声）</option>
-          <option value="strong">强力频域降噪（48kHz MMSE-LSA：纯频域重噪压制，无 AI 音色变化）</option>
-          <option value="standard">标准频域降噪（48kHz MMSE-LSA：自然人声，轻度滤除环境底噪）</option>
+          <option value="ai" selected>深度 AI 降噪（DeepFilterNet3 48kHz · 旗舰推荐：强压键盘/风扇且不吞尾音）</option>
+          <option value="ai_lite">轻量 AI 降噪（RNNoise 48kHz · 极低 CPU 占用，老旧电脑适用）</option>
+          <option value="strong">强力频域降噪（48kHz MMSE-LSA · 纯频域重噪压制，无 AI 音色变化）</option>
+          <option value="standard">标准频域降噪（48kHz MMSE-LSA · 自然人声，轻度滤除环境底噪）</option>
           <option value="off">关闭降噪（仅保留 80Hz 防喷麦高通滤波）</option>
         </select>
       </div>
@@ -859,7 +860,7 @@
           <input id="voiceAGCCheck" type="checkbox" checked>
         </label>
         <label class="switch-row compact">
-          <span class="switch-text"><strong>本地试麦 (Loopback)</strong><span>实时监听自己麦的效果（未进频道也可离线试麦）</span></span>
+          <span class="switch-text"><strong>本地试麦 (Loopback)</strong><span>实时监听自己麦的 48kHz Opus 降噪效果（未进频道也可离线试麦）</span></span>
           <input id="voiceLoopbackCheck" type="checkbox">
         </label>
       </div>
@@ -873,11 +874,12 @@
           </select>
         </div>
         <div class="field">
-          <label for="voiceBitrate">语音音质码率</label>
+          <label for="voiceBitrate">Opus 48kHz 语音码率</label>
           <select id="voiceBitrate">
-            <option value="32">32 kbps（极省流量）</option>
-            <option value="48" selected>48 kbps（KOOK 标准清晰）</option>
-            <option value="64">64 kbps（高保真语音）</option>
+            <option value="32">32 kbps（极省流量清晰）</option>
+            <option value="48" selected>48 kbps（48kHz Fullband 推荐）</option>
+            <option value="64">64 kbps（高保真音乐级人声）</option>
+            <option value="96">96 kbps（极限保真）</option>
           </select>
         </div>
       </div>

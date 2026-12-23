@@ -161,9 +161,11 @@ type peerTrack struct {
 	speaking   bool
 	level      float32
 	lastVoice  time.Time
+	lastCodec  protocol.VoiceCodec
 	jb         *JitterBuffer
 	adpcm      *ADPCM24kCodec
 	pcm16      *PCM16Codec
+	opus       *Opus48kCodec
 }
 
 type keyDistMsg struct {
@@ -184,7 +186,7 @@ type distributedKeyRecord struct {
 //   - Automatic Host SFU -> VPS SFU failover (< 1.5s) and hysteresis recovery (10s)
 //   - Explicit 4-tier RouteBadge + transition Toast notifications
 //   - End-to-end ChaCha20-Poly1305 voice encryption with X25519 Key Coordinator
-//   - Pure-Go CaptureDSP, wideband 24kHz IMA-ADPCM / PCM16 / Opus passthrough, adaptive JitterBuffer & AudioMixer
+//   - Pure-Go CaptureDSP, 48kHz Fullband Opus (wazero) / 24kHz IMA-ADPCM fallback, adaptive JitterBuffer & AudioMixer
 type VoiceEngine struct {
 	cfg     Config
 	keyPair roomcrypto.KeyPair
@@ -193,7 +195,10 @@ type VoiceEngine struct {
 	mixer   *AudioMixer
 	hotkey  *HotkeyMonitor
 
-	sendCodec AudioCodec
+	sendCodec   AudioCodec
+	activeCodec protocol.VoiceCodec
+	adpcmEnc    *ADPCM24kCodec
+	opusEnc     *Opus48kCodec
 
 	mu sync.Mutex
 
@@ -254,6 +259,7 @@ type VoiceEngine struct {
 	roster        map[uint64]protocol.VoiceMember
 	peers         map[uint64]*peerTrack
 	loopbackCodec *ADPCM24kCodec
+	loopbackOpus  *Opus48kCodec
 	loopbackQueue [][]int16
 }
 
@@ -294,6 +300,10 @@ func NewEngine(cfg Config) (*VoiceEngine, error) {
 	if err != nil {
 		return nil, err
 	}
+	adpcmEnc, ok := codec.(*ADPCM24kCodec)
+	if !ok {
+		adpcmEnc = NewADPCM24kCodec()
+	}
 
 	settings := cfg.Settings
 	if settings == (Settings{}) {
@@ -311,6 +321,8 @@ func NewEngine(cfg Config) (*VoiceEngine, error) {
 		dsp:             NewCaptureDSP(settings),
 		mixer:           NewAudioMixer(),
 		sendCodec:       codec,
+		activeCodec:     cfg.Codec,
+		adpcmEnc:        adpcmEnc,
 		localPeerID:     cfg.LocalPeerID,
 		sessionToken:    cfg.SessionToken,
 		settings:        settings,
@@ -392,6 +404,7 @@ func (e *VoiceEngine) ApplyJoined(resp protocol.VoiceJoinedResponse) {
 	e.txEpochFrames = 0
 	e.epochStartedAt = time.Time{}
 	e.serverRoute = protocol.VoiceRouteUpdate{}
+	e.activeCodec = e.cfg.Codec
 	e.survivalToken = resp.SurvivalToken
 	clear(e.distributedKeys)
 	// Reset cipher on channel switch or rejoin; only preserve an early MsgVoiceKeyDistribute
@@ -471,7 +484,7 @@ func (e *VoiceEngine) Start(ctx context.Context) error {
 	return nil
 }
 
-// Close shuts down background goroutines, sockets, and global hotkey monitors cleanly.
+// Close shuts down background goroutines, sockets, WASM Opus codecs, and global hotkey monitors cleanly.
 func (e *VoiceEngine) Close() error {
 	e.mu.Lock()
 	if e.closed {
@@ -491,6 +504,21 @@ func (e *VoiceEngine) Close() error {
 	mux := e.standaloneMux
 	e.standaloneMux = nil
 	hotkey := e.hotkey
+	var opusToClose []*Opus48kCodec
+	if e.opusEnc != nil {
+		opusToClose = append(opusToClose, e.opusEnc)
+		e.opusEnc = nil
+	}
+	if e.loopbackOpus != nil {
+		opusToClose = append(opusToClose, e.loopbackOpus)
+		e.loopbackOpus = nil
+	}
+	for _, tr := range e.peers {
+		if tr.opus != nil {
+			opusToClose = append(opusToClose, tr.opus)
+			tr.opus = nil
+		}
+	}
 	e.lastBadge = BuildRouteBadge(false, "", netstack.PathUnknown, "", 0, 0, "")
 	e.mu.Unlock()
 
@@ -512,6 +540,9 @@ func (e *VoiceEngine) Close() error {
 		}
 	}
 	e.wg.Wait()
+	for _, oc := range opusToClose {
+		_ = oc.Close()
+	}
 	return firstErr
 }
 
@@ -522,7 +553,7 @@ func (e *VoiceEngine) resolveTunnelPath() netstack.PathKind {
 	return netstack.PathUnknown
 }
 
-// ApplyRouteUpdate updates active SFU routing, resolves endpoints, triggers key coordination
+// ApplyRouteUpdate updates active SFU routing, negotiated codec, resolves endpoints, triggers key coordination
 // if this peer is KeyCoordinator, and notifies OnRouteChange on state transitions.
 func (e *VoiceEngine) ApplyRouteUpdate(route protocol.VoiceRouteUpdate) {
 	now := time.Now()
@@ -567,6 +598,15 @@ func (e *VoiceEngine) ApplyRouteUpdate(route protocol.VoiceRouteUpdate) {
 	}
 	if route.VPSChannelID != 0 {
 		e.vpsChannelID = route.VPSChannelID
+	}
+
+	// Negotiated channel codec: dynamically switch between 48 kHz Fullband Opus and
+	// 24 kHz IMA-ADPCM fallback when legacy peers join or leave the channel.
+	if e.cfg.OnRemoteEncodedFrame == nil && route.Codec != 0 {
+		switch route.Codec {
+		case protocol.VoiceCodecOpus, protocol.VoiceCodecADPCM24k, protocol.VoiceCodecPCM16:
+			e.activeCodec = route.Codec
+		}
 	}
 
 	hostAddrChanged := !udpAddrEqual(e.hostUDPAddr, nextHostAddr)
@@ -687,6 +727,7 @@ func (e *VoiceEngine) ApplyRouteUpdate(route protocol.VoiceRouteUpdate) {
 // triggers E2EE key distribution (or key rotation when a member departs) if this peer is KeyCoordinator.
 func (e *VoiceEngine) ApplyRoster(evt protocol.VoiceRosterEvent) {
 	var keyMsgs []keyDistMsg
+	var opusToClose []*Opus48kCodec
 
 	e.mu.Lock()
 	if e.closed {
@@ -713,13 +754,21 @@ func (e *VoiceEngine) ApplyRoster(evt protocol.VoiceRosterEvent) {
 		}
 		if _, stillHere := nextRoster[oldID]; !stillHere {
 			memberLeft = true
+			if tr, ok := e.peers[oldID]; ok && tr.opus != nil {
+				opusToClose = append(opusToClose, tr.opus)
+				tr.opus = nil
+			}
 			delete(e.peers, oldID)
 			delete(e.distributedKeys, oldID)
 		}
 	}
 	// Also prune any ghost peer tracks created by in-flight UDP packets after a prior departure.
-	for id := range e.peers {
+	for id, tr := range e.peers {
 		if _, stillHere := nextRoster[id]; !stillHere {
+			if tr.opus != nil {
+				opusToClose = append(opusToClose, tr.opus)
+				tr.opus = nil
+			}
 			delete(e.peers, id)
 		}
 	}
@@ -758,6 +807,9 @@ func (e *VoiceEngine) ApplyRoster(evt protocol.VoiceRosterEvent) {
 	}
 	e.mu.Unlock()
 
+	for _, oc := range opusToClose {
+		_ = oc.Close()
+	}
 	e.sendKeyDistributions(keyMsgs)
 }
 
@@ -975,9 +1027,12 @@ func (e *VoiceEngine) handleVoiceData(payload []byte, fromHost bool) {
 	tr := e.getOrCreatePeerLocked(f.SenderPeerID)
 	tr.speaking = speaking
 	tr.lastVoice = now
+	tr.lastCodec = codecID
 
 	if codecID == protocol.VoiceCodecOpus {
-		// Record packet in JitterBuffer for live loss/jitter telemetry and deliver Opus directly.
+		// Store raw Opus payload in JitterBuffer so packets are always reordered BEFORE
+		// stateful Opus decoding (enabling genuine In-Band FEC and mid-stream PLC without
+		// corrupting decoder state on out-of-order UDP arrivals).
 		tr.jb.Push(JitterPacket{
 			Seq:       f.Seq,
 			Timestamp: f.Timestamp,
@@ -985,27 +1040,31 @@ func (e *VoiceEngine) handleVoiceData(payload []byte, fromHost bool) {
 			Payload:   plain,
 			Speaking:  speaking,
 		}, now)
-		if speaking {
-			tr.level = 0.25
-		} else {
-			tr.level = 0
-		}
-		if !e.deafened && !tr.localMuted && e.cfg.OnRemoteEncodedFrame != nil {
-			encodedCB = e.cfg.OnRemoteEncodedFrame
-			deliverEncoded = true
-			encodedCopy = append([]byte(nil), plain...)
-			deliverPeerID = f.SenderPeerID
-			deliverSpeaking = speaking
+		if e.cfg.OnRemoteEncodedFrame != nil {
+			if speaking {
+				tr.level = 0.25
+			} else {
+				tr.level = 0
+			}
+			if !e.deafened && !tr.localMuted {
+				encodedCB = e.cfg.OnRemoteEncodedFrame
+				deliverEncoded = true
+				encodedCopy = append([]byte(nil), plain...)
+				deliverPeerID = f.SenderPeerID
+				deliverSpeaking = speaking
+			}
+			e.mu.Unlock()
+
+			if deliverEncoded {
+				encodedCB(deliverPeerID, codecID, encodedCopy, deliverSpeaking)
+			}
+			return
 		}
 		e.mu.Unlock()
-
-		if deliverEncoded {
-			encodedCB(deliverPeerID, codecID, encodedCopy, deliverSpeaking)
-		}
 		return
 	}
 
-	// Decode PCM via per-peer decoder.
+	// Decode ADPCM24k / PCM16 via per-peer stateless-header decoder.
 	adpcmDec := tr.adpcm
 	pcm16Dec := tr.pcm16
 	e.mu.Unlock()
@@ -1029,6 +1088,7 @@ func (e *VoiceEngine) handleVoiceData(payload []byte, fromHost bool) {
 		cur.level = lvl
 		cur.speaking = speaking || lvl > 0.01
 		cur.lastVoice = now
+		cur.lastCodec = codecID
 		cur.jb.Push(JitterPacket{
 			Seq:       f.Seq,
 			Timestamp: f.Timestamp,
@@ -1044,11 +1104,17 @@ func (e *VoiceEngine) handleVoiceData(payload []byte, fromHost bool) {
 // optionally feeds loopback test playback (even when disconnected or muted for local mic preview),
 // encodes with the active codec, encrypts, and transmits when connected and unmuted.
 func (e *VoiceEngine) FeedCapturePCM(pcm48k []int16) error {
+	return e.FeedCapturePCMWithHint(pcm48k, 0)
+}
+
+// FeedCapturePCMWithHint processes one 20 ms 48 kHz mono microphone frame with an optional
+// upstream neural speech hint (>0 speech active, <0 pause/noise, 0 none).
+func (e *VoiceEngine) FeedCapturePCMWithHint(pcm48k []int16, speechHint int8) error {
 	if len(pcm48k) == 0 {
 		return nil
 	}
 	pttActive := e.hotkey != nil && e.hotkey.IsPressed()
-	res := e.dsp.Process(pcm48k, pttActive)
+	res := e.dsp.ProcessWithHint(pcm48k, pttActive, speechHint)
 
 	e.mu.Lock()
 	// Always advance RTP timestamp by FrameSamples even during DTX silence or mute so pauses
@@ -1064,15 +1130,35 @@ func (e *VoiceEngine) FeedCapturePCM(pcm48k []int16) error {
 	if e.localSpeaking {
 		e.localVoiceAt = time.Now()
 	}
-	codec := e.sendCodec
+	activeCodecID := e.activeCodec
+	sendCodec := e.sendCodec
+	adpcmEnc := e.adpcmEnc
+	passthroughOnly := e.cfg.OnRemoteEncodedFrame != nil && activeCodecID == protocol.VoiceCodecOpus
 	e.mu.Unlock()
 
 	// Allow local loopback self-test even when disconnected (Settings mic preview) or muted
 	// (so users can hear their processed voice without transmitting to teammates).
+	// Preview through 48 kHz Fullband Opus when Opus is active or during offline mic preview.
 	if loopback && res.Speaking {
-		enc := e.loopbackCodec.Encode(res.PCM)
-		if dec, err := e.loopbackCodec.Decode(enc); err == nil {
-			e.enqueueLoopback(dec)
+		useOpusLoopback := !connected || activeCodecID == protocol.VoiceCodecOpus
+		var decodedLoop []int16
+		if useOpusLoopback {
+			if lbOpus, err := e.ensureLoopbackOpus(); err == nil {
+				if enc := lbOpus.Encode(res.PCM); len(enc) > 0 {
+					if dec, dErr := lbOpus.Decode(enc); dErr == nil {
+						decodedLoop = dec
+					}
+				}
+			}
+		}
+		if len(decodedLoop) == 0 {
+			enc := e.loopbackCodec.Encode(res.PCM)
+			if dec, err := e.loopbackCodec.Decode(enc); err == nil {
+				decodedLoop = dec
+			}
+		}
+		if len(decodedLoop) > 0 {
+			e.enqueueLoopback(decodedLoop)
 		}
 	}
 
@@ -1080,14 +1166,37 @@ func (e *VoiceEngine) FeedCapturePCM(pcm48k []int16) error {
 		return nil
 	}
 
-	if IsPassthroughCodec(codec.ID()) {
+	if passthroughOnly {
 		return ErrOpusPassthroughOnly
 	}
-	encoded := codec.Encode(res.PCM)
+
+	var encoded []byte
+	var outCodec protocol.VoiceCodec
+	switch activeCodecID {
+	case protocol.VoiceCodecOpus:
+		opusEnc, err := e.ensureOpusEncoder()
+		if err != nil {
+			// Graceful fallback to ADPCM24k if WASM Opus initialization fails unexpectedly.
+			encoded = adpcmEnc.Encode(res.PCM)
+			outCodec = protocol.VoiceCodecADPCM24k
+		} else {
+			encoded = opusEnc.Encode(res.PCM)
+			outCodec = protocol.VoiceCodecOpus
+		}
+	case protocol.VoiceCodecADPCM24k:
+		encoded = adpcmEnc.Encode(res.PCM)
+		outCodec = protocol.VoiceCodecADPCM24k
+	default:
+		if IsPassthroughCodec(sendCodec.ID()) {
+			return ErrOpusPassthroughOnly
+		}
+		encoded = sendCodec.Encode(res.PCM)
+		outCodec = sendCodec.ID()
+	}
 	if len(encoded) == 0 {
 		return nil
 	}
-	return e.encryptAndTransmit(codec.ID(), encoded, res.Speaking, frameTS)
+	return e.encryptAndTransmit(outCodec, encoded, res.Speaking, frameTS)
 }
 
 // FeedEncodedFrame encrypts and transmits a pre-encoded voice frame (such as WebView WebCodecs Opus)
@@ -1133,27 +1242,76 @@ func (e *VoiceEngine) FeedEncodedFrame(codec protocol.VoiceCodec, payload []byte
 }
 
 // PullPlaybackPCM pulls one 20 ms mixed 48 kHz mono PCM frame from all active peers'
-// adaptive JitterBuffers (plus loopback test if enabled), applying per-peer gain and soft-clipping.
+// adaptive JitterBuffers (plus loopback test if enabled), decoding Opus strictly in sequence
+// order with In-Band FEC & mid-stream PLC, smooth DTX fade-out, per-peer gain, and soft-clipping.
 // When disconnected with LoopbackTest enabled, operates in LocalPreviewOnly mode without remote peers.
 func (e *VoiceEngine) PullPlaybackPCM() []int16 {
+	type opusDecodeReq struct {
+		peerID      uint64
+		jb          *JitterBuffer
+		opus        *Opus48kCodec
+		payload     []byte
+		nextPayload []byte
+		fallback    []int16
+		speaking    bool
+		plc         bool
+		hasFuture   bool
+		gain        float32
+		localMuted  bool
+		deafened    bool
+	}
+
 	e.mu.Lock()
 	connected := e.connected
 	deafened := e.deafened
 	loopback := e.settings.LoopbackTest
+	passthrough := e.cfg.OnRemoteEncodedFrame != nil
 
 	inputs := make([]MixInput, 0, len(e.peers)+1)
+	var opusReqs []opusDecodeReq
 	if connected {
 		for id, tr := range e.peers {
-			pcm, ok, _ := tr.jb.Pop()
-			if !ok || len(pcm) == 0 {
+			pop := tr.jb.PopEx()
+			if !pop.OK {
 				continue
 			}
-			if deafened {
+			// Stateful 48 kHz Opus decoding runs strictly post-jitter-buffer in sequence order.
+			if !passthrough && (pop.Packet.Codec == protocol.VoiceCodecOpus || (pop.PLC && tr.lastCodec == protocol.VoiceCodecOpus)) {
+				if pop.PLC && !pop.HasFuture {
+					// Normal end-of-talkspurt DTX silence: use JitterBuffer's smooth fade-out
+					// instead of invoking Opus PLC (prevents 100 ms pitch-extrapolated tail buzz).
+					if !deafened && len(pop.Packet.PCM) > 0 {
+						inputs = append(inputs, MixInput{
+							PeerID:     id,
+							PCM:        pop.Packet.PCM,
+							Gain:       tr.gain,
+							LocalMuted: tr.localMuted,
+						})
+					}
+					continue
+				}
+				opusReqs = append(opusReqs, opusDecodeReq{
+					peerID:      id,
+					jb:          tr.jb,
+					opus:        tr.opus,
+					payload:     pop.Packet.Payload,
+					nextPayload: pop.NextPayload,
+					fallback:    pop.Packet.PCM,
+					speaking:    pop.Packet.Speaking,
+					plc:         pop.PLC,
+					hasFuture:   pop.HasFuture,
+					gain:        tr.gain,
+					localMuted:  tr.localMuted,
+					deafened:    deafened,
+				})
+				continue
+			}
+			if deafened || len(pop.Packet.PCM) == 0 {
 				continue
 			}
 			inputs = append(inputs, MixInput{
 				PeerID:     id,
-				PCM:        pcm,
+				PCM:        pop.Packet.PCM,
 				Gain:       tr.gain,
 				LocalMuted: tr.localMuted,
 			})
@@ -1170,6 +1328,70 @@ func (e *VoiceEngine) PullPlaybackPCM() []int16 {
 		})
 	}
 	e.mu.Unlock()
+
+	now := time.Now()
+	for _, req := range opusReqs {
+		dec := req.opus
+		if dec == nil {
+			var err error
+			dec, err = e.ensurePeerOpusDecoder(req.peerID)
+			if err != nil {
+				if !req.deafened && len(req.fallback) > 0 {
+					inputs = append(inputs, MixInput{
+						PeerID:     req.peerID,
+						PCM:        req.fallback,
+						Gain:       req.gain,
+						LocalMuted: req.localMuted,
+					})
+				}
+				continue
+			}
+		}
+
+		var (
+			pcm []int16
+			err error
+		)
+		if req.plc {
+			// Genuine mid-stream packet loss: prefer Opus In-Band FEC from seq+1, else native Opus PLC.
+			if len(req.nextPayload) > 0 {
+				pcm, err = dec.DecodeFEC(req.nextPayload, FrameSamples)
+			}
+			if err != nil || len(pcm) == 0 {
+				pcm, err = dec.DecodePLC(FrameSamples)
+			}
+			if err != nil || len(pcm) == 0 {
+				pcm = req.fallback
+			}
+		} else if len(req.payload) > 0 {
+			pcm, err = dec.Decode(req.payload)
+		}
+
+		if len(pcm) == 0 {
+			continue
+		}
+		if req.jb != nil {
+			req.jb.UpdateLastGoodPCM(pcm)
+		}
+		if !req.plc {
+			lvl := FrameRMS(pcm)
+			e.mu.Lock()
+			if cur, ok := e.peers[req.peerID]; ok {
+				cur.level = lvl
+				cur.speaking = req.speaking || lvl > 0.01
+				cur.lastVoice = now
+			}
+			e.mu.Unlock()
+		}
+		if !req.deafened {
+			inputs = append(inputs, MixInput{
+				PeerID:     req.peerID,
+				PCM:        pcm,
+				Gain:       req.gain,
+				LocalMuted: req.localMuted,
+			})
+		}
+	}
 
 	mixed := e.mixer.Mix(inputs, FrameSamples)
 	// Never feed loopback playback back into the AEC playback reference (prevents self-ducking).
@@ -1220,7 +1442,15 @@ func (e *VoiceEngine) SetExternalDenoiseActive(active bool) {
 	}
 }
 
-// SetSettings updates DSP, hotkey, loopback, and route preference settings live.
+// SetExternalDenoise sets the exact upstream frontend neural denoiser kind
+// (ExternalDenoiseDFN3, ExternalDenoiseRNNoise, or ExternalDenoiseNone).
+func (e *VoiceEngine) SetExternalDenoise(kind string) {
+	if e.dsp != nil {
+		e.dsp.SetExternalDenoise(kind)
+	}
+}
+
+// SetSettings updates DSP, hotkey, loopback, bitrate, and route preference settings live.
 func (e *VoiceEngine) SetSettings(settings Settings) {
 	norm := settings.Normalized()
 	e.dsp.Configure(norm)
@@ -1229,6 +1459,8 @@ func (e *VoiceEngine) SetSettings(settings Settings) {
 	var (
 		badgeToEmit *RouteBadge
 		shouldPoll  bool
+		opusEnc     *Opus48kCodec
+		lbOpus      *Opus48kCodec
 	)
 
 	e.mu.Lock()
@@ -1236,6 +1468,8 @@ func (e *VoiceEngine) SetSettings(settings Settings) {
 	prevPref := e.settings.RoutePreference
 	prevHub := e.effectiveHub
 	e.settings = norm
+	opusEnc = e.opusEnc
+	lbOpus = e.loopbackOpus
 	if !norm.LoopbackTest {
 		e.loopbackQueue = nil
 	}
@@ -1260,6 +1494,12 @@ func (e *VoiceEngine) SetSettings(settings Settings) {
 	}
 	e.mu.Unlock()
 
+	if opusEnc != nil {
+		opusEnc.SetBitrate(norm.BitrateKbps)
+	}
+	if lbOpus != nil {
+		lbOpus.SetBitrate(norm.BitrateKbps)
+	}
 	if shouldPoll && e.hotkey != nil {
 		e.hotkey.Configure(norm.InputMode == "ptt", norm.PTTHotkey)
 	}
@@ -1313,6 +1553,10 @@ func (e *VoiceEngine) RouteBadge() RouteBadge {
 func (e *VoiceEngine) Snapshot() TelemetrySnapshot {
 	now := time.Now()
 	tunnelPath := e.resolveTunnelPath()
+	denoiserEngine := ""
+	if e.dsp != nil {
+		denoiserEngine = e.dsp.ActiveDenoiserEngine()
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -1320,6 +1564,11 @@ func (e *VoiceEngine) Snapshot() TelemetrySnapshot {
 	localSpeaking := e.localSpeaking && (!e.muted || e.settings.LoopbackTest) && now.Sub(e.localVoiceAt) < speakingHoldDuration
 	pttActive := e.hotkey != nil && e.hotkey.IsPressed()
 	pttSupported := e.hotkey != nil && e.hotkey.Supported()
+
+	activeCodecLabel := codecTelemetryLabel(e.activeCodec)
+	if !e.connected && e.settings.LoopbackTest {
+		activeCodecLabel = "opus_48k"
+	}
 
 	peers := make([]PeerAudioState, 0, len(e.peers))
 	for id, tr := range e.peers {
@@ -1363,8 +1612,142 @@ func (e *VoiceEngine) Snapshot() TelemetrySnapshot {
 		LocalPreviewOnly: !e.connected && e.settings.LoopbackTest,
 		PTTActive:        pttActive,
 		PTTSupported:     pttSupported,
+		ActiveCodec:      activeCodecLabel,
+		DenoiserEngine:   denoiserEngine,
 		Peers:            peers,
 	}
+}
+
+func codecTelemetryLabel(c protocol.VoiceCodec) string {
+	switch c {
+	case protocol.VoiceCodecOpus:
+		return "opus_48k"
+	case protocol.VoiceCodecPCM16:
+		return "pcm16"
+	default:
+		return "adpcm_24k"
+	}
+}
+
+func (e *VoiceEngine) ensureOpusEncoder() (*Opus48kCodec, error) {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return nil, errors.New("voice engine is closed")
+	}
+	if e.opusEnc != nil {
+		enc := e.opusEnc
+		e.mu.Unlock()
+		return enc, nil
+	}
+	kbps := e.settings.BitrateKbps
+	e.mu.Unlock()
+
+	enc, err := NewOpus48kCodec(kbps)
+	if err != nil {
+		return nil, err
+	}
+
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		_ = enc.Close()
+		return nil, errors.New("voice engine is closed")
+	}
+	if e.opusEnc != nil {
+		existing := e.opusEnc
+		e.mu.Unlock()
+		_ = enc.Close()
+		return existing, nil
+	}
+	e.opusEnc = enc
+	latestKbps := e.settings.BitrateKbps
+	e.mu.Unlock()
+	if latestKbps != kbps {
+		enc.SetBitrate(latestKbps)
+	}
+	return enc, nil
+}
+
+func (e *VoiceEngine) ensureLoopbackOpus() (*Opus48kCodec, error) {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return nil, errors.New("voice engine is closed")
+	}
+	if e.loopbackOpus != nil {
+		enc := e.loopbackOpus
+		e.mu.Unlock()
+		return enc, nil
+	}
+	kbps := e.settings.BitrateKbps
+	e.mu.Unlock()
+
+	enc, err := NewOpus48kCodec(kbps)
+	if err != nil {
+		return nil, err
+	}
+
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		_ = enc.Close()
+		return nil, errors.New("voice engine is closed")
+	}
+	if e.loopbackOpus != nil {
+		existing := e.loopbackOpus
+		e.mu.Unlock()
+		_ = enc.Close()
+		return existing, nil
+	}
+	e.loopbackOpus = enc
+	latestKbps := e.settings.BitrateKbps
+	e.mu.Unlock()
+	if latestKbps != kbps {
+		enc.SetBitrate(latestKbps)
+	}
+	return enc, nil
+}
+
+func (e *VoiceEngine) ensurePeerOpusDecoder(peerID uint64) (*Opus48kCodec, error) {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return nil, errors.New("voice engine is closed")
+	}
+	if tr, ok := e.peers[peerID]; ok && tr.opus != nil {
+		dec := tr.opus
+		e.mu.Unlock()
+		return dec, nil
+	}
+	e.mu.Unlock()
+
+	dec, err := NewOpus48kCodec(opusDefaultBitrateKbps)
+	if err != nil {
+		return nil, err
+	}
+
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		_ = dec.Close()
+		return nil, errors.New("voice engine is closed")
+	}
+	tr, ok := e.peers[peerID]
+	if !ok {
+		e.mu.Unlock()
+		_ = dec.Close()
+		return nil, errors.New("peer departed")
+	}
+	if tr.opus != nil {
+		existing := tr.opus
+		e.mu.Unlock()
+		_ = dec.Close()
+		return existing, nil
+	}
+	tr.opus = dec
+	e.mu.Unlock()
+	return dec, nil
 }
 
 // --- Internal helpers ---

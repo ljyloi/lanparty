@@ -59,9 +59,21 @@ const (
 	DenoiseModeStandard = "standard"
 	// DenoiseModeStrong runs aggressive pure-Go 48 kHz STFT MMSE-LSA + transient click suppression (~-32 dB floor).
 	DenoiseModeStrong = "strong"
-	// DenoiseModeAI prefers desktop AudioWorklet RNNoise WASM (~10ms latency) and automatically
-	// falls back to strong pure-Go STFT MMSE-LSA when RNNoise is unavailable (e.g. Android/CLI).
+	// DenoiseModeAILite prefers desktop AudioWorklet RNNoise WASM (~10ms latency, ultra-low CPU)
+	// and falls back to strong pure-Go STFT MMSE-LSA when unavailable.
+	DenoiseModeAILite = "ai_lite"
+	// DenoiseModeAI prefers desktop Dedicated-Worker DeepFilterNet3 48 kHz two-stage neural suppression
+	// + Pause Gate, automatically falling back to RNNoise or strong pure-Go STFT MMSE-LSA if unavailable.
 	DenoiseModeAI = "ai"
+)
+
+const (
+	// ExternalDenoiseNone indicates no upstream frontend neural denoiser is active.
+	ExternalDenoiseNone = ""
+	// ExternalDenoiseRNNoise indicates desktop RNNoise WASM is actively cleaning microphone PCM.
+	ExternalDenoiseRNNoise = "rnnoise"
+	// ExternalDenoiseDFN3 indicates desktop DeepFilterNet3 48 kHz two-stage WASM + Pause Gate is active.
+	ExternalDenoiseDFN3 = "dfn3"
 )
 
 // Settings holds user-configurable capture, DSP, routing, and testing options.
@@ -71,7 +83,7 @@ type Settings struct {
 	PTTHotkey       string  `json:"ptt_hotkey"`    // e.g. "V", "Alt", "CapsLock", "F2"
 	AECEnabled      bool    `json:"aec_enabled"`
 	DenoiseEnabled  bool    `json:"denoise_enabled"`
-	DenoiseMode     string  `json:"denoise_mode,omitempty"` // "off" | "standard" | "strong" | "ai"
+	DenoiseMode     string  `json:"denoise_mode,omitempty"` // "off" | "standard" | "strong" | "ai_lite" | "ai"
 	AGCEnabled      bool    `json:"agc_enabled"`
 	BitrateKbps     int     `json:"bitrate_kbps"`     // default 48
 	RoutePreference string  `json:"route_preference"` // "auto" | "force_vps"
@@ -121,6 +133,9 @@ func (s Settings) Normalized() Settings {
 		out.DenoiseEnabled = true
 	case DenoiseModeStrong:
 		out.DenoiseMode = DenoiseModeStrong
+		out.DenoiseEnabled = true
+	case DenoiseModeAILite:
+		out.DenoiseMode = DenoiseModeAILite
 		out.DenoiseEnabled = true
 	case DenoiseModeAI:
 		out.DenoiseMode = DenoiseModeAI
@@ -177,6 +192,8 @@ type TelemetrySnapshot struct {
 	LocalPreviewOnly bool             `json:"local_preview_only,omitempty"`
 	PTTActive        bool             `json:"ptt_active"`
 	PTTSupported     bool             `json:"ptt_supported"`
+	ActiveCodec      string           `json:"active_codec,omitempty"`    // "opus_48k" | "adpcm_24k" | "pcm16"
+	DenoiserEngine   string           `json:"denoiser_engine,omitempty"` // "deepfilternet3" | "rnnoise" | "stft_strong" | "stft_standard" | "off"
 	Peers            []PeerAudioState `json:"peers"`
 }
 
