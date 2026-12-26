@@ -852,3 +852,104 @@ func TestFrameReceiverEvictionTriggersImmediatePLIAndDrain(t *testing.T) {
 		t.Fatalf("expected immediate PLI after evicting incomplete frame, got pliCount=0")
 	}
 }
+
+func TestFrameReceiverActivelyArrivingLargeKeyframeNotExpired(t *testing.T) {
+	streamID := "large-kf-test"
+	streamHash := HashStreamID(streamID)
+	var delivered int
+	var pliCount int
+	rx := NewFrameReceiver(ReceiverConfig{
+		LocalPeerID:  2,
+		StreamID:     streamID,
+		ParentPeerID: 1,
+		HopDepth:     1,
+		SendControl: func(subType PacketSubType, _ []byte) {
+			if subType == PacketPLI {
+				pliCount++
+			}
+		},
+		OnFrame: func(_ DecodedFrame) {
+			delivered++
+		},
+	})
+
+	t0 := time.Now()
+	const frags = 100
+	// Drip 100 fragments over 300ms (3ms each): exceeds 240ms from firstSeenAt, but lastSeenAt is
+	// always <=3ms old so the actively-arriving IDR keyframe must NOT be killed mid-flight.
+	for i := 0; i < frags; i++ {
+		now := t0.Add(time.Duration(i*3) * time.Millisecond)
+		rx.OnPacket(PacketHeader{
+			SubType: PacketVideo, Flags: MakeHeaderFlags(protocol.StreamCodecH264, true, false),
+			StreamHash: streamHash, Seq: uint32(i + 1), FrameID: 1,
+			FragIdx: uint16(i), FragCnt: frags, PayloadLen: 4,
+		}, []byte("abcd"), now)
+		if i%5 == 0 {
+			rx.Tick(now)
+		}
+	}
+	if delivered != 1 || pliCount != 0 {
+		t.Fatalf("expected large actively-paced keyframe delivered without PLI, got delivered=%d pli=%d", delivered, pliCount)
+	}
+}
+
+func TestFrameReceiverBackwardKeyframeReset(t *testing.T) {
+	streamID := "restart-kf-test"
+	streamHash := HashStreamID(streamID)
+	var deliveredIDs []uint32
+	rx := NewFrameReceiver(ReceiverConfig{
+		LocalPeerID:  2,
+		StreamID:     streamID,
+		ParentPeerID: 1,
+		HopDepth:     1,
+		OnFrame: func(fr DecodedFrame) {
+			deliveredIDs = append(deliveredIDs, fr.FrameID)
+		},
+	})
+
+	now := time.Now()
+	rx.OnPacket(PacketHeader{
+		SubType: PacketVideo, Flags: MakeHeaderFlags(protocol.StreamCodecH264, true, false),
+		StreamHash: streamHash, Seq: 1, FrameID: 500, FragIdx: 0, FragCnt: 1, PayloadLen: 4,
+	}, []byte("old!"), now)
+	// Broadcaster restarts and sends IDR keyframe with FrameID=1: must reset and deliver.
+	rx.OnPacket(PacketHeader{
+		SubType: PacketVideo, Flags: MakeHeaderFlags(protocol.StreamCodecH264, true, false),
+		StreamHash: streamHash, Seq: 2, FrameID: 1, FragIdx: 0, FragCnt: 1, PayloadLen: 4,
+	}, []byte("new!"), now.Add(50*time.Millisecond))
+
+	if len(deliveredIDs) != 2 || deliveredIDs[0] != 500 || deliveredIDs[1] != 1 {
+		t.Fatalf("expected backward IDR keyframe to reset delivery state, got %v", deliveredIDs)
+	}
+}
+
+func TestRelayClearsStaleChildCongestionWhenChildLeaves(t *testing.T) {
+	var demoted atomic.Bool
+	pacer := NewInterleavedPacer(func(_ uint64, _ *net.UDPAddr, _ []byte) error { return nil }, 2*time.Millisecond, 3000)
+	relay := NewCutThroughRelay(pacer, nil, nil, func() { demoted.Store(true) })
+	relay.SetChildren([]PacerChild{{PeerID: 10, Addr: &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 50010}}})
+
+	t0 := time.Now()
+	relay.OnChildReport(ReceiverReportPayload{SenderPeerID: 10, LossPermille: 120}, 1, t0)
+	// Congested child leaves!
+	relay.SetChildren(nil)
+	relay.SetLocalBulkCongested(false, t0.Add(4*time.Second))
+	if demoted.Load() {
+		t.Fatalf("healthy Depth-1 relay must not self-demote after its congested child disconnects")
+	}
+}
+
+func TestABRInitialBulkDropsBaselineNoFalseStepDown(t *testing.T) {
+	abr := NewABRController(ABRConfig{
+		RequestedWidth:   1920,
+		RequestedHeight:  1080,
+		RequestedFPS:     60,
+		RequestedBitrate: 5000,
+		UploadBudgetMbps: 12,
+	})
+	abr.SetInitialBulkDrops(42)
+	target, _ := abr.Evaluate(42, time.Now())
+	if target.BitrateKbps != 5000 {
+		t.Fatalf("historical bulk drops must not cause false first-second ABR step-down, got %d", target.BitrateKbps)
+	}
+}

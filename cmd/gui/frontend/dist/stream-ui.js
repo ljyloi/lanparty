@@ -26,7 +26,12 @@
   let decodedFramesForCodec = 0;
   let consecutiveDecodeErrors = 0;
   let lastVideoFrameID = 0;
+  let activeStreamID = '';
+  let activePlayerMode = 'idle';
   let wsReconnectTimer = 0;
+  let startSubmitting = false;
+  let streamUIInitialized = false;
+  let streamEventsBound = false;
   let canvasCtx = null;
   let lastRawTsUs = -1;
   let tsWrapEpoch = 0;
@@ -49,14 +54,15 @@
     return (window.go && window.go.main && window.go.main.App) || null;
   }
 
-  function showToastMsg(msg) {
-    if (typeof window.showToast === 'function') {
-      window.showToast(msg);
+  function showToastMsg(msg, isError) {
+    if (window.LPApp && typeof window.LPApp.showToast === 'function') {
+      window.LPApp.showToast(msg, !!isError);
       return;
     }
     const toast = $('toast');
     if (!toast) return;
     toast.textContent = msg;
+    toast.classList.toggle('ok', !isError);
     toast.hidden = false;
     clearTimeout(toast._streamTimer);
     toast._streamTimer = setTimeout(() => {
@@ -455,9 +461,9 @@
       }
     }
 
-    // Detect dropped frames on the loopback bridge or P2P link: never feed a delta frame with missing
+    // Detect dropped frames, stream restarts, or duplicates: never feed a delta frame with missing
     // reference frames into WebCodecs, which would otherwise trigger decoder errors / frozen output.
-    if (!isKey && !waitingForKeyframe && lastVideoFrameID > 0 && frameID > lastVideoFrameID + 1) {
+    if (!isKey && !waitingForKeyframe && lastVideoFrameID > 0 && ((frameID - lastVideoFrameID) >>> 0) !== 1) {
       waitingForKeyframe = true;
     }
 
@@ -514,17 +520,55 @@
 
   function syncAudioGain() {
     if (audioGain && audioCtx) {
-      audioGain.gain.setValueAtTime(audioMuted ? 0 : audioVolume, audioCtx.currentTime);
+      const target = audioMuted ? 0 : audioVolume;
+      if (typeof audioGain.gain.setTargetAtTime === 'function') {
+        audioGain.gain.setTargetAtTime(target, audioCtx.currentTime, 0.015);
+      } else {
+        audioGain.gain.setValueAtTime(target, audioCtx.currentTime);
+      }
     }
     const muteBtn = $('streamAudioMuteBtn');
     if (muteBtn) {
       muteBtn.textContent = audioMuted || audioVolume <= 0 ? '已静音' : '声音开';
       muteBtn.classList.toggle('btn-danger', audioMuted || audioVolume <= 0);
     }
+    const volSlider = $('streamAudioVolumeSlider');
+    if (volSlider) {
+      const pct = Math.round((audioMuted ? 0 : audioVolume) * 100);
+      if (Number(volSlider.value) !== pct) {
+        volSlider.value = String(pct);
+      }
+    }
     const volText = $('streamAudioVolText');
     if (volText) {
       volText.textContent = `${Math.round((audioMuted ? 0 : audioVolume) * 100)}%`;
     }
+  }
+
+  function closeAudioOutput() {
+    if (audioCtx) {
+      try { audioCtx.close(); } catch (_) {}
+      audioCtx = null;
+      audioGain = null;
+      nextAudioTime = 0;
+    }
+  }
+
+  function resetVideoDecoderState() {
+    if (webDecoder) {
+      try { webDecoder.close(); } catch (_) {}
+      webDecoder = null;
+    }
+    webDecoderCodec = '';
+    waitingForKeyframe = true;
+    preferSoftwareDecode = false;
+    decoderErrorText = '';
+    decoderFailedCodec = '';
+    decodedFramesForCodec = 0;
+    consecutiveDecodeErrors = 0;
+    lastVideoFrameID = 0;
+    lastRawTsUs = -1;
+    tsWrapEpoch = 0;
   }
 
   function handleBinaryAudioFrame(buf) {
@@ -553,9 +597,12 @@
     }
 
     const now = ctx.currentTime;
-    // Keep a tiny 40 ms jitter buffer and catch up automatically if queued audio exceeds 180 ms.
-    if (nextAudioTime < now || nextAudioTime > now + 0.18) {
-      nextAudioTime = now + 0.04;
+    // If queued audio drifted >180 ms ahead, drop this chunk so we catch up cleanly without overlapping echo.
+    if (nextAudioTime > now + 0.18) {
+      return;
+    }
+    if (nextAudioTime < now) {
+      nextAudioTime = now + 0.03;
     }
     const src = ctx.createBufferSource();
     src.buffer = audioBuf;
@@ -610,25 +657,12 @@
       streamWS = null;
       streamWSUrl = '';
     }
-    if (webDecoder) {
-      try { webDecoder.close(); } catch (_) {}
-      webDecoder = null;
-      webDecoderCodec = '';
-      waitingForKeyframe = true;
-    }
-    preferSoftwareDecode = false;
-    decoderErrorText = '';
-    decoderFailedCodec = '';
-    decodedFramesForCodec = 0;
-    consecutiveDecodeErrors = 0;
-    lastVideoFrameID = 0;
-    lastRawTsUs = -1;
-    tsWrapEpoch = 0;
-    if (audioCtx) {
-      try { audioCtx.close(); } catch (_) {}
-      audioCtx = null;
-      audioGain = null;
-      nextAudioTime = 0;
+    resetVideoDecoderState();
+    closeAudioOutput();
+    activeStreamID = '';
+    activePlayerMode = 'idle';
+    if (document.fullscreenElement && document.fullscreenElement === $('streamStage')) {
+      document.exitFullscreen().catch(() => {});
     }
   }
 
@@ -661,6 +695,10 @@
   }
 
   async function ensureMediaBridge() {
+    if (demoRaf) return;
+    if (streamWS && (streamWS.readyState === WebSocket.OPEN || streamWS.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
     const api = appApi();
     if (!api || typeof api.StreamBridgeInfo !== 'function') return;
     const myEpoch = ++bridgeEpoch;
@@ -882,6 +920,19 @@
         syncAudioGain();
       }
 
+      const nextStreamID = (snap.stream && snap.stream.stream_id) || '';
+      if (
+        (nextStreamID && activeStreamID && nextStreamID !== activeStreamID) ||
+        (activePlayerMode !== 'idle' && (activePlayerMode === 'broadcasting') !== isBroadcasting)
+      ) {
+        resetVideoDecoderState();
+      }
+      if (isBroadcasting) {
+        closeAudioOutput();
+      }
+      activeStreamID = nextStreamID;
+      activePlayerMode = mode;
+
       renderTreeStrip(snap.topology, snap.local_peer_id);
       ensureMediaBridge();
     } else {
@@ -1094,6 +1145,58 @@
 
     updateAudioOptionHint();
     renderCodecSelectOptions();
+    updatePresetFeedback();
+  }
+
+  function updatePresetFeedback() {
+    const presetRow = $('streamPresetRow');
+    if (presetRow) {
+      presetRow.querySelectorAll('[data-stream-preset]').forEach((btn) => {
+        const isSel =
+          Number(btn.dataset.w) === selectedPreset.width &&
+          Number(btn.dataset.h) === selectedPreset.height &&
+          Number(btn.dataset.fps) === selectedPreset.fps;
+        btn.classList.toggle('active', isSel);
+        btn.setAttribute('aria-pressed', isSel ? 'true' : 'false');
+      });
+    }
+    const hint = $('streamPresetHint');
+    if (!hint) return;
+
+    const rawBudget = $('streamModalBudget') ? $('streamModalBudget').value : '12';
+    const budgetMbps = rawBudget === '' || Number.isNaN(Number(rawBudget)) ? 12 : Number(rawBudget);
+    const audioOn = !!($('streamAudioEnableCheck') && $('streamAudioEnableCheck').checked && !$('streamAudioEnableCheck').disabled);
+    const videoMbps = selectedPreset.bitrate_kbps / 1000;
+    const perLinkNeedMbps = videoMbps + (audioOn ? 0.4 : 0);
+    const peak2WayMbps = perLinkNeedMbps * 2;
+    const presetName = `${selectedPreset.height}p ${selectedPreset.fps}fps (${videoMbps.toFixed(1)} Mbps)`;
+
+    let srcNote = '';
+    if (selectedSource && selectedSource.width > 0 && selectedSource.height > 0 && selectedSource.kind !== 'synthetic') {
+      if (selectedPreset.width > selectedSource.width || selectedPreset.height > selectedSource.height) {
+        srcNote = `；当前画面源为 ${selectedSource.width}×${selectedSource.height}，超过原分辨率不会更清晰`;
+      }
+    }
+
+    hint.classList.remove('ok', 'warn');
+    if (budgetMbps === 0) {
+      hint.classList.add('ok');
+      hint.textContent = `✓ 已选 ${presetName}：上传预算不限（局域网满速），2 路直出峰值约 ${peak2WayMbps.toFixed(1)} Mbps${srcNote}。`;
+      return;
+    }
+
+    const ceil1WayKbps = Math.floor((budgetMbps * 1000) / 1.1);
+    const ceil2WayKbps = Math.floor((budgetMbps * 1000) / (2 * 1.1));
+    if (selectedPreset.bitrate_kbps > ceil1WayKbps) {
+      hint.classList.add('warn');
+      hint.textContent = `⚠ 已选 ${presetName} 超过当前 ${budgetMbps} Mbps 预算（单路上限 ${(ceil1WayKbps / 1000).toFixed(1)} Mbps），开播后会自动限速；建议选更低预设或调高预算${srcNote}。`;
+    } else if (selectedPreset.bitrate_kbps > ceil2WayKbps) {
+      hint.classList.add('warn');
+      hint.textContent = `⚠ 已选 ${presetName}：1 位观众直连可满速，但 2 位直出观众时单路上限约 ${(ceil2WayKbps / 1000).toFixed(1)} Mbps（会自动降码率）；多人观看建议选低一档或提高预算${srcNote}。`;
+    } else {
+      hint.classList.add('ok');
+      hint.textContent = `✓ 已选 ${presetName}：2 路直出峰值约 ${peak2WayMbps.toFixed(1)} Mbps，在 ${budgetMbps} Mbps 预算内运行从容${srcNote}。`;
+    }
   }
 
   async function refreshCaptureSources() {
@@ -1146,7 +1249,7 @@
       captureSources = [{ id: 'synthetic', kind: 'synthetic', title: 'Stage-1 联调测试画面（无显卡依赖）', width: 1280, height: 720 }];
     }
     renderCaptureSources();
-    if (confirmBtn) confirmBtn.disabled = false;
+    if (confirmBtn) confirmBtn.disabled = startSubmitting;
   }
 
   function openStartModal() {
@@ -1168,6 +1271,7 @@
     if (takeoverWrap) takeoverWrap.hidden = !isOtherStreaming;
     if (takeoverCheck) takeoverCheck.checked = isOtherStreaming;
     modal.hidden = false;
+    updatePresetFeedback();
     refreshCaptureSources();
   }
 
@@ -1185,6 +1289,13 @@
 
     const cancelBtn = $('cancelStreamStartBtn');
     if (cancelBtn) cancelBtn.addEventListener('click', closeStartModal);
+
+    const startModal = $('streamStartModal');
+    if (startModal) {
+      startModal.addEventListener('click', (e) => {
+        if (e.target === startModal) closeStartModal();
+      });
+    }
 
     const codecSel = $('streamCodecSelect');
     if (codecSel) {
@@ -1210,9 +1321,12 @@
     const muteBtn = $('streamAudioMuteBtn');
     if (muteBtn) {
       muteBtn.addEventListener('click', () => {
-        audioMuted = !audioMuted;
-        if (!audioMuted) {
+        if (audioMuted || audioVolume <= 0) {
+          audioMuted = false;
+          if (audioVolume <= 0) audioVolume = 0.85;
           ensureAudioContext(48000);
+        } else {
+          audioMuted = true;
         }
         syncAudioGain();
       });
@@ -1222,8 +1336,9 @@
     if (volSlider) {
       volSlider.addEventListener('input', () => {
         audioVolume = Math.max(0, Math.min(1, Number(volSlider.value) / 100));
-        if (audioVolume > 0 && audioMuted) {
+        if (audioVolume > 0) {
           audioMuted = false;
+          ensureAudioContext(48000);
         }
         syncAudioGain();
       });
@@ -1233,16 +1348,24 @@
     if (presetRow) {
       presetRow.querySelectorAll('[data-stream-preset]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          presetRow.querySelectorAll('[data-stream-preset]').forEach((b) => b.classList.remove('active'));
-          btn.classList.add('active');
           selectedPreset = {
             width: Number(btn.dataset.w) || 1280,
             height: Number(btn.dataset.h) || 720,
             fps: Number(btn.dataset.fps) || 30,
             bitrate_kbps: Number(btn.dataset.br) || 2500,
           };
+          updatePresetFeedback();
         });
       });
+    }
+
+    const modalBudgetSel = $('streamModalBudget');
+    if (modalBudgetSel) {
+      modalBudgetSel.addEventListener('change', updatePresetFeedback);
+    }
+    const audioEnableCheck = $('streamAudioEnableCheck');
+    if (audioEnableCheck) {
+      audioEnableCheck.addEventListener('change', updatePresetFeedback);
     }
 
     const confirmBtn = $('confirmStreamStartBtn');
@@ -1279,6 +1402,7 @@
         }
 
         try {
+          startSubmitting = true;
           confirmBtn.disabled = true;
           await api.StartLiveStream({
             title,
@@ -1305,10 +1429,12 @@
             useNative
               ? `已开启原生${isSoftwareFallback ? '低延迟' : '硬件编码'}直播（${codecLabel(primaryCodec)} · P2P 2 层接力树）`
               : '已开启房间游戏直播（P2P 2 层接力树）',
+            false
           );
         } catch (err) {
-          showToastMsg('开启直播失败：' + (err && err.message ? err.message : String(err)));
+          showToastMsg('开启直播失败：' + (err && err.message ? err.message : String(err)), true);
         } finally {
+          startSubmitting = false;
           confirmBtn.disabled = false;
         }
       });
@@ -1325,7 +1451,7 @@
           watchBtn.disabled = true;
           await api.WatchLiveStream();
         } catch (err) {
-          showToastMsg('观看直播失败：' + (err && err.message ? err.message : String(err)));
+          showToastMsg('观看直播失败：' + (err && err.message ? err.message : String(err)), true);
         } finally {
           watchBtn.disabled = false;
         }
@@ -1339,7 +1465,7 @@
         if (!api || typeof api.LeaveLiveStream !== 'function') return;
         try {
           await api.LeaveLiveStream('user_left');
-          showToastMsg('已离开直播观看');
+          showToastMsg('已离开直播观看', false);
         } catch (_) {}
       });
     }
@@ -1351,15 +1477,19 @@
         if (!api || typeof api.StopLiveStream !== 'function') return;
         try {
           await api.StopLiveStream('user_stopped');
-          showToastMsg('已停止房间游戏直播');
+          showToastMsg('已停止房间游戏直播', false);
         } catch (err) {
-          showToastMsg('停止直播失败：' + (err && err.message ? err.message : String(err)));
+          showToastMsg('停止直播失败：' + (err && err.message ? err.message : String(err)), true);
         }
       });
     }
 
     const fsBtn = $('streamFullscreenBtn');
     if (fsBtn) {
+      const syncFsBtnLabel = () => {
+        fsBtn.textContent = document.fullscreenElement === $('streamStage') ? '退出全屏' : '全屏';
+      };
+      document.addEventListener('fullscreenchange', syncFsBtnLabel);
       fsBtn.addEventListener('click', () => {
         const stage = $('streamStage');
         if (!stage) return;
@@ -1395,15 +1525,22 @@
       }
     });
 
-    if (window.runtime && typeof window.runtime.EventsOn === 'function') {
+    if (!streamEventsBound && window.runtime && typeof window.runtime.EventsOn === 'function') {
+      streamEventsBound = true;
       window.runtime.EventsOn('stream:state', renderStreamState);
     }
   }
 
   async function init() {
-    bindEvents();
-    probeWebCodecsSupport();
-    syncAudioGain();
+    if (!streamUIInitialized) {
+      streamUIInitialized = true;
+      bindEvents();
+      syncAudioGain();
+    } else if (!streamEventsBound && window.runtime && typeof window.runtime.EventsOn === 'function') {
+      streamEventsBound = true;
+      window.runtime.EventsOn('stream:state', renderStreamState);
+    }
+    await probeWebCodecsSupport();
     const api = appApi();
     if (api && typeof api.StreamState === 'function') {
       try {
@@ -1414,7 +1551,11 @@
   }
 
   window.LPStreamUI = {
-    onRoomStatusChange: function () {
+    init: init,
+    onRoomStatusChange: function (st) {
+      if (st && !st.running) {
+        closeStartModal();
+      }
       if (latestState) {
         renderStreamState(latestState);
       }
@@ -1422,8 +1563,10 @@
   };
 
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
-  } else {
+    document.addEventListener('DOMContentLoaded', () => {
+      if (appApi()) init();
+    });
+  } else if (appApi()) {
     init();
   }
 })();
