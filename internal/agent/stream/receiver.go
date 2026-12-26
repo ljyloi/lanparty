@@ -89,6 +89,7 @@ type FrameReceiver struct {
 	frames          map[uint32]*frameAssembler
 	lastDeliveredID uint32
 	lastPLISent     time.Time
+	pendingPLI      bool
 
 	subscribedAt   time.Time
 	lastPacketAt   time.Time
@@ -240,7 +241,11 @@ func (r *FrameReceiver) OnPacket(hdr PacketHeader, payload []byte, now time.Time
 	fa, ok := r.frames[hdr.FrameID]
 	if !ok {
 		if len(r.frames) >= maxInFlightFrames {
-			r.evictOldestFrameLocked()
+			if r.evictOldestFrameLocked() {
+				r.pendingPLI = true
+				delivered = append(delivered, r.drainReadyFramesLocked()...)
+				onFrame = r.onFrame
+			}
 		}
 		fa = &frameAssembler{
 			frameID:     hdr.FrameID,
@@ -271,7 +276,7 @@ func (r *FrameReceiver) OnPacket(hdr PacketHeader, payload []byte, now time.Time
 		fa.completed = buf
 		fa.frags = nil
 		fa.ready = true
-		delivered = r.drainReadyFramesLocked()
+		delivered = append(delivered, r.drainReadyFramesLocked()...)
 		onFrame = r.onFrame
 	}
 	r.mu.Unlock()
@@ -332,20 +337,23 @@ func (r *FrameReceiver) drainReadyFramesLocked() []DecodedFrame {
 	return delivered
 }
 
-func (r *FrameReceiver) evictOldestFrameLocked() {
+func (r *FrameReceiver) evictOldestFrameLocked() bool {
 	var oldestID uint32
 	var oldestAt time.Time
+	var evictedIncomplete bool
 	first := true
 	for fid, fa := range r.frames {
 		if first || fa.firstSeenAt.Before(oldestAt) {
 			oldestID = fid
 			oldestAt = fa.firstSeenAt
+			evictedIncomplete = !fa.ready
 			first = false
 		}
 	}
 	if !first {
 		delete(r.frames, oldestID)
 	}
+	return evictedIncomplete
 }
 
 // Tick runs periodic maintenance (recommended every 10ms):
@@ -374,6 +382,10 @@ func (r *FrameReceiver) Tick(now time.Time) {
 	onSilence = r.onParentSilence
 	onBreach = r.onLatencyBreach
 	onFrame = r.onFrame
+	if r.pendingPLI {
+		needPLI = true
+		r.pendingPLI = false
+	}
 
 	// 1. NACK & unrecoverable gap check.
 	for seq, pn := range r.missing {

@@ -758,3 +758,97 @@ func TestUDPSourceAuthFragCapLeaveWatchAndRelayMajorityCongestion(t *testing.T) 
 		t.Fatalf("single lagging child (1/2) must not trigger Depth-1 self-demotion")
 	}
 }
+
+func TestInterleavedPacerVideoPlusAudioNoStarvation(t *testing.T) {
+	// Reproduce 2500 kbps video + 400 kbps stereo ADPCM audio AND low-ABR 800 kbps video + 400 kbps audio:
+	// with audio overhead configured, the pacer must drain cleanly without overflowing or dropping packets.
+	for _, videoKbps := range []int{2500, 800} {
+		var sentBytes uint64
+		p := NewInterleavedPacer(func(_ uint64, _ *net.UDPAddr, data []byte) error {
+			sentBytes += uint64(len(data))
+			return nil
+		}, 2*time.Millisecond, videoKbps)
+		p.SetOverheadKbps(500)
+		p.SetChildren([]PacerChild{
+			{PeerID: 1, Addr: &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 50001}},
+		})
+
+		videoPkt := make([]byte, MaxPacketSize)
+		audioPkt := make([]byte, StreamHeaderSize+968) // 20ms 48kHz stereo IMA-ADPCM
+
+		// Simulate 1 second (500 x 2ms ticks) of sustained high-motion video + 50fps stereo audio.
+		videoBytesPerSec := videoKbps * 1000 / 8
+		videoPktsPerSec := (videoBytesPerSec + MaxFragmentPayload - 1) / MaxFragmentPayload
+		enqueuedVideo := 0
+		for tick := 0; tick < 500; tick++ {
+			wantVideo := (tick + 1) * videoPktsPerSec / 500
+			for enqueuedVideo < wantVideo {
+				p.EnqueueAll(videoPkt, enqueuedVideo%60 == 0)
+				enqueuedVideo++
+			}
+			if tick%10 == 0 { // 50 audio packets/sec (every 20ms)
+				p.EnqueueAll(audioPkt, true)
+			}
+			p.FlushTick()
+		}
+		// Allow 25ms tail drain for the last frame.
+		for i := 0; i < 15; i++ {
+			p.FlushTick()
+		}
+		sent, _, dropped := p.Stats()
+		expected := uint64(enqueuedVideo + 50)
+		if dropped != 0 {
+			t.Fatalf("videoKbps=%d: expected 0 dropped packets with audio overhead, got dropped=%d (sent=%d/%d)", videoKbps, dropped, sent, expected)
+		}
+		if sent != expected {
+			t.Fatalf("videoKbps=%d: expected all %d packets drained, got %d (sentBytes=%d)", videoKbps, expected, sent, sentBytes)
+		}
+	}
+}
+
+func TestFrameReceiverEvictionTriggersImmediatePLIAndDrain(t *testing.T) {
+	streamID := "evict-pli-test"
+	streamHash := HashStreamID(streamID)
+
+	var deliveredIDs []uint32
+	var pliCount int
+	rx := NewFrameReceiver(ReceiverConfig{
+		LocalPeerID:  2,
+		StreamID:     streamID,
+		ParentPeerID: 1,
+		HopDepth:     1,
+		SendControl: func(subType PacketSubType, _ []byte) {
+			if subType == PacketPLI {
+				pliCount++
+			}
+		},
+		OnFrame: func(frame DecodedFrame) {
+			deliveredIDs = append(deliveredIDs, frame.FrameID)
+		},
+	})
+
+	now := time.Now()
+	// Frame 1 is incomplete (1 of 2 fragments arrives), blocking Frames 2..maxInFlightFrames.
+	rx.OnPacket(PacketHeader{
+		SubType: PacketVideo, Flags: MakeHeaderFlags(protocol.StreamCodecH264, false, false),
+		StreamHash: streamHash, Seq: 1, FrameID: 1, FragIdx: 0, FragCnt: 2, PayloadLen: 4,
+	}, []byte("part"), now)
+
+	// Frames 2..(maxInFlightFrames+1) arrive complete (1 fragment each).
+	// When Frame maxInFlightFrames+1 arrives, Frame 1 is evicted, unblocking Frames 2..maxInFlightFrames+1
+	// and flagging an immediate PLI on the next Tick without waiting 240ms.
+	for fid := uint32(2); fid <= uint32(maxInFlightFrames+1); fid++ {
+		rx.OnPacket(PacketHeader{
+			SubType: PacketVideo, Flags: MakeHeaderFlags(protocol.StreamCodecH264, false, false),
+			StreamHash: streamHash, Seq: fid + 1, FrameID: fid, FragIdx: 0, FragCnt: 1, PayloadLen: 4,
+		}, []byte("done"), now.Add(time.Duration(fid)*time.Millisecond))
+	}
+
+	if len(deliveredIDs) != maxInFlightFrames {
+		t.Fatalf("expected %d unblocked frames drained after evicting stuck incomplete frame, got %d (%v)", maxInFlightFrames, len(deliveredIDs), deliveredIDs)
+	}
+	rx.Tick(now.Add(25 * time.Millisecond))
+	if pliCount == 0 {
+		t.Fatalf("expected immediate PLI after evicting incomplete frame, got pliCount=0")
+	}
+}

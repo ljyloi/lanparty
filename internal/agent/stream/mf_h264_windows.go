@@ -661,8 +661,12 @@ func (e *winMFH264Encoder) encodeAsyncLocked(inSample uintptr) ([]mfEncodedFrame
 				}
 			} else {
 				// Record the extra need-input token so the next EncodeNV12 call feeds immediately.
+				// Keep polling briefly if no output has been drained yet so pipelined NVENC outputs
+				// are not stranded in the driver queue under GPU load.
 				e.pendingInputReqs++
-				return frames, nil
+				if len(frames) > 0 || e.pendingInputReqs >= 2 {
+					return frames, nil
+				}
 			}
 		case meTransformHaveOutput:
 			data, idr, err := e.drainOutputLocked()

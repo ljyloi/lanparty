@@ -23,6 +23,10 @@
   let preferSoftwareDecode = false;
   let decoderErrorText = '';
   let decoderFailedCodec = '';
+  let decodedFramesForCodec = 0;
+  let consecutiveDecodeErrors = 0;
+  let lastVideoFrameID = 0;
+  let wsReconnectTimer = 0;
   let canvasCtx = null;
   let lastRawTsUs = -1;
   let tsWrapEpoch = 0;
@@ -151,6 +155,7 @@
         await api.SetStreamDecoders(hw, sw);
       } catch (_) {}
     }
+    renderCodecSelectOptions();
   }
 
   function ensureCanvasCtx() {
@@ -315,12 +320,20 @@
   function reportDecoderFailure(codecId, codecStr) {
     const names = { 1: 'H.264', 2: 'HEVC (H.265)', 3: 'AV1' };
     const label = names[codecId] || codecStr || '视频';
+    const isBroadcaster = !!(latestState && latestState.mode === 'broadcasting');
     decoderFailedCodec = codecStr || String(codecId);
-    decoderErrorText = `${label} 解码不可用`;
+    decoderErrorText = isBroadcaster ? `本地预览不支持 ${label}` : `${label} 解码不可用`;
     syncDecodeOverlayBadge(latestState);
+    if (isBroadcaster && codecId === 2) {
+      drawDecoderNotice(
+        `本机预览未安装 ${label} 扩展（推流正常）`,
+        '你的直播画面正在正常向房间推送，支持 HEVC 的观众（如手机/已装扩展的 PC）可正常观看。\n如需本机实时预览，建议在开播设置选择「自动协商」或「H.264」。'
+      );
+      return;
+    }
     const tip =
       codecId === 2
-        ? '当前 WebView/浏览器未启用 HEVC 解码（Windows 需安装 HEVC 视频扩展）。\n建议主播在开播设置中切换为 H.264，或安装系统 HEVC 扩展后重试。'
+        ? '当前 WebView/浏览器未启用 HEVC 解码（Windows 需安装 HEVC 视频扩展）。\n建议主播在开播设置中切换为「自动协商」或 H.264，或安装系统 HEVC 扩展后重试。'
         : `当前 WebView/浏览器不支持 ${label} WebCodecs 解码，画面无法渲染。\n请确认系统 WebView2 运行时完整，或让主播切换其他编码格式。`;
     drawDecoderNotice(`无法解码 ${label} 直播画面`, tip);
   }
@@ -333,7 +346,7 @@
     return tsWrapEpoch + rawTsUs;
   }
 
-  function decodeWebCodecsFrame(codecId, isKey, tsUs, payload) {
+  function decodeWebCodecsFrame(codecId, isKey, frameID, tsUs, payload) {
     if (typeof window.VideoDecoder !== 'function') {
       if (!decoderErrorText) {
         decoderErrorText = '环境不支持 WebCodecs';
@@ -358,6 +371,9 @@
         preferSoftwareDecode = false;
         decoderErrorText = '';
         decoderFailedCodec = '';
+        decodedFramesForCodec = 0;
+        consecutiveDecodeErrors = 0;
+        lastVideoFrameID = 0;
         lastRawTsUs = -1;
         tsWrapEpoch = 0;
       }
@@ -368,6 +384,8 @@
         output: (videoFrame) => {
           try {
             if (webDecoder === dec) {
+              decodedFramesForCodec++;
+              consecutiveDecodeErrors = 0;
               if (decoderErrorText || decoderFailedCodec) {
                 decoderErrorText = '';
                 decoderFailedCodec = '';
@@ -392,11 +410,18 @@
           try { dec.close(); } catch (_) {}
           webDecoder = null;
           waitingForKeyframe = true;
-          // If hardware acceleration failed asynchronously, latch software decode fallback for the next IDR.
+          consecutiveDecodeErrors++;
+          // If hardware acceleration failed asynchronously (e.g. GPU contention when opening a video player),
+          // fall back to software decode on the next IDR keyframe.
           if (tryingHardware) {
             preferSoftwareDecode = true;
             syncDecodeOverlayBadge(latestState);
-          } else {
+            return;
+          }
+          // Only latch permanent unsupported-codec failure if ZERO frames ever decoded for this codec
+          // (e.g. missing HEVC extension). Once frames have decoded, transient mid-stream errors/drops
+          // must recover seamlessly on the next IDR keyframe instead of freezing forever.
+          if (decodedFramesForCodec === 0 && consecutiveDecodeErrors >= 2) {
             reportDecoderFailure(codecId, codecStr);
           }
         },
@@ -422,10 +447,18 @@
         } catch (_) {
           try { dec.close(); } catch (__) {}
           webDecoder = null;
-          reportDecoderFailure(codecId, codecStr);
+          if (decodedFramesForCodec === 0) {
+            reportDecoderFailure(codecId, codecStr);
+          }
           return;
         }
       }
+    }
+
+    // Detect dropped frames on the loopback bridge or P2P link: never feed a delta frame with missing
+    // reference frames into WebCodecs, which would otherwise trigger decoder errors / frozen output.
+    if (!isKey && !waitingForKeyframe && lastVideoFrameID > 0 && frameID > lastVideoFrameID + 1) {
+      waitingForKeyframe = true;
     }
 
     if (waitingForKeyframe) {
@@ -447,6 +480,9 @@
           data: payload,
         })
       );
+      if (frameID > 0) {
+        lastVideoFrameID = frameID;
+      }
     } catch (_) {
       if (webDecoder) {
         try { webDecoder.close(); } catch (__) {}
@@ -539,6 +575,7 @@
     if (buf.byteLength < 14) return;
     const codecId = firstByte;
     const flags = view.getUint8(1);
+    const frameID = view.getUint32(2, false);
     const tsUs = view.getUint32(6, false);
     const payload = new Uint8Array(buf, 10);
 
@@ -555,11 +592,15 @@
       return;
     }
 
-    decodeWebCodecsFrame(codecId, (flags & 1) !== 0, tsUs, payload);
+    decodeWebCodecsFrame(codecId, (flags & 1) !== 0, frameID, tsUs, payload);
   }
 
   function stopMediaBridge() {
     bridgeEpoch++;
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = 0;
+    }
     if (demoRaf) {
       cancelAnimationFrame(demoRaf);
       demoRaf = 0;
@@ -578,6 +619,9 @@
     preferSoftwareDecode = false;
     decoderErrorText = '';
     decoderFailedCodec = '';
+    decodedFramesForCodec = 0;
+    consecutiveDecodeErrors = 0;
+    lastVideoFrameID = 0;
     lastRawTsUs = -1;
     tsWrapEpoch = 0;
     if (audioCtx) {
@@ -644,6 +688,14 @@
         if (streamWS === ws) {
           streamWS = null;
           streamWSUrl = '';
+          const modeNow = latestState && latestState.mode;
+          if (modeNow === 'broadcasting' || modeNow === 'watching' || modeNow === 'relaying') {
+            clearTimeout(wsReconnectTimer);
+            wsReconnectTimer = setTimeout(() => {
+              wsReconnectTimer = 0;
+              ensureMediaBridge();
+            }, 500);
+          }
         }
       };
       if (connectEpoch !== bridgeEpoch) {
@@ -847,6 +899,21 @@
     return platformCaps && platformCaps.native_capture ? ['h264'] : [];
   }
 
+  function canLocalWebViewDecode(codec) {
+    const hw = (probedCodecs && Array.isArray(probedCodecs.hw) && probedCodecs.hw) || [];
+    const sw = (probedCodecs && Array.isArray(probedCodecs.sw) && probedCodecs.sw) || [];
+    return hw.includes(codec) || sw.includes(codec);
+  }
+
+  function getAutoNegotiateEncoders() {
+    const nativeEncs = getNativeHardwareEncoders();
+    // Only auto-offer codecs that this local WebView2/browser can actually decode so starting a stream
+    // with default "自动协商" never immediately hits an unsupported HEVC/AV1 preview error.
+    const decodable = nativeEncs.filter((c) => canLocalWebViewDecode(c));
+    if (decodable.length > 0) return decodable;
+    return nativeEncs.includes('h264') ? ['h264'] : nativeEncs.slice();
+  }
+
   function renderCodecSelectOptions() {
     const sel = $('streamCodecSelect');
     if (!sel) return;
@@ -865,13 +932,18 @@
     }
 
     const shortLabel = { av1: 'AV1', hevc: 'HEVC', h264: 'H.264' };
+    const autoEncs = getAutoNegotiateEncoders();
     const optionDesc = {
-      av1: '优先 AV1 硬件编码（高压缩率，支持回退）',
-      hevc: '优先 HEVC / H.265 硬件编码（省带宽）',
+      av1: canLocalWebViewDecode('av1')
+        ? '优先 AV1 硬件编码（高压缩率，支持回退）'
+        : '强制 AV1 硬件编码（本机暂不支持预览，兼容观众可播）',
+      hevc: canLocalWebViewDecode('hevc')
+        ? '优先 HEVC / H.265 硬件编码（省带宽）'
+        : '强制 HEVC / H.265（本机需装系统扩展才可预览，兼容观众可播）',
       h264: '仅 H.264（最高兼容）',
     };
     const opts = [
-      `<option value="auto">自动协商（${nativeEncs.map((c) => shortLabel[c] || c.toUpperCase()).join(' / ')}）</option>`,
+      `<option value="auto">自动协商（${autoEncs.map((c) => shortLabel[c] || c.toUpperCase()).join(' / ')} · 推荐）</option>`,
     ];
     nativeEncs.forEach((c) => {
       opts.push(`<option value="${esc(c)}">${esc(optionDesc[c] || codecLabel(c))}</option>`);
@@ -1191,7 +1263,7 @@
         if (useNative) {
           const nativeEncs = getNativeHardwareEncoders();
           const pref = ($('streamCodecSelect') && $('streamCodecSelect').value) || 'auto';
-          let chosen = nativeEncs.slice();
+          let chosen = getAutoNegotiateEncoders();
           if (pref === 'h264') {
             chosen = ['h264'];
           } else if (pref === 'hevc') {

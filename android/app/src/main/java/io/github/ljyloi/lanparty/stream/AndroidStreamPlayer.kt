@@ -91,6 +91,8 @@ class AndroidStreamPlayer {
     private var codec: MediaCodec? = null
     private var activeCodecName: String = ""
     private var waitingForKeyframe: Boolean = true
+    private var needsCodecFlush: Boolean = false
+    private var lastFedFrameId: Long = -1L
     private var configuredSurface: Surface? = null
     private var configuredMaxInputSize: Int = 0
     private var configuredWidth: Int = 0
@@ -342,6 +344,14 @@ class AndroidStreamPlayer {
 
             if (queueDropped.getAndSet(false) && !frame.isKey) {
                 waitingForKeyframe = true
+                needsCodecFlush = true
+            }
+            // If an intermediate frame was lost in transit, never feed a broken delta frame into
+            // MediaCodec (which can corrupt or wedge HW decoders); resync cleanly on the next IDR.
+            if (!frame.isKey && !waitingForKeyframe && lastFedFrameId > 0L && frame.frameId > lastFedFrameId + 1L) {
+                waitingForKeyframe = true
+                needsCodecFlush = true
+                return
             }
 
             val mime = codecToMime(frame.codec) ?: return
@@ -370,13 +380,22 @@ class AndroidStreamPlayer {
 
                 var mc = codec ?: return
                 try {
+                    if (frame.isKey && needsCodecFlush && !needsReconfigure) {
+                        runCatching { mc.flush() }
+                        needsCodecFlush = false
+                    }
                     // Drain ready outputs first so hardware buffer pools do not starve input dequeue.
                     drainCodecOutputsLocked(mc, 0L)
 
                     val waitUs = if (frame.isKey) 50_000L else 10_000L
                     var inIdx = mc.dequeueInputBuffer(waitUs)
                     if (inIdx < 0) {
+                        drainCodecOutputsLocked(mc, 5_000L)
+                        inIdx = mc.dequeueInputBuffer(if (frame.isKey) 30_000L else 10_000L)
+                    }
+                    if (inIdx < 0) {
                         waitingForKeyframe = true
+                        needsCodecFlush = true
                         return
                     }
                     var inBuf = mc.getInputBuffer(inIdx)
@@ -401,8 +420,12 @@ class AndroidStreamPlayer {
                     val flags = if (frame.isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                     val ptsUs = unwrapTimestampUsLocked(frame.timestampUs)
                     mc.queueInputBuffer(inIdx, 0, frame.payload.size, ptsUs, flags)
+                    if (frame.frameId > 0L) {
+                        lastFedFrameId = frame.frameId
+                    }
                     if (frame.isKey) {
                         waitingForKeyframe = false
+                        needsCodecFlush = false
                     }
 
                     // Short 3ms wait lets fast HW decoders present this frame immediately instead of
@@ -539,6 +562,8 @@ class AndroidStreamPlayer {
         configuredWidth = 0
         configuredHeight = 0
         configuredAdaptive = false
+        needsCodecFlush = false
+        lastFedFrameId = -1L
         lastRawTsUs = -1L
         tsWrapEpoch = 0L
         if (mc != null) {
