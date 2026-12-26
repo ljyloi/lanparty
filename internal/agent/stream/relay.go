@@ -75,19 +75,18 @@ func (r *CutThroughRelay) OnMediaPacket(hdr PacketHeader, raw []byte, now time.T
 	if len(raw) == 0 {
 		return
 	}
-	// Only cache PacketVideo for hop-by-hop NACK recovery; PacketAudio uses an independent
-	// sequence space and self-contained 20ms frames that are never NACKed.
-	if hdr.SubType == PacketVideo {
-		r.cache.Put(hdr.Seq, raw, now)
-	}
-
 	r.mu.Lock()
 	allow := r.allowRelay
 	pacer := r.pacer
 	r.mu.Unlock()
 
-	if !allow || pacer == nil {
+	if !allow || pacer == nil || !pacer.HasChildren() {
 		return
+	}
+	// Only cache PacketVideo for hop-by-hop NACK recovery; PacketAudio uses an independent
+	// sequence space and self-contained 20ms frames that are never NACKed.
+	if hdr.SubType == PacketVideo {
+		r.cache.Put(hdr.Seq, raw, now)
 	}
 	pacer.EnqueueAll(raw, hdr.IsKeyframe())
 	r.forwardedPackets.Add(1)
@@ -209,11 +208,28 @@ func (r *CutThroughRelay) OnChildReport(rep ReceiverReportPayload, activeChildCo
 func (r *CutThroughRelay) SetLocalBulkCongested(congested bool, now time.Time) {
 	r.mu.Lock()
 	r.bulkCongested = congested
+	r.recomputeChildCongestedLocked(now)
 	fire := r.updateSelfCongestionLocked(r.bulkCongested || r.childCongested, now)
 	r.mu.Unlock()
 	if fire != nil {
 		fire()
 	}
+}
+
+func (r *CutThroughRelay) recomputeChildCongestedLocked(now time.Time) {
+	freshTotal := 0
+	freshCongested := 0
+	for pid, cs := range r.childStates {
+		if now.Sub(cs.lastReportAt) > 6*time.Second {
+			delete(r.childStates, pid)
+			continue
+		}
+		freshTotal++
+		if cs.lossPermille > 50 {
+			freshCongested++
+		}
+	}
+	r.childCongested = freshTotal > 0 && freshCongested*2 > freshTotal
 }
 
 // CheckSelfCongestion monitors whether local P2 drops or majority child loss persist for >=3s;
@@ -254,11 +270,17 @@ func (r *CutThroughRelay) SetChildren(children []PacerChild) {
 	for _, ch := range children {
 		keep[ch.PeerID] = true
 	}
+	now := time.Now()
 	r.mu.Lock()
 	for pid := range r.childStates {
 		if !keep[pid] {
 			delete(r.childStates, pid)
 		}
+	}
+	r.recomputeChildCongestedLocked(now)
+	if !r.bulkCongested && !r.childCongested {
+		r.congestedSince = time.Time{}
+		r.congestedSent = false
 	}
 	r.mu.Unlock()
 	if r.pacer != nil {

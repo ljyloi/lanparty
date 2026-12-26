@@ -119,6 +119,7 @@ var (
 	codecAPILowLatencyMode  = windows.GUID{Data1: 0x9c27891a, Data2: 0xed7a, Data3: 0x40e1, Data4: [8]byte{0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}}
 	codecAPIRateControlMode = windows.GUID{Data1: 0x1c0608e9, Data2: 0x370c, Data3: 0x4710, Data4: [8]byte{0x8a, 0x58, 0xcb, 0x61, 0x81, 0xc8, 0x02, 0x21}}
 	codecAPIMeanBitRate     = windows.GUID{Data1: 0xf7222374, Data2: 0x2144, Data3: 0x4815, Data4: [8]byte{0xb5, 0x50, 0xa3, 0x7f, 0x8e, 0x12, 0xee, 0x52}}
+	codecAPIMaxBitRate      = windows.GUID{Data1: 0x9651eae4, Data2: 0x39b9, Data3: 0x4ebf, Data4: [8]byte{0x85, 0xef, 0xd7, 0xf4, 0x44, 0xec, 0x74, 0x65}}
 	codecAPIBufferSize      = windows.GUID{Data1: 0x0db96574, Data2: 0xb6a4, Data3: 0x4c8b, Data4: [8]byte{0x81, 0x06, 0x37, 0x73, 0xde, 0x03, 0x10, 0xcd}}
 	codecAPIGOPSize         = windows.GUID{Data1: 0x95f31b26, Data2: 0x95a4, Data3: 0x41aa, Data4: [8]byte{0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1}}
 	codecAPIBPictureCount   = windows.GUID{Data1: 0x8d390aac, Data2: 0xdc5c, Data3: 0x4200, Data4: [8]byte{0xb5, 0x7f, 0x81, 0x4d, 0x04, 0xba, 0xba, 0xb2}}
@@ -452,6 +453,27 @@ func configureMFVideoTransform(codec protocol.StreamCodec, mft uintptr, name str
 	}
 
 	codecAPI, _ := comQueryInterface(mft, &iidICodecAPI)
+	applyLowLatencyCodecAPI := func() {
+		if codecAPI == 0 {
+			return
+		}
+		meanBps := uint32(bitrateKbps * 1000)
+		maxBps := uint32(bitrateKbps * 1150) // cap overshoot cleanly while letting IDRs breathe
+		vbvBytes := uint32((bitrateKbps * 1000 / 8) / 3)
+		if vbvBytes < 48*1024 {
+			vbvBytes = 48 * 1024
+		}
+		codecAPISetBool(codecAPI, &codecAPILowLatencyMode, true)
+		codecAPISetUI4(codecAPI, &codecAPIRateControlMode, avEncRateControlCBR)
+		codecAPISetUI4(codecAPI, &codecAPIMeanBitRate, meanBps)
+		codecAPISetUI4(codecAPI, &codecAPIMaxBitRate, maxBps)
+		codecAPISetUI4(codecAPI, &codecAPIBufferSize, vbvBytes)
+		codecAPISetUI4(codecAPI, &codecAPIBPictureCount, 0)
+		codecAPISetUI4(codecAPI, &codecAPIGOPSize, uint32(fps*2))
+	}
+	// Apply low-latency & zero-B-frame settings BEFORE SetOutputType (required by QSV/AMF/MS MFTs).
+	applyLowLatencyCodecAPI()
+
 	// Configure Output Media Type (AV1/HEVC/H.264) FIRST (required by Media Foundation encoders).
 	var outType uintptr
 	if hr, _, _ := procMFCreateMediaType.Call(uintptr(unsafe.Pointer(&outType))); int32(hr) < 0 || outType == 0 {
@@ -469,12 +491,13 @@ func configureMFVideoTransform(codec protocol.StreamCodec, mft uintptr, name str
 	_ = mfAttrSetUINT64(outType, &mfMTFrameSize, packUint64HiLo(uint32(width), uint32(height)))
 	_ = mfAttrSetUINT64(outType, &mfMTFrameRate, packUint64HiLo(uint32(fps), 1))
 	_ = mfAttrSetUINT64(outType, &mfMTPixelAspectRatio, packUint64HiLo(1, 1))
-	pxRate := int64(width) * int64(height) * int64(fps)
+	framePixels := int64(width) * int64(height)
+	pxRate := framePixels * int64(fps)
 	switch codec {
 	case protocol.StreamCodecH264:
 		_ = mfAttrSetUINT32(outType, &mfMTMPEG2Profile, eAVEncH264VProfileMain)
 		lvl := uint32(eAVEncH264VLevel41)
-		if pxRate > 1920*1080*62 {
+		if framePixels > 1920*1088 || pxRate > 1920*1080*62 {
 			lvl = eAVEncH264VLevel51
 		} else if pxRate > 1920*1080*32 {
 			lvl = eAVEncH264VLevel42
@@ -483,7 +506,7 @@ func configureMFVideoTransform(codec protocol.StreamCodec, mft uintptr, name str
 	case protocol.StreamCodecHEVC:
 		_ = mfAttrSetUINT32(outType, &mfMTMPEG2Profile, eAVEncH265VProfileMain4208)
 		lvl := uint32(eAVEncH265VLevel41)
-		if pxRate > 1920*1080*62 {
+		if framePixels > 1920*1088 || pxRate > 1920*1080*62 {
 			lvl = eAVEncH265VLevel5
 		}
 		_ = mfAttrSetUINT32(outType, &mfMTMPEG2Level, lvl)
@@ -521,22 +544,20 @@ func configureMFVideoTransform(codec protocol.StreamCodec, mft uintptr, name str
 		return nil, fmt.Errorf("SetInputType(NV12) failed: 0x%08x", uint32(hr))
 	}
 
-	// Apply low-latency zero-B-frame CBR settings AFTER SetOutputType/SetInputType so MFTs don't overwrite them.
-	if codecAPI != 0 {
-		codecAPISetBool(codecAPI, &codecAPILowLatencyMode, true)
-		codecAPISetUI4(codecAPI, &codecAPIRateControlMode, avEncRateControlCBR)
-		codecAPISetUI4(codecAPI, &codecAPIMeanBitRate, uint32(bitrateKbps*1000))
-		codecAPISetUI4(codecAPI, &codecAPIBufferSize, uint32((bitrateKbps*1000/8)/2))
-		codecAPISetUI4(codecAPI, &codecAPIBPictureCount, 0)
-		codecAPISetUI4(codecAPI, &codecAPIGOPSize, uint32(fps*2))
-	}
+	// Re-apply low-latency zero-B-frame CBR settings AFTER SetOutputType/SetInputType so MFTs that
+	// reset properties on type negotiation still honor our target bitrate and zero-B-frame limits.
+	applyLowLatencyCodecAPI()
 
 	var outStreamInfo mftOutputStreamInfo
 	_ = comVtblCall(mft, 7, 0, uintptr(unsafe.Pointer(&outStreamInfo)))
 	providesOut := (outStreamInfo.DwFlags & (mftOutputProvidesSamples | mftOutputCanProvideSamples)) != 0
 	outBufSize := outStreamInfo.CbSize
-	if outBufSize < 256*1024 {
-		outBufSize = 256 * 1024
+	minOutBuf := uint32(width * height)
+	if minOutBuf < 1024*1024 {
+		minOutBuf = 1024 * 1024
+	}
+	if outBufSize < minOutBuf {
+		outBufSize = minOutBuf
 	}
 
 	// Start streaming.
@@ -571,8 +592,13 @@ func (e *winMFH264Encoder) SetBitrate(kbps int) {
 		return
 	}
 	e.bitrateKbps = kbps
+	vbvBytes := uint32((kbps * 1000 / 8) / 3)
+	if vbvBytes < 48*1024 {
+		vbvBytes = 48 * 1024
+	}
 	codecAPISetUI4(e.codecAPI, &codecAPIMeanBitRate, uint32(kbps*1000))
-	codecAPISetUI4(e.codecAPI, &codecAPIBufferSize, uint32((kbps*1000/8)/2))
+	codecAPISetUI4(e.codecAPI, &codecAPIMaxBitRate, uint32(kbps*1150))
+	codecAPISetUI4(e.codecAPI, &codecAPIBufferSize, vbvBytes)
 	e.mu.Unlock()
 }
 
@@ -611,19 +637,38 @@ func (e *winMFH264Encoder) EncodeNV12(nv12 []byte, sampleTimeHNS, durationHNS in
 }
 
 func (e *winMFH264Encoder) encodeSyncLocked(inSample uintptr) ([]mfEncodedFrame, error) {
-	if hr := comVtblCall(e.mft, 24, 0, inSample, 0); int32(hr) < 0 {
-		return nil, fmt.Errorf("ProcessInput failed: 0x%08x", uint32(hr))
+	var frames []mfEncodedFrame
+	hr := comVtblCall(e.mft, 24, 0, inSample, 0)
+	if int32(hr) < 0 {
+		// If the sync MFT is not accepting input because output is full, drain first and retry once.
+		for i := 0; i < 4; i++ {
+			data, isKey, derr := e.drainOutputLocked()
+			if derr != nil || len(data) == 0 {
+				break
+			}
+			frames = append(frames, mfEncodedFrame{data: data, isKey: isKey})
+		}
+		if hr = comVtblCall(e.mft, 24, 0, inSample, 0); int32(hr) < 0 {
+			return frames, fmt.Errorf("ProcessInput failed: 0x%08x", uint32(hr))
+		}
 	}
-	data, isKey, err := e.drainOutputLocked()
-	if err != nil || len(data) == 0 {
-		return nil, err
+	for i := 0; i < 4; i++ {
+		data, isKey, err := e.drainOutputLocked()
+		if err != nil {
+			return frames, err
+		}
+		if len(data) == 0 {
+			break
+		}
+		frames = append(frames, mfEncodedFrame{data: data, isKey: isKey})
 	}
-	return []mfEncodedFrame{{data: data, isKey: isKey}}, nil
+	return frames, nil
 }
 
 func (e *winMFH264Encoder) encodeAsyncLocked(inSample uintptr) ([]mfEncodedFrame, error) {
 	fed := false
 	var frames []mfEncodedFrame
+	var emptyAfterExtraNeed int
 
 	if e.pendingInputReqs > 0 {
 		e.pendingInputReqs--
@@ -639,6 +684,14 @@ func (e *winMFH264Encoder) encodeAsyncLocked(inSample uintptr) ([]mfEncodedFrame
 		// IMFMediaEventGenerator::GetEvent (slot 3), flags=MF_EVENT_FLAG_NO_WAIT so stalled drivers cannot deadlock Close().
 		hr := comVtblCall(e.eventGen, 3, mfEventFlagNoWait, uintptr(unsafe.Pointer(&evt)))
 		if uint32(hr) == mfENoEventsAvailable {
+			if fed && e.pendingInputReqs > 0 {
+				// MFT already asked for the next input; wait only 3ms for an immediately ready output
+				// instead of burning the full 200ms deadline on pipelined warmup frames.
+				emptyAfterExtraNeed++
+				if emptyAfterExtraNeed >= 3 {
+					return frames, nil
+				}
+			}
 			time.Sleep(time.Millisecond)
 			continue
 		}
@@ -660,9 +713,6 @@ func (e *winMFH264Encoder) encodeAsyncLocked(inSample uintptr) ([]mfEncodedFrame
 					return frames, nil
 				}
 			} else {
-				// Record the extra need-input token so the next EncodeNV12 call feeds immediately.
-				// Keep polling briefly if no output has been drained yet so pipelined NVENC outputs
-				// are not stranded in the driver queue under GPU load.
 				e.pendingInputReqs++
 				if len(frames) > 0 || e.pendingInputReqs >= 2 {
 					return frames, nil

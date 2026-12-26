@@ -1786,10 +1786,26 @@ function hideJoinPassModal() {
   if (modal) modal.hidden = true;
 }
 
+function syncGamePresetChips() {
+  const curGame = ($('hostGame') ? $('hostGame').value.trim() : '').toLowerCase();
+  const curPort = ($('hostGamePort') ? $('hostGamePort').value.trim() : '');
+  document.querySelectorAll('[data-preset-game]').forEach(function (chip) {
+    const match =
+      curGame !== '' &&
+      (chip.dataset.presetGame || '').toLowerCase() === curGame &&
+      (!curPort || (chip.dataset.presetPort || '') === curPort);
+    chip.classList.toggle('active', match);
+    chip.setAttribute('aria-pressed', match ? 'true' : 'false');
+  });
+}
+
 async function setCreateDrawerOpen(open) {
   const modal = $('createRoomModal');
   if (!modal) return;
   modal.hidden = !open;
+  if (open) {
+    syncGamePresetChips();
+  }
   if (open && !$('hostRoomCode').value.trim()) {
     await randomRoom();
   }
@@ -2881,10 +2897,13 @@ function init() {
       $('hostGame').value = chip.dataset.presetGame;
       $('hostGamePort').value = chip.dataset.presetPort;
       if (!$('hostTitle').value) $('hostTitle').value = chip.dataset.presetGame + ' Party';
+      syncGamePresetChips();
       saveForm();
       toast('已套用预设：' + chip.dataset.presetGame + ' (' + chip.dataset.presetPort + ')', true);
     });
   });
+  if ($('hostGame')) $('hostGame').addEventListener('input', syncGamePresetChips);
+  if ($('hostGamePort')) $('hostGamePort').addEventListener('input', syncGamePresetChips);
 
   $('toggleSecret').addEventListener('click', function () {
     const input = $('groupSecret');
@@ -3008,6 +3027,7 @@ function init() {
       if ($('updateModal') && !$('updateModal').hidden) hideUpdateModal();
       if ($('voiceSettingsModal') && !$('voiceSettingsModal').hidden) $('voiceSettingsModal').hidden = true;
       if ($('publishShelfModal') && !$('publishShelfModal').hidden) $('publishShelfModal').hidden = true;
+      if ($('streamStartModal') && !$('streamStartModal').hidden) $('streamStartModal').hidden = true;
       return;
     }
 
@@ -3249,6 +3269,9 @@ function init() {
   }
   if (window.LPTransferUI && typeof window.LPTransferUI.init === 'function') {
     window.LPTransferUI.init();
+  }
+  if (window.LPStreamUI && typeof window.LPStreamUI.init === 'function') {
+    window.LPStreamUI.init();
   }
 
   hydrateLocalConfigFromBackend().then(function () {

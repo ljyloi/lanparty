@@ -13,11 +13,12 @@ const (
 	defaultNACKDelay          = 15 * time.Millisecond
 	defaultNACKRetry          = 45 * time.Millisecond
 	defaultNACKMaxAge         = 240 * time.Millisecond
+	defaultFrameHardMaxAge    = 900 * time.Millisecond
 	defaultPLICooldown        = 1500 * time.Millisecond
 	defaultParentSilenceLimit = 300 * time.Millisecond
 	defaultDepth2RTTLimitMs   = 120
-	maxInFlightFrames         = 16
-	MaxFragmentsPerFrame      = 512
+	maxInFlightFrames         = 24
+	MaxFragmentsPerFrame      = 1024
 )
 
 // DecodedFrame is a completely reassembled video/synthetic frame ready for the player bridge.
@@ -62,6 +63,7 @@ type frameAssembler struct {
 	completed   []byte
 	ready       bool
 	firstSeenAt time.Time
+	lastSeenAt  time.Time
 }
 
 // FrameReceiver handles out-of-order UDP video fragment reassembly, 15ms delayed NACK generation,
@@ -220,11 +222,19 @@ func (r *FrameReceiver) OnPacket(hdr PacketHeader, payload []byte, now time.Time
 		gap := hdr.Seq - r.highestSeq
 		r.windowExpected += gap
 		if gap > 1 && gap <= 256 {
-			for s := r.highestSeq + 1; s < hdr.Seq; s++ {
+			for i := uint32(1); i < gap; i++ {
+				s := r.highestSeq + i
 				if _, exists := r.missing[s]; !exists {
 					r.missing[s] = &pendingNACK{detectedAt: now}
 				}
 			}
+		} else if gap > 256 {
+			lost := gap - 1
+			if lost > 1024 {
+				lost = 1024
+			}
+			r.windowLost += lost
+			r.pendingPLI = true
 		}
 		r.highestSeq = hdr.Seq
 	} else {
@@ -232,10 +242,17 @@ func (r *FrameReceiver) OnPacket(hdr PacketHeader, payload []byte, now time.Time
 		delete(r.missing, hdr.Seq)
 	}
 
-	// Ignore very old frames already passed by delivery.
-	if r.lastDeliveredID != 0 && hdr.FrameID <= r.lastDeliveredID {
-		r.mu.Unlock()
-		return
+	// Ignore very old frames already passed by delivery. However, if a broadcaster restarts/updates
+	// parameters and resets FrameID backwards with a fresh IDR keyframe, reset receiver state so
+	// viewers never black-screen waiting for FrameID to catch up.
+	if r.lastDeliveredID != 0 && !seqGreater(hdr.FrameID, r.lastDeliveredID) {
+		if hdr.IsKeyframe() && hdr.FrameID != r.lastDeliveredID && r.lastDeliveredID-hdr.FrameID > 16 {
+			r.frames = make(map[uint32]*frameAssembler)
+			r.lastDeliveredID = 0
+		} else {
+			r.mu.Unlock()
+			return
+		}
 	}
 
 	fa, ok := r.frames[hdr.FrameID]
@@ -255,6 +272,7 @@ func (r *FrameReceiver) OnPacket(hdr PacketHeader, payload []byte, now time.Time
 			fragCnt:     hdr.FragCnt,
 			frags:       make([][]byte, hdr.FragCnt),
 			firstSeenAt: now,
+			lastSeenAt:  now,
 		}
 		r.frames[hdr.FrameID] = fa
 	}
@@ -262,6 +280,7 @@ func (r *FrameReceiver) OnPacket(hdr PacketHeader, payload []byte, now time.Time
 	if !fa.ready && int(hdr.FragIdx) < len(fa.frags) && fa.frags[hdr.FragIdx] == nil {
 		fa.frags[hdr.FragIdx] = append([]byte(nil), payload...)
 		fa.received++
+		fa.lastSeenAt = now
 	}
 
 	if !fa.ready && fa.received == int(fa.fragCnt) {
@@ -339,13 +358,11 @@ func (r *FrameReceiver) drainReadyFramesLocked() []DecodedFrame {
 
 func (r *FrameReceiver) evictOldestFrameLocked() bool {
 	var oldestID uint32
-	var oldestAt time.Time
 	var evictedIncomplete bool
 	first := true
 	for fid, fa := range r.frames {
-		if first || fa.firstSeenAt.Before(oldestAt) {
+		if first || seqGreater(oldestID, fid) {
 			oldestID = fid
-			oldestAt = fa.firstSeenAt
 			evictedIncomplete = !fa.ready
 			first = false
 		}
@@ -405,10 +422,11 @@ func (r *FrameReceiver) Tick(now time.Time) {
 		}
 	}
 
-	// Expire stale incomplete frames (> 240ms), trigger PLI, and unblock any buffered newer frames.
+	// Expire stalled incomplete frames (no new fragments for >=240ms, or >900ms total cap so
+	// large actively-paced 1080p IDR keyframes are never killed mid-flight), trigger PLI, and unblock newer frames.
 	expiredAny := false
 	for fid, fa := range r.frames {
-		if !fa.ready && now.Sub(fa.firstSeenAt) >= defaultNACKMaxAge {
+		if !fa.ready && (now.Sub(fa.lastSeenAt) >= defaultNACKMaxAge || now.Sub(fa.firstSeenAt) >= defaultFrameHardMaxAge) {
 			delete(r.frames, fid)
 			needPLI = true
 			expiredAny = true

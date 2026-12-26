@@ -2,6 +2,10 @@
  * Dual theme (Obsidian Dark & Swiss Light) with zero external dependencies.
  */
 
+[hidden] {
+  display: none !important;
+}
+
 :root {
   color-scheme: dark;
   --bg: #090b0f;
@@ -561,9 +565,9 @@ html, body {
 }
 
 .chip-btn.active {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: #ffffff;
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
+  color: var(--accent-ink);
   font-weight: 600;
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
@@ -576,9 +580,9 @@ html, body {
 }
 
 .chip-btn.active:hover {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: #ffffff;
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
+  color: var(--accent-ink);
 }
 
 .chip-btn .port {
@@ -2735,6 +2739,14 @@ input[type="number"]:focus {
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+.stream-stage:fullscreen {
+  border: 0;
+  border-radius: 0;
+  max-height: none;
+  width: 100vw;
+  height: 100vh;
 }
 
 .stream-stage canvas {

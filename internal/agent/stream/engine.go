@@ -173,6 +173,7 @@ type Engine struct {
 	broadcasterCache       *RetransmitCache
 	seqCounter             atomic.Uint32
 	audioSeqCounter        atomic.Uint32
+	broadcasterFrameSeq    atomic.Uint32
 	broadcasterTarget      ABRTarget
 	broadcasterActualCodec protocol.StreamCodec
 	broadcasterSpec        broadcasterPipelineSpec
@@ -475,6 +476,10 @@ func (e *Engine) LeaveWatch(reason string) error {
 		e.parentPeerID = 0
 		e.parentName = ""
 		e.parentAddr = nil
+		e.parentPathLabel = ""
+		e.decodeHint = ""
+		e.sendKbps = 0
+		e.relayMbps = 0
 		e.children = nil
 		e.childByID = make(map[uint64]*net.UDPAddr)
 	}
@@ -598,6 +603,10 @@ func (e *Engine) ApplyStreamSync(evt protocol.StreamSyncEvent) {
 		e.parentPeerID = 0
 		e.parentName = ""
 		e.parentAddr = nil
+		e.parentPathLabel = ""
+		e.decodeHint = ""
+		e.sendKbps = 0
+		e.relayMbps = 0
 		e.mu.Unlock()
 
 		e.clearBlockedPeers()
@@ -629,14 +638,30 @@ func (e *Engine) ApplyTopology(topo protocol.StreamTopologyEvent) {
 		return
 	}
 	if !topo.Active {
+		e.roomStream = nil
+		e.topology = nil
+		e.activeStreamID = ""
+		e.activeStreamHash = 0
+		e.watchingDesired = false
+		e.pausedByBg = false
 		s, a, p := e.detachBroadcasterLocked()
 		detached.add(s, p)
 		detached.addAudio(a)
 		detached.add(nil, e.detachViewerLocked())
 		e.mode = "idle"
-		e.topology = nil
+		e.depth = 0
+		e.children = nil
+		e.childByID = make(map[uint64]*net.UDPAddr)
+		e.parentPeerID = 0
+		e.parentName = ""
+		e.parentAddr = nil
+		e.parentPathLabel = ""
+		e.decodeHint = ""
+		e.sendKbps = 0
+		e.relayMbps = 0
 		e.mu.Unlock()
 
+		e.clearBlockedPeers()
 		stopDetached(detached.src, detached.audioSrc, detached.pacers...)
 		e.notifyState()
 		return
@@ -908,6 +933,9 @@ func (e *Engine) startBroadcasterLocked(detached *detachedPipelines, ops *pendin
 		RequestedBitrate: reqBr,
 		UploadBudgetMbps: e.uploadBudgetMbps,
 	})
+	if e.cfg.BulkDroppedFn != nil {
+		e.abr.SetInitialBulkDrops(e.cfg.BulkDroppedFn())
+	}
 	e.broadcasterTarget = e.abr.Target()
 	e.broadcasterActualCodec = ""
 	e.broadcasterSpec = e.currentBroadcasterSpecLocked()
@@ -968,6 +996,9 @@ func (e *Engine) startViewerLocked(parentPeerID uint64, hopDepth uint8, detached
 	streamID := e.activeStreamID
 	streamHash := e.activeStreamHash
 
+	if e.cfg.BulkDroppedFn != nil {
+		e.lastBulkDropCheck = e.cfg.BulkDroppedFn()
+	}
 	e.relayPacer = NewInterleavedPacer(e.sendUDPToPeer, e.cfg.PacerInterval, 3000)
 	e.relayPacer.Start()
 	e.relay = NewCutThroughRelay(
@@ -1049,18 +1080,6 @@ func (e *Engine) onBroadcasterAudioFrame(streamHash uint32, af AudioFrame) {
 }
 
 func (e *Engine) onBroadcasterEncodedFrame(streamID string, streamHash uint32, frame EncodedFrame) {
-	// Also deliver a local preview copy to OnFrame so the broadcaster sees their own preview cleanly.
-	if e.cfg.OnFrame != nil {
-		e.cfg.OnFrame(DecodedFrame{
-			StreamID:    streamID,
-			FrameID:     frame.FrameID,
-			Codec:       frame.Codec,
-			IsKeyframe:  frame.IsKeyframe,
-			TimestampUs: frame.TimestampUs,
-			Payload:     frame.Payload,
-		})
-	}
-
 	e.mu.Lock()
 	pacer := e.broadcasterPacer
 	cache := e.broadcasterCache
@@ -1073,12 +1092,28 @@ func (e *Engine) onBroadcasterEncodedFrame(streamID string, streamHash uint32, f
 		return
 	}
 
+	// Assign a monotonic engine-wide FrameID so updating broadcaster parameters (which recreates
+	// FrameSource on the same StreamID) never resets FrameID back to 1 and black-screens viewers.
+	frameID := e.broadcasterFrameSeq.Add(1)
+
+	// Deliver a local preview copy to OnFrame so the broadcaster sees their own preview cleanly.
+	if e.cfg.OnFrame != nil {
+		e.cfg.OnFrame(DecodedFrame{
+			StreamID:    streamID,
+			FrameID:     frameID,
+			Codec:       frame.Codec,
+			IsKeyframe:  frame.IsKeyframe,
+			TimestampUs: frame.TimestampUs,
+			Payload:     frame.Payload,
+		})
+	}
+
 	payload := frame.Payload
 	if len(payload) == 0 {
 		return
 	}
 	fragCnt := (len(payload) + MaxFragmentPayload - 1) / MaxFragmentPayload
-	if fragCnt > 65535 {
+	if fragCnt > MaxFragmentsPerFrame {
 		return
 	}
 	flags := MakeHeaderFlags(frame.Codec, frame.IsKeyframe, false)
@@ -1097,7 +1132,7 @@ func (e *Engine) onBroadcasterEncodedFrame(streamID string, streamHash uint32, f
 			Flags:       flags,
 			StreamHash:  streamHash,
 			Seq:         seq,
-			FrameID:     frame.FrameID,
+			FrameID:     frameID,
 			TimestampUs: frame.TimestampUs,
 			FragIdx:     uint16(i),
 			FragCnt:     uint16(fragCnt),
@@ -1137,7 +1172,8 @@ func (e *Engine) isPeerRelayBlocked(peerID uint64) bool {
 		return false
 	}
 	if e.cfg.PathCheck != nil {
-		if kind, _ := e.cfg.PathCheck(peerID); kind == netstack.PathRelay {
+		kind, _ := e.cfg.PathCheck(peerID)
+		if kind == netstack.PathRelay {
 			e.blockMu.Lock()
 			e.blockedPeers[peerID] = true
 			e.relayBlocked = true
@@ -1145,6 +1181,17 @@ func (e *Engine) isPeerRelayBlocked(peerID uint64) bool {
 			e.blockMu.Unlock()
 			return true
 		}
+		// Path recovered to Direct P2P: unblock immediately without waiting for the 1s watchdog tick.
+		e.blockMu.Lock()
+		if e.blockedPeers[peerID] {
+			delete(e.blockedPeers, peerID)
+			if len(e.blockedPeers) == 0 {
+				e.relayBlocked = false
+				e.relayBlockReason = ""
+			}
+		}
+		e.blockMu.Unlock()
+		return false
 	}
 	e.blockMu.RLock()
 	blocked := e.blockedPeers[peerID]
@@ -1452,7 +1499,9 @@ func (e *Engine) runWatchdogAndABR(now time.Time) {
 			}
 		}
 		e.mu.Lock()
-		e.broadcasterTarget = target
+		if e.abr == abr {
+			e.broadcasterTarget = target
+		}
 		e.mu.Unlock()
 	}
 

@@ -195,6 +195,8 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 	var consecutiveEncErrs int
 	var consecutiveEmptyEncs int
 	var framesSinceKF int
+	var lastKFForceAt time.Time
+	var lastEmittedTsUs uint32
 
 	for {
 		s.mu.Lock()
@@ -231,8 +233,9 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 			}
 		}
 
-		if wantKF || frameIdx == 0 || framesSinceKF >= encFPS*2 {
+		if wantKF || ((frameIdx == 0 || framesSinceKF >= encFPS*2) && time.Since(lastKFForceAt) >= 400*time.Millisecond) {
 			encoder.ForceKeyframe()
+			lastKFForceAt = time.Now()
 		}
 
 		frameStart := time.Now()
@@ -304,11 +307,16 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 						} else {
 							framesSinceKF++
 						}
+						tsUs := baseTsUs
+						if frameIdx > 1 && tsUs <= lastEmittedTsUs {
+							tsUs = lastEmittedTsUs + 1000
+						}
+						lastEmittedTsUs = tsUs
 						onFrame(EncodedFrame{
 							FrameID:     uint32(frameIdx),
 							Codec:       encoder.codec,
 							IsKeyframe:  fr.isKey,
-							TimestampUs: baseTsUs,
+							TimestampUs: tsUs,
 							Width:       encW,
 							Height:      encH,
 							Payload:     fr.data,
