@@ -129,7 +129,7 @@ func (b *streamMediaBridge) ensureStarted() (StreamBridgeInfo, error) {
 		if err != nil {
 			return
 		}
-		ch := make(chan []byte, 32)
+		ch := make(chan []byte, 96)
 		b.mu.Lock()
 		if len(b.clients) >= maxStreamBridgeClients {
 			b.mu.Unlock()
@@ -168,7 +168,7 @@ func (b *streamMediaBridge) ensureStarted() (StreamBridgeInfo, error) {
 				if !ok {
 					return
 				}
-				_ = conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+				_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 				if err := conn.WriteMessage(websocket.BinaryMessage, frame); err != nil {
 					return
 				}

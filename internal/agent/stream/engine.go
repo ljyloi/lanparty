@@ -818,6 +818,11 @@ func (e *Engine) applyTopologyLocked(topo protocol.StreamTopologyEvent, detached
 	}
 	if e.relayPacer != nil && e.roomStream != nil {
 		e.relayPacer.SetTargetKbps(e.roomStream.BitrateKbps)
+		if e.roomStream.AudioEnabled {
+			e.relayPacer.SetOverheadKbps(500)
+		} else {
+			e.relayPacer.SetOverheadKbps(0)
+		}
 	}
 	if e.relay != nil {
 		e.relay.SetAllowRelay(e.allowRelay)
@@ -908,6 +913,9 @@ func (e *Engine) startBroadcasterLocked(detached *detachedPipelines, ops *pendin
 	e.broadcasterSpec = e.currentBroadcasterSpecLocked()
 	e.broadcasterCache = NewRetransmitCache(defaultCacheSize, defaultCacheTTL)
 	e.broadcasterPacer = NewInterleavedPacer(e.sendUDPToPeer, e.cfg.PacerInterval, e.broadcasterTarget.BitrateKbps)
+	if audioEnabled {
+		e.broadcasterPacer.SetOverheadKbps(500)
+	}
 	e.broadcasterPacer.Start()
 
 	var (

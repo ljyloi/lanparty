@@ -9,7 +9,7 @@ import (
 
 const (
 	defaultPacerInterval = 2 * time.Millisecond
-	defaultMaxQueueDepth = 1024
+	defaultMaxQueueDepth = 640
 	defaultCacheTTL      = 250 * time.Millisecond
 	defaultCacheSize     = 1024
 )
@@ -45,6 +45,7 @@ type InterleavedPacer struct {
 	interval     time.Duration
 	maxQueue     int
 	targetKbps   int
+	overheadKbps int
 	burstMaxByte int
 	tokens       float64
 	children     []*childQueue
@@ -72,18 +73,29 @@ func NewInterleavedPacer(sendFn PacketSender, interval time.Duration, initialKbp
 		interval:     interval,
 		maxQueue:     defaultMaxQueueDepth,
 		targetKbps:   initialKbps,
-		burstMaxByte: 4 * MaxPacketSize,
+		burstMaxByte: 6 * MaxPacketSize,
 	}
 	return p
 }
 
-// SetTargetKbps updates the per-link target bitrate in kbps; total pacing budget scales by active fanout.
+// SetTargetKbps updates the per-link target video bitrate in kbps; total pacing budget scales by active fanout.
 func (p *InterleavedPacer) SetTargetKbps(kbps int) {
 	if kbps < 200 {
 		kbps = 200
 	}
 	p.mu.Lock()
 	p.targetKbps = kbps
+	p.mu.Unlock()
+}
+
+// SetOverheadKbps adds fixed per-link bandwidth headroom (e.g. 500 kbps for 48 kHz stereo game audio + headers)
+// so concurrent audio never starves video pacing even during ABR downshifts.
+func (p *InterleavedPacer) SetOverheadKbps(kbps int) {
+	if kbps < 0 {
+		kbps = 0
+	}
+	p.mu.Lock()
+	p.overheadKbps = kbps
 	p.mu.Unlock()
 }
 
@@ -226,12 +238,22 @@ func (p *InterleavedPacer) loop() {
 	ticker := time.NewTicker(p.interval)
 	defer ticker.Stop()
 
+	lastTick := time.Now()
 	for {
 		select {
 		case <-p.stopCh:
 			return
-		case <-ticker.C:
-			p.FlushTick()
+		case now := <-ticker.C:
+			dt := now.Sub(lastTick)
+			lastTick = now
+			minDt := p.interval / 2
+			maxDt := p.interval * 10
+			if dt < minDt {
+				dt = minDt
+			} else if dt > maxDt {
+				dt = maxDt
+			}
+			p.flushWithElapsed(dt)
 		}
 	}
 }
@@ -239,6 +261,10 @@ func (p *InterleavedPacer) loop() {
 // FlushTick executes one pacing interval tick, refilling tokens and sending interleaved packets.
 // Exported so unit tests can also deterministically verify burst bounds and interleaving order.
 func (p *InterleavedPacer) FlushTick() int {
+	return p.flushWithElapsed(p.interval)
+}
+
+func (p *InterleavedPacer) flushWithElapsed(dt time.Duration) int {
 	type sendOp struct {
 		peerID uint64
 		addr   *net.UDPAddr
@@ -268,9 +294,10 @@ func (p *InterleavedPacer) FlushTick() int {
 	if fanout < 1 {
 		fanout = 1
 	}
-	// Total bytes per tick across non-paused children (with 1.15x pacing headroom for headers & retransmits).
-	totalBps := float64(p.targetKbps) * 1000.0 * float64(fanout) * 1.15
-	bytesPerTick := (totalBps / 8.0) * p.interval.Seconds()
+	// Total bytes per tick across non-paused children (1.25x video headroom + explicit audio/control overhead).
+	perLinkKbps := float64(p.targetKbps)*1.25 + float64(p.overheadKbps)
+	totalBps := perLinkKbps * 1000.0 * float64(fanout)
+	bytesPerTick := (totalBps / 8.0) * dt.Seconds()
 	p.tokens += bytesPerTick
 	maxBurst := float64(p.burstMaxByte)
 	if maxBurst < float64(MaxPacketSize) {

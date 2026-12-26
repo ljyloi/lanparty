@@ -193,6 +193,8 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 	frameIdx := uint64(0)
 	var consecutiveCapErrs int
 	var consecutiveEncErrs int
+	var consecutiveEmptyEncs int
+	var framesSinceKF int
 
 	for {
 		s.mu.Lock()
@@ -229,7 +231,7 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 			}
 		}
 
-		if wantKF || frameIdx == 0 {
+		if wantKF || frameIdx == 0 || framesSinceKF >= encFPS*2 {
 			encoder.ForceKeyframe()
 		}
 
@@ -266,16 +268,42 @@ func (s *winH264Source) runLoop(ctx context.Context, onFrame func(EncodedFrame))
 						}
 						encoder = newEnc
 						consecutiveEncErrs = 0
+						consecutiveEmptyEncs = 0
+						framesSinceKF = 0
 						encoder.ForceKeyframe()
 					}
-				} else if len(frames) > 0 && onFrame != nil {
+				} else if len(frames) == 0 {
+					consecutiveEmptyEncs++
+					if consecutiveEmptyEncs >= 30 {
+						// Async hardware MFT stopped producing output (e.g. GPU contention / video player TDR);
+						// recreate cleanly so the live stream recovers instead of freezing silently.
+						encoder.Close()
+						newEnc, reErr := newWinMFVideoEncoder(encCodec, encW, encH, encFPS, encBitrate)
+						if reErr != nil {
+							encoder = nil
+							s.runFallback(ctx, onFrame, frameIdx)
+							return
+						}
+						encoder = newEnc
+						consecutiveEncErrs = 0
+						consecutiveEmptyEncs = 0
+						framesSinceKF = 0
+						encoder.ForceKeyframe()
+					}
+				} else if onFrame != nil {
 					consecutiveEncErrs = 0
+					consecutiveEmptyEncs = 0
 					baseTsUs := uint32(time.Since(startTime).Microseconds())
 					for _, fr := range frames {
 						if len(fr.data) == 0 {
 							continue
 						}
 						frameIdx++
+						if fr.isKey {
+							framesSinceKF = 0
+						} else {
+							framesSinceKF++
+						}
 						onFrame(EncodedFrame{
 							FrameID:     uint32(frameIdx),
 							Codec:       encoder.codec,

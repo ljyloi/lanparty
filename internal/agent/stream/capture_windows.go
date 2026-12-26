@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -344,13 +345,14 @@ type winFrameCapturer struct {
 	monH   int
 
 	// DXGI Output Duplication state (monitor mode).
-	dxgiOK     bool
-	d3dDevice  uintptr
-	d3dCtx     uintptr
-	dupl       uintptr
-	stagingTex uintptr
-	stagingW   int
-	stagingH   int
+	dxgiOK        bool
+	d3dDevice     uintptr
+	d3dCtx        uintptr
+	dupl          uintptr
+	stagingTex    uintptr
+	stagingW      int
+	stagingH      int
+	lastDXGIRetry time.Time
 
 	// GDI DIB fallback / PrintWindow state.
 	memDC  uintptr
@@ -567,6 +569,10 @@ func (c *winFrameCapturer) releaseDIB() {
 // If the desktop hasn't changed since the previous DXGI frame, returns the last captured frame
 // cleanly so constant-framerate encoding stays smooth without stalling.
 func (c *winFrameCapturer) CaptureBGRA() (bgra []byte, width, height, stride int, err error) {
+	if c.kind == "monitor" && !c.dxgiOK && (c.lastDXGIRetry.IsZero() || time.Since(c.lastDXGIRetry) >= 2*time.Second) {
+		c.lastDXGIRetry = time.Now()
+		_ = c.initDXGI()
+	}
 	if c.kind == "monitor" && c.dxgiOK {
 		b, w, h, s, dxErr := c.captureDXGI()
 		if dxErr == nil {
@@ -577,8 +583,10 @@ func (c *winFrameCapturer) CaptureBGRA() (bgra []byte, width, height, stride int
 			// seed one frame via GDI BitBlt without tearing down healthy DXGI duplication.
 			return c.captureMonitorGDI()
 		}
-		// If DXGI lost access (UAC, fullscreen switch, RDP), tear down and fall back to BitBlt.
+		// If DXGI lost access (UAC, fullscreen/MPO video switch, RDP), tear down and fall back to BitBlt
+		// temporarily, then retry DXGI automatically after 2 seconds.
 		c.releaseDXGI()
+		c.lastDXGIRetry = time.Now()
 	}
 	if c.kind == "window" {
 		return c.captureWindowGDI()
