@@ -1094,6 +1094,58 @@
 
     updateAudioOptionHint();
     renderCodecSelectOptions();
+    updatePresetFeedback();
+  }
+
+  function updatePresetFeedback() {
+    const presetRow = $('streamPresetRow');
+    if (presetRow) {
+      presetRow.querySelectorAll('[data-stream-preset]').forEach((btn) => {
+        const isSel =
+          Number(btn.dataset.w) === selectedPreset.width &&
+          Number(btn.dataset.h) === selectedPreset.height &&
+          Number(btn.dataset.fps) === selectedPreset.fps;
+        btn.classList.toggle('active', isSel);
+        btn.setAttribute('aria-pressed', isSel ? 'true' : 'false');
+      });
+    }
+    const hint = $('streamPresetHint');
+    if (!hint) return;
+
+    const rawBudget = $('streamModalBudget') ? $('streamModalBudget').value : '12';
+    const budgetMbps = rawBudget === '' || Number.isNaN(Number(rawBudget)) ? 12 : Number(rawBudget);
+    const audioOn = !!($('streamAudioEnableCheck') && $('streamAudioEnableCheck').checked && !$('streamAudioEnableCheck').disabled);
+    const videoMbps = selectedPreset.bitrate_kbps / 1000;
+    const perLinkNeedMbps = videoMbps + (audioOn ? 0.4 : 0);
+    const peak2WayMbps = perLinkNeedMbps * 2;
+    const presetName = `${selectedPreset.height}p ${selectedPreset.fps}fps (${videoMbps.toFixed(1)} Mbps)`;
+
+    let srcNote = '';
+    if (selectedSource && selectedSource.width > 0 && selectedSource.height > 0 && selectedSource.kind !== 'synthetic') {
+      if (selectedPreset.width > selectedSource.width || selectedPreset.height > selectedSource.height) {
+        srcNote = `；当前画面源为 ${selectedSource.width}×${selectedSource.height}，超过原分辨率不会更清晰`;
+      }
+    }
+
+    hint.classList.remove('ok', 'warn');
+    if (budgetMbps === 0) {
+      hint.classList.add('ok');
+      hint.textContent = `✓ 已选 ${presetName}：上传预算不限（局域网满速），2 路直出峰值约 ${peak2WayMbps.toFixed(1)} Mbps${srcNote}。`;
+      return;
+    }
+
+    const ceil1WayKbps = Math.floor((budgetMbps * 1000) / 1.1);
+    const ceil2WayKbps = Math.floor((budgetMbps * 1000) / (2 * 1.1));
+    if (selectedPreset.bitrate_kbps > ceil1WayKbps) {
+      hint.classList.add('warn');
+      hint.textContent = `⚠ 已选 ${presetName} 超过当前 ${budgetMbps} Mbps 预算（单路上限 ${(ceil1WayKbps / 1000).toFixed(1)} Mbps），开播后会自动限速；建议选更低预设或调高预算${srcNote}。`;
+    } else if (selectedPreset.bitrate_kbps > ceil2WayKbps) {
+      hint.classList.add('warn');
+      hint.textContent = `⚠ 已选 ${presetName}：1 位观众直连可满速，但 2 位直出观众时单路上限约 ${(ceil2WayKbps / 1000).toFixed(1)} Mbps（会自动降码率）；多人观看建议选低一档或提高预算${srcNote}。`;
+    } else {
+      hint.classList.add('ok');
+      hint.textContent = `✓ 已选 ${presetName}：2 路直出峰值约 ${peak2WayMbps.toFixed(1)} Mbps，在 ${budgetMbps} Mbps 预算内运行从容${srcNote}。`;
+    }
   }
 
   async function refreshCaptureSources() {
@@ -1168,6 +1220,7 @@
     if (takeoverWrap) takeoverWrap.hidden = !isOtherStreaming;
     if (takeoverCheck) takeoverCheck.checked = isOtherStreaming;
     modal.hidden = false;
+    updatePresetFeedback();
     refreshCaptureSources();
   }
 
@@ -1233,16 +1286,24 @@
     if (presetRow) {
       presetRow.querySelectorAll('[data-stream-preset]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          presetRow.querySelectorAll('[data-stream-preset]').forEach((b) => b.classList.remove('active'));
-          btn.classList.add('active');
           selectedPreset = {
             width: Number(btn.dataset.w) || 1280,
             height: Number(btn.dataset.h) || 720,
             fps: Number(btn.dataset.fps) || 30,
             bitrate_kbps: Number(btn.dataset.br) || 2500,
           };
+          updatePresetFeedback();
         });
       });
+    }
+
+    const modalBudgetSel = $('streamModalBudget');
+    if (modalBudgetSel) {
+      modalBudgetSel.addEventListener('change', updatePresetFeedback);
+    }
+    const audioEnableCheck = $('streamAudioEnableCheck');
+    if (audioEnableCheck) {
+      audioEnableCheck.addEventListener('change', updatePresetFeedback);
     }
 
     const confirmBtn = $('confirmStreamStartBtn');

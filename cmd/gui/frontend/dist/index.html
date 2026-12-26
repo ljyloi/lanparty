@@ -993,11 +993,14 @@
         <label for="streamTitleInput">直播标题</label>
         <input id="streamTitleInput" placeholder="例如：房主视角 · 文明 6 联机">
       </div>
-      <div class="preset-row" id="streamPresetRow">
-        <span class="preset-label">画质预设</span>
-        <button class="chip-btn active" type="button" data-stream-preset="720p30" data-w="1280" data-h="720" data-fps="30" data-br="2500">720p 30fps <span class="port">2.5M</span></button>
-        <button class="chip-btn" type="button" data-stream-preset="1080p30" data-w="1920" data-h="1080" data-fps="30" data-br="4000">1080p 30fps <span class="port">4.0M</span></button>
-        <button class="chip-btn" type="button" data-stream-preset="1080p60" data-w="1920" data-h="1080" data-fps="60" data-br="6000">1080p 60fps <span class="port">6.0M</span></button>
+      <div class="field">
+        <div class="preset-row stream-preset-row" id="streamPresetRow">
+          <span class="preset-label">画质预设</span>
+          <button class="chip-btn active" type="button" aria-pressed="true" data-stream-preset="720p30" data-w="1280" data-h="720" data-fps="30" data-br="2500">720p 30fps <span class="port">2.5M</span></button>
+          <button class="chip-btn" type="button" aria-pressed="false" data-stream-preset="1080p30" data-w="1920" data-h="1080" data-fps="30" data-br="4000">1080p 30fps <span class="port">4.0M</span></button>
+          <button class="chip-btn" type="button" aria-pressed="false" data-stream-preset="1080p60" data-w="1920" data-h="1080" data-fps="60" data-br="6000">1080p 60fps <span class="port">6.0M</span></button>
+        </div>
+        <div id="streamPresetHint" class="stream-preset-hint"></div>
       </div>
       <div class="form-grid two">
         <div class="field">
