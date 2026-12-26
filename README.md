@@ -12,11 +12,11 @@
 
 ## 核心特性
 
-- **房主星型拓扑（Hub-and-Spoke）**：建连复杂度从 O(N²) 降为 O(N)，房主固定 `10.10.0.1`，玩家只需配置 1 个 Peer；房主用户态自动完成玩家间三层转发。
+- **动态网络拓扑（星形 Star ↔ 网状 Mesh 热切换）与房主转让**：默认**星形拓扑（Hub-and-Spoke）**将建连复杂度降为 O(N)，房主可随时**零断线热切至网状 Mesh（全员直连）**或将星形转发中心指定给网络更好的队友（👑 房主与 ⭐ 转发中心解耦）；支持随时转让房主，房主离线后自动移交且房间保活直至全员退出自动回收。
 - **4-over-6 优先 + 三端代理 TUN 绕过 + UPnP & 对称 NAT 穿透**：内网统一 IPv4 `10.10.0.0/24`，外层 Happy Eyeballs 自动择优：`LAN 直连 > IPv6 直连 > 公网 IPv4 / UPnP & NAT-PMP / 对称打洞（端口预测 / 生日悖论 / 双端反对角预打洞） > VPS 加密中继`。Windows / macOS / Linux 均支持 Clash / Mihomo / sing-box 代理 TUN 与 Fake-IP DNS 自动绕过，严格优选物理网卡非废弃公网 IPv6，并支持并行 RFC 5389 STUN 兜底 NAT 分类。
 - **局域网游戏原生适配**：自动捕获并加密单播透传广播/组播发现包（如文明 6 `255.255.255.255`、Minecraft `224.0.2.60`），内置 9 款热门游戏一键预设（含《僵尸毁灭工程》《CS2》《求生之路 2》）；Windows 启动自动配置虚拟网卡与防火墙放行规则，全程零黑窗弹窗。
 - **一体化联机大厅、一键分享链接与单实例锁**：启动连接信令自动完成双栈网络体检与大厅加载（进房才建立虚拟网卡连接），内置 Wails 单实例锁防多开；支持 `LPN1-...` 节点一键配置、`LP1-...` 房间邀请口令、原生 `lanparty://` 协议链接及微信/QQ 可点击的纯前端静态中转链接（`go.html#...`，口令不经过服务器）；内置可折叠拓扑图、事件流与隧道内加密测速。
-- **开黑语音频道（4 档 AI/STFT 降噪 + 抗电流麦 + 房主掉线不断麦）**：未进游戏即可在大厅语音频道免 TUN / 免提权直接开麦；房内默认走房主网络（Host SFU，零 VPS 流量），房主离线或弱网时 `< 1.5s` 自动容灾切至 VPS 语音中转不断麦；全程 `roomcrypto` 端到端加密，内置 **4 档降噪**（离线内嵌 `RNNoise WASM` AI 降噪 / 纯 Go 48 kHz STFT MMSE-LSA 强力频域降噪 / 标准 / 关闭）、44.1 kHz 连续相位重采样抗数字蜂鸣、自适应 50/60 Hz 交流工频谐波陷波抗电流麦、回声消除/AGC、每人独立调音（0%~200%）、全局 PTT、本地试麦实时 A/B 对比与麦克风/耳机热切换。
+- **开黑语音频道（DeepFilterNet3 48kHz AI 降噪 + 64 kbps 48kHz Opus + 防吞尾音）**：未进游戏即可在大厅语音频道免 TUN / 免提权直接开麦；房内默认走房主/转发中心网络（Host SFU，零 VPS 流量），离线或弱网时 `< 1.5s` 自动容灾切至 VPS 语音中转不断麦；全程 `roomcrypto` 端到端加密。离线内嵌 **DeepFilterNet3 48 kHz 满血双阶段 AI 降噪**（独立 Dedicated Web Worker + 防吞尾音 `PauseGate`，高 CPU 负载下自动无感回退 `RNNoise` / 纯 Go 48 kHz STFT 护帧）、**双阈值滞回 VAD + 500 ms 尾音保持 + 100 ms 余弦平滑淡出**根治吞尾音，以及零 CGo 纯 Go **`wazero` 48 kHz Fullband Opus（锁定 64 kbps + In-Band FEC / PLC，自动兼容旧版客户端 24 kHz ADPCM）**；同时保留 44.1 kHz 抗蜂鸣重采样、自适应 50/60 Hz 电流麦陷波、每人独立调音（0%~200%）、全局 PTT、本地试麦与麦克风/耳机热切换。
 - **房间游戏直播（四端硬件编解码 · 2 层 P2P 接力树 · 零 VPS 流量）**：支持 **Windows**（纯 Go DXGI/PrintWindow + Media Foundation `AV1/HEVC/H.264` 硬编 + WASAPI 单进程防回声游戏抓音）、**macOS**（ScreenCaptureKit + VideoToolbox `HEVC/H.264` + 13.0+ 防回声抓音）、**Linux**（X11/XWayland + `NVENC/VA-API/QSV` 硬编兜底 `libx264` + PipeWire/PulseAudio 抓音）原生开播，以及 **Android 原生客户端 `MediaCodec` 硬件解码观看**；内置 2 层 Cut-Through 接力树、2ms 交错平滑发包、3 层 ABR、`P0 语音 > P1 游戏 > P2 直播` 三级 QoS 与 VPS 中继 1s 硬阻断护栏。
 - **房间游戏/文件互传（点对点 + 拖拽共享架 + 按需直连）**：同时支持 1v1 点对点发送与房间共享架（支持系统文件/文件夹原生拖拽上架，文件零上传至 VPS）；内置 `LPB1` 小文件流式打包、大文件分块断点续传与 Mod 增量同步；非房主大文件互传自动协商按需临时 `/32` 直连（严格禁止回落 VPS 中继），叠加「游戏保护」路径感知限速与 `InterceptTUN` P0 语音绝对优先调度，传游戏不卡麦不卡顿。
 - **应用内 SHA-256 一键更新 + VPS 加速镜像**：支持在客户端内直接检查更新、查看进度条、强制校验 `SHA256SUMS.txt` 并完成自动替换/安装；服务端零配置内置受 `GroupSecret` 保护的白名单 Release 代理（`/api/release/latest` 与 `/api/release/download/`），国内玩家直连 GitHub 缓慢时自动或一键切至自建 VPS 加速更新。
@@ -42,7 +42,7 @@
   ```
 - **Android (arm64 / amd64)**：安装 `LANParty-android-*.apk`，支持 VpnService 虚拟局域网接入、Moonlight 一键串流伴侣以及原生 `MediaCodec` 硬件解码观看房间游戏直播。
 
-> 详细建房流程、好友一键节点配置、9 款热门游戏进房方法、4 档语音降噪调优、四端房间直播、应用内更新与排障 FAQ 请见 **[在线使用手册](https://ljyloi.github.io/lanparty/guide.html)**（或 [docs/user-guide.md](docs/user-guide.md)）。
+> 详细建房与星形/网状拓扑热切、好友一键节点配置、9 款热门游戏进房方法、DeepFilterNet3 48kHz AI 降噪与 Opus 语音、四端房间直播、应用内更新与排障 FAQ 请见 **[在线使用手册](https://ljyloi.github.io/lanparty/guide.html)**（或 [docs/user-guide.md](docs/user-guide.md)）。
 
 ### 2. 自托管 VPS 服务端（一键部署）
 
@@ -75,9 +75,9 @@ Linux 单机多命名空间游戏流量烟雾测试：`sudo python3 internal/age
 
 | 文档 | 说明 |
 | --- | --- |
-| [项目主页](https://ljyloi.github.io/lanparty/) | 交互式星型拓扑展示、四端快速上手与游戏速查 |
-| [桌面界面预览](https://ljyloi.github.io/lanparty/gui-preview.html) | 在线体验真实桌面端 GUI（成员表、可折叠拓扑、4 档语音降噪、游戏直播、共享架与主题切换） |
-| [使用手册（网页版）](https://ljyloi.github.io/lanparty/guide.html) / [Markdown](docs/user-guide.md) | 安装与一键更新、节点/房间分享、9 款游戏联机实操、语音降噪、房间直播、文件互传、托盘快捷键、VPS 部署与排障 FAQ |
+| [项目主页](https://ljyloi.github.io/lanparty/) | 交互式拓扑展示、四端快速上手与游戏速查 |
+| [桌面界面预览](https://ljyloi.github.io/lanparty/gui-preview.html) | 在线体验真实桌面端 GUI（动态 Star/Mesh 拓扑、DeepFilterNet3 + Opus 48kHz 语音、游戏直播、共享架与主题切换） |
+| [使用手册（网页版）](https://ljyloi.github.io/lanparty/guide.html) / [Markdown](docs/user-guide.md) | 安装与一键更新、动态拓扑与房主转让、9 款游戏实操、DeepFilterNet3 降噪与 48kHz Opus 语音、房间直播、文件互传、托盘快捷键、VPS 部署与排障 FAQ |
 | [游戏插件与本地控制 API](docs/plugin-api.md) | `lanparty://` 深度链接、静态中转页 `go.html`、`ipc.json` 发现与本机 HTTP/SSE 建房接口 |
 | [穿透原理 Lab](https://ljyloi.github.io/lanparty/how-it-works.html) | 交互式演示：4-over-6 封装、单端口字节分流、双端对称反对角与生日悖论模拟器 |
 | [NAT 穿透技术白皮书](docs/nat-traversal.md) | 双端口 NAT 分类算法、对称型穿透数学推导与学术论文参考 |
@@ -94,20 +94,20 @@ lanparty/
 ├── cmd/
 │   ├── server/          # 公网服务端（大厅 + WSS 信令 + 双端口探测 + 加密 UDP/语音中继 + Release 加速镜像）
 │   ├── agent/           # 跨平台 CLI 客户端（-invite / -list / -net-check / -version）
-│   └── gui/             # Wails 便携 GUI（单实例锁、lanparty:// 协议、本地插件 API、应用内 SHA-256 更新、RNNoise 语音桥、房间直播面板）
+│   └── gui/             # Wails 便携 GUI（单实例锁、lanparty:// 协议、本地插件 API、应用内 SHA-256 更新、DeepFilterNet3 语音桥、房间直播面板）
 ├── mobile/              # gomobile 核心桥接（Android VpnService TUN + VirtualUDP 直播帧/音频回调）
 ├── android/             # 原生 Kotlin Jetpack Compose 客户端（VpnService + MediaCodec 硬解直播观看 + AudioTrack）
 ├── pkg/
 │   ├── protocol/        # 信令协议、UDP 包分流、Relay/Punch/Voice/Stream 帧编解码与 LP1/LPN1 口令
 │   └── roomcrypto/      # X25519 + ChaCha20-Poly1305 端到端语音加密与安全路径校验
 ├── internal/
-│   ├── server/          # 内存大厅、NAT 策略协商、房间共享架、2 层直播树调度、双模语音频道与 Release 代理
+│   ├── server/          # 内存大厅、动态拓扑与房主转让、NAT 策略协商、共享架、2 层直播树调度、双模语音频道与 Release 代理
 │   ├── version/         # 构建版本与提交号注入
 │   └── agent/
 │       ├── netstack/    # 双栈复用、代理 TUN 绕过、对称打洞与路径择优
-│       ├── tunnel/      # 用户态 WireGuard、广播拦截、Host L3 转发、VirtualUDP 与三级 QoS（P0/P1/P2）
+│       ├── tunnel/      # 用户态 WireGuard、广播拦截、动态 Star/Mesh 路由、VirtualUDP 与三级 QoS（P0/P1/P2）
 │       ├── stream/      # P2P 直播引擎、2ms 交错 Pacer、Cut-Through 接力、3 层 ABR 与 Win/macOS/Linux 原生采集编码
-│       ├── voice/       # 双模 SFU 语音引擎、Host SFU、STFT MMSE-LSA 降噪与 50/60Hz 工频陷波、混音器与全局 PTT
+│       ├── voice/       # 双模 SFU 语音引擎、纯 Go wazero 48kHz Opus（FEC/PLC）、防吞尾音滞回 VAD、STFT 兜底与工频陷波
 │       ├── transfer/    # 点对点与房间共享架传输引擎、LPB1 小文件流与增量同步
 │       └── shortcut/    # 非房主按需 /32 临时直连状态机（严格禁止回落 VPS 中继）
 ├── deploy/              # Caddyfile、systemd 单元、Windows Inno Setup、macOS .app 与 Android APK 构建脚本
