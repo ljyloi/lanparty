@@ -802,6 +802,10 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 	}
 
+	// Track peers that already received a server-coordinated MsgPunchStart so the 1.5s
+	// initial-join fallback never cancels an in-flight Symmetric NAT / Birthday punch.
+	punchStarted := make(map[uint64]bool)
+
 	// Apply initial peers (tailored by server according to active Star/Mesh topology).
 	// Do not trigger premature PunchStandard before RunLoop dispatches the server's strategy-aware
 	// MsgPunchStart (buffered across JoinRoom); keep a fallback punch only if no MsgPunchStart arrives.
@@ -819,8 +823,9 @@ func (a *Agent) Run(ctx context.Context) error {
 				}
 				peersMu.Lock()
 				_, stillActive := activePeers[peerSnap.PeerID]
+				alreadyCoordinated := punchStarted[peerSnap.PeerID]
 				peersMu.Unlock()
-				if !stillActive {
+				if !stillActive || alreadyCoordinated {
 					return
 				}
 				if path := bind.PeerPath(peerSnap.PeerID); path == nil || !path.Kind.IsDirect() {
@@ -1420,6 +1425,13 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	handlers := signaling.EventHandlers{
 		OnPeerSync: func(evt protocol.PeerSyncEvent) {
+			// Defense-in-depth against stale PeerSync racing with a Star Hub switch:
+			// in Star mode a spoke must only mount the active Hub as its main WireGuard peer.
+			curMode, _, _, curHubID, _, _ := snapshotTopology()
+			if curMode == protocol.TopologyStar && curHubID != 0 && joined.PeerID != curHubID && evt.Peer.PeerID != curHubID {
+				log.Printf("[agent] ignoring stale star peer_sync peer_id=%d (active hub=%d)", evt.Peer.PeerID, curHubID)
+				return
+			}
 			syncPeer(evt.Peer, false)
 			log.Printf("[agent] peer synced peer_id=%d ip=%s name=%s candidates=%v",
 				evt.Peer.PeerID, evt.Peer.VirtualIP, evt.Peer.PlayerName, evt.Peer.Candidates)
@@ -1429,6 +1441,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		OnPunchStart: func(evt protocol.PunchStartEvent) {
 			peersMu.Lock()
 			_, isMainPeer := activePeers[evt.TargetID]
+			if isMainPeer {
+				punchStarted[evt.TargetID] = true
+			}
 			peersMu.Unlock()
 			if !isMainPeer {
 				// Route Guest<->Guest shortcut punch plans through shortcut.Manager so noRelay guardrail holds.
@@ -1836,17 +1851,15 @@ func applyPeer(
 	subnetCIDR string,
 	p protocol.PeerInfo,
 ) error {
-	var allowed []string
-	if len(p.AllowedIPs) > 0 {
-		allowed = append([]string(nil), p.AllowedIPs...)
-	} else {
-		allowed = []string{p.VirtualIP + "/32"}
-		if mode != protocol.TopologyMesh {
-			isSpokeToHub := (hubPeerID != 0 && localPeerID != hubPeerID && p.PeerID == hubPeerID) ||
-				(hubPeerID == 0 && localRole == protocol.RoleGuest && p.Role == protocol.RoleHost)
-			if isSpokeToHub && subnetCIDR != "" {
-				allowed = []string{subnetCIDR}
-			}
+	// Always derive AllowedIPs from the local node's current topology state rather than
+	// blindly trusting p.AllowedIPs, so a delayed PeerSync from a previous topology revision
+	// can never overwrite a Star Hub's /24 route with /32 (or vice versa in Mesh).
+	allowed := []string{p.VirtualIP + "/32"}
+	if mode != protocol.TopologyMesh {
+		isSpokeToHub := (hubPeerID != 0 && localPeerID != hubPeerID && p.PeerID == hubPeerID) ||
+			(hubPeerID == 0 && localRole == protocol.RoleGuest && p.Role == protocol.RoleHost)
+		if isSpokeToHub && subnetCIDR != "" {
+			allowed = []string{subnetCIDR}
 		}
 	}
 

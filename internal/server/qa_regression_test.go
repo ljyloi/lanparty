@@ -88,3 +88,150 @@ func TestStreamTreePrunesUnplacedSubscribersOnMutation(t *testing.T) {
 		t.Fatalf("expected unplaced ghost subscriber to be pruned (ViewerCount=2), got %d", evt.Stream.ViewerCount)
 	}
 }
+
+func TestBroadcasterHubLeaveDoesNotResurrectZombieStream(t *testing.T) {
+	lobby := NewLobby("", 16)
+	host, _, _, _, _, err := lobby.JoinOrResumeWithTopology(protocol.JoinRoomRequest{
+		RoomCode:                "zombie-stream",
+		Role:                    protocol.RoleHost,
+		PlayerName:              "Alice",
+		WGPubKey:                "alice-key",
+		SupportsDynamicTopology: true,
+	})
+	if err != nil {
+		t.Fatalf("host join: %v", err)
+	}
+	guest, _, _, _, _, err := lobby.JoinOrResumeWithTopology(protocol.JoinRoomRequest{
+		RoomCode:                "zombie-stream",
+		Role:                    protocol.RoleGuest,
+		PlayerName:              "Bob",
+		WGPubKey:                "bob-key",
+		SupportsDynamicTopology: true,
+	})
+	if err != nil {
+		t.Fatalf("guest join: %v", err)
+	}
+	if _, err := lobby.StartStream("zombie-stream", host.PeerID, protocol.StreamStartRequest{
+		Codec: protocol.StreamCodecSynthetic,
+	}); err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+	if _, err := lobby.SubscribeStream("zombie-stream", guest.PeerID, protocol.StreamSubscribeRequest{
+		AllowRelay: true,
+	}); err != nil {
+		t.Fatalf("SubscribeStream: %v", err)
+	}
+
+	res := lobby.LeaveDetailed("zombie-stream", host.PeerID, host.ConnID)
+	if res.RoomClosed {
+		t.Fatalf("expected dynamic-topology room to survive host leave")
+	}
+	if res.NextTopo == nil {
+		t.Fatalf("expected NextTopo after host/hub leave")
+	}
+	if res.NextTopo.StreamSync != nil {
+		t.Fatalf("NextTopo.StreamSync must be nil when the departing Hub/Owner IS the broadcaster, got active=%v", res.NextTopo.StreamSync.Active)
+	}
+}
+
+func TestMixedLegacyGuestEvictedOnHostLeaveAndRejectedOnMigratedRoom(t *testing.T) {
+	lobby := NewLobby("", 16)
+	host, _, _, _, _, err := lobby.JoinOrResumeWithTopology(protocol.JoinRoomRequest{
+		RoomCode:                "mixed-legacy",
+		Role:                    protocol.RoleHost,
+		PlayerName:              "Alice",
+		WGPubKey:                "k-alice",
+		SupportsDynamicTopology: true,
+	})
+	if err != nil {
+		t.Fatalf("host join: %v", err)
+	}
+	v7Guest, _, _, _, _, err := lobby.JoinOrResumeWithTopology(protocol.JoinRoomRequest{
+		RoomCode:                "mixed-legacy",
+		Role:                    protocol.RoleGuest,
+		PlayerName:              "BobV7",
+		WGPubKey:                "k-bob",
+		SupportsDynamicTopology: true,
+	})
+	if err != nil {
+		t.Fatalf("v7 guest join: %v", err)
+	}
+	legacyGuest, _, _, _, _, err := lobby.JoinOrResumeWithTopology(protocol.JoinRoomRequest{
+		RoomCode:                "mixed-legacy",
+		Role:                    protocol.RoleGuest,
+		PlayerName:              "CarolV6",
+		WGPubKey:                "k-carol",
+		SupportsDynamicTopology: false,
+	})
+	if err != nil {
+		t.Fatalf("legacy guest join: %v", err)
+	}
+
+	res := lobby.LeaveDetailed("mixed-legacy", host.PeerID, host.ConnID)
+	if res.RoomClosed {
+		t.Fatalf("expected room to survive for v0.7.0 guest BobV7")
+	}
+	foundLegacyEvicted := false
+	for _, pid := range res.EvictedPeerIDs {
+		if pid == legacyGuest.PeerID {
+			foundLegacyEvicted = true
+		}
+	}
+	if !foundLegacyEvicted {
+		t.Fatalf("expected legacy guest %d to be evicted on host leave, got evicted=%v", legacyGuest.PeerID, res.EvictedPeerIDs)
+	}
+
+	// Surviving v0.7.0 owner BobV7 must now be able to switch to Mesh (not poisoned by legacy zombie).
+	if _, _, err := lobby.SetRoomTopology("mixed-legacy", host.RoomID, v7Guest.PeerID, protocol.RoomSetTopologyRequest{
+		Mode: protocol.TopologyMesh,
+	}); err != nil {
+		t.Fatalf("SetRoomTopology after legacy eviction failed: %v", err)
+	}
+
+	// Switch back to Star (Hub=BobV7 with VirtualIP 10.10.0.2 != 10.10.0.1); a new legacy guest must be rejected.
+	if _, _, err := lobby.SetRoomTopology("mixed-legacy", host.RoomID, v7Guest.PeerID, protocol.RoomSetTopologyRequest{
+		Mode:      protocol.TopologyStar,
+		HubPeerID: v7Guest.PeerID,
+	}); err != nil {
+		t.Fatalf("SetRoomTopology back to Star failed: %v", err)
+	}
+	if _, _, _, _, _, err := lobby.JoinOrResumeWithTopology(protocol.JoinRoomRequest{
+		RoomCode:                "mixed-legacy",
+		Role:                    protocol.RoleGuest,
+		PlayerName:              "DaveV6",
+		WGPubKey:                "k-dave",
+		SupportsDynamicTopology: false,
+	}); err == nil {
+		t.Fatalf("expected legacy guest joining migrated non-10.10.0.1 Hub room to be rejected")
+	}
+}
+
+func TestSyncVoiceHubResetsStaleHostReadyOnHubChange(t *testing.T) {
+	ch := &VoiceChannelState{
+		ChannelID:      "room-1",
+		VoiceHubPeerID: 101,
+		HostVoiceIP:    "10.10.0.1",
+		HostOnline:     true,
+		HostReady:      true,
+		HostVoicePort:  48100,
+		TopologyRev:    1,
+		DegradedPeers:  map[uint64]time.Time{202: time.Now()},
+		Members: map[uint64]*voiceMemberEntry{
+			101: {Member: protocol.VoiceMember{PeerID: 101, IsHost: true}},
+			202: {Member: protocol.VoiceMember{PeerID: 202, IsHost: false}},
+		},
+	}
+
+	hubChanged, rosterChanged := ch.syncVoiceHubLocked(2, 202, "10.10.0.2", true)
+	if !hubChanged || !rosterChanged {
+		t.Fatalf("expected hubChanged=true & rosterChanged=true, got %v/%v", hubChanged, rosterChanged)
+	}
+	if ch.HostReady || ch.HostVoicePort != 0 || len(ch.DegradedPeers) != 0 {
+		t.Fatalf("expected stale HostReady/Port/DegradedPeers cleared on hub change, got ready=%v port=%d degraded=%d",
+			ch.HostReady, ch.HostVoicePort, len(ch.DegradedPeers))
+	}
+	if ch.Members[101].Member.IsHost || !ch.Members[202].Member.IsHost {
+		t.Fatalf("expected IsHost updated to new hub 202, got 101=%v 202=%v",
+			ch.Members[101].Member.IsHost, ch.Members[202].Member.IsHost)
+	}
+}

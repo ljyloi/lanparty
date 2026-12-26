@@ -109,6 +109,13 @@ func (b *MagicBind) StartPunchWithPlan(ctx context.Context, plan PunchPlan) {
 			}
 		}
 
+		if !isSymmetric {
+			b.runStandardPunch(punchCtx, plan.PeerID, nil)
+			return
+		}
+
+		// Only throttle socket/packet-heavy symmetric NAT strategies on punchSem so
+		// lightweight 5-round standard punches in large Mesh rooms never miss StartAtMs.
 		if b.punchSem != nil {
 			select {
 			case b.punchSem <- struct{}{}:
@@ -116,11 +123,6 @@ func (b *MagicBind) StartPunchWithPlan(ctx context.Context, plan PunchPlan) {
 			case <-punchCtx.Done():
 				return
 			}
-		}
-
-		if !isSymmetric {
-			b.runStandardPunch(punchCtx, plan.PeerID, nil)
-			return
 		}
 
 		// Keep LAN and IPv6 candidates punching in parallel without perturbing our
@@ -165,7 +167,7 @@ func (b *MagicBind) runStandardPunch(ctx context.Context, peerID uint64, skipAdd
 	// Burst 5 rounds of simultaneous PunchPing packets (200ms apart)
 	// to pierce stateful IPv6 firewalls, LAN paths, and IPv4 cone NATs.
 	for round := 0; round < 5; round++ {
-		if skipAddr != nil && b.isPeerDirect(peerID) {
+		if (skipAddr != nil || round > 0) && b.isPeerDirect(peerID) {
 			return
 		}
 		b.sendPunchBurstFiltered(peerID, skipAddr)

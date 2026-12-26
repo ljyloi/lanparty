@@ -359,6 +359,8 @@ func startSessionWithOptions(configJSON string, cb Callback, customTUN tun.Devic
 			switch {
 			case ep.Code == "upgrade_required":
 				msg = "房间内存在旧版本客户端，需全员升级后才能切换拓扑或转让房主"
+			case ep.Code == "unsupported_type":
+				msg = "当前信令服务端版本较旧，不支持动态拓扑切换或房主转让（请升级服务端至 v0.7.0+）"
 			case strings.Contains(lowerMsg, "topology switch cooldown"):
 				msg = "拓扑切换过于频繁，请稍候再试"
 			case msg == "":

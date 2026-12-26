@@ -468,6 +468,7 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 
 	client.mu.RLock()
 	inRoomCode := client.roomCode
+	inRoomID := client.roomID
 	roomPeerID := client.peerID
 	roomVirtIP := client.virtIP
 	roomWGPubKey := client.wgPubKey
@@ -583,15 +584,26 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 	var roomTopoRev uint64
 	if !isLobby {
 		roomExists, roomID, roomTopoRev, roomHasPassword, roomTitle, roomMaxPlayers, roomVoiceHubPeerID, roomHostOnline, roomHostVirtIP = s.lobby.RoomVoiceHubState(req.ChannelID)
-		if sameGameRoom {
-			isHost = roomVoiceHubPeerID != 0 && roomPeerID == roomVoiceHubPeerID
-		}
-		if roomExists && roomID != 0 {
-			evictedOld, evictedOldVPSID = s.detachSupersededRoomVoiceLocked(req.ChannelID, roomID)
+		sameGameRoom = inRoomCode == req.ChannelID && roomPeerID != 0 && (roomID == 0 || inRoomID == 0 || inRoomID == roomID)
+		if roomExists && !sameGameRoom {
+			if roomHasPassword {
+				joinErr = ErrInvalidPassword
+			} else {
+				joinErr = ErrForbidden
+			}
+		} else {
+			if sameGameRoom {
+				isHost = roomVoiceHubPeerID != 0 && roomPeerID == roomVoiceHubPeerID
+			}
+			if roomExists && roomID != 0 {
+				evictedOld, evictedOldVPSID = s.detachSupersededRoomVoiceLocked(req.ChannelID, roomID)
+			}
 		}
 	}
 	ch, exists := s.voice.channels[req.ChannelID]
-	if !exists {
+	if joinErr != nil {
+		// Re-verified membership check failed under s.voice.mu (TOCTOU guard).
+	} else if !exists {
 		if isLobby {
 			if s.voice.customLobbyCountLocked() >= maxCustomLobbyVoiceChannels {
 				joinErr = ErrTooManyChannels
@@ -681,14 +693,7 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 				ch.RoomID = roomID
 			}
 			ch.HasPassword = roomHasPassword
-			ch.HostOnline = roomHostOnline
-			ch.VoiceHubPeerID = roomVoiceHubPeerID
-			if roomTopoRev > ch.TopologyRev {
-				ch.TopologyRev = roomTopoRev
-			}
-			if roomHostVirtIP != "" {
-				ch.HostVoiceIP = roomHostVirtIP
-			}
+			ch.syncVoiceHubLocked(roomTopoRev, roomVoiceHubPeerID, roomHostVirtIP, roomHostOnline)
 		}
 	}
 
@@ -1100,10 +1105,7 @@ func (s *Server) onVoiceSetPolicy(client *wsClient, env protocol.Envelope) {
 		evictedOld, evictedOldVPSID = s.detachSupersededRoomVoiceLocked(channelID, roomID)
 	}
 	ch := s.ensureRoomVoiceChannelLocked(channelID, roomID, roomTitle, hasPassword, maxPlayers, hostOnline, hostVirtIP)
-	ch.VoiceHubPeerID = voiceHubPeerID
-	if topoRev > ch.TopologyRev {
-		ch.TopologyRev = topoRev
-	}
+	ch.syncVoiceHubLocked(topoRev, voiceHubPeerID, hostVirtIP, hostOnline)
 	ch.ForceVPS = req.ForceVPS
 	ch.recomputeRouteLocked()
 	route = ch.routeSnapshotLocked(relayAddr)
@@ -1325,9 +1327,6 @@ func (s *Server) ensureRoomVoiceChannelLocked(roomCode string, roomID uint64, ti
 			ch.RoomID = roomID
 		}
 		ch.HasPassword = hasPassword
-		if hostVirtIP != "" {
-			ch.HostVoiceIP = hostVirtIP
-		}
 		return ch
 	}
 	if maxPlayers <= 0 {
@@ -1474,23 +1473,11 @@ func (s *Server) onRoomHostOnline(roomCode string, roomID, hostPeerID uint64, ho
 		if ch.RoomID == 0 && roomID != 0 {
 			ch.RoomID = roomID
 		}
-		ch.HostOnline = true
-		ch.VoiceHubPeerID = curHubPeerID
-		if curTopoRev > ch.TopologyRev {
-			ch.TopologyRev = curTopoRev
+		targetIP := curHubIP
+		if targetIP == "" {
+			targetIP = hostVirtIP
 		}
-		if curHubIP != "" {
-			ch.HostVoiceIP = curHubIP
-		} else if hostVirtIP != "" {
-			ch.HostVoiceIP = hostVirtIP
-		}
-		for _, e := range ch.Members {
-			wantHost := e.Member.PeerID == curHubPeerID
-			if e.Member.IsHost != wantHost {
-				e.Member.IsHost = wantHost
-				rosterChanged = true
-			}
-		}
+		_, rosterChanged = ch.syncVoiceHubLocked(curTopoRev, curHubPeerID, targetIP, true)
 		ch.recomputeRouteLocked()
 		route = ch.routeSnapshotLocked(relayAddr)
 		routeChanged = route != prevRoute
@@ -1528,6 +1515,41 @@ func (s *Server) onRoomHostOnline(roomCode string, roomID, hostPeerID uint64, ho
 	}
 }
 
+// syncVoiceHubLocked updates VoiceHubPeerID / HostVoiceIP / HostOnline / TopologyRev atomically
+// and resets stale HostSFU readiness (HostReady, HostVoicePort, DegradedPeers, IsHost) whenever
+// the Voice Hub changes or goes offline, preventing raced voice joins/policy updates from pinning
+// the previous Hub's HostVoicePort onto a new Hub IP.
+func (ch *VoiceChannelState) syncVoiceHubLocked(topoRev, hubPeerID uint64, hubIP string, hubOnline bool) (hubChanged, rosterChanged bool) {
+	if topoRev > 0 && topoRev < ch.TopologyRev {
+		return false, false
+	}
+	if topoRev > ch.TopologyRev {
+		ch.TopologyRev = topoRev
+	}
+	if hubIP == "" && hubPeerID == ch.VoiceHubPeerID {
+		hubIP = ch.HostVoiceIP
+	}
+	hubChanged = ch.VoiceHubPeerID != hubPeerID || (hubIP != "" && ch.HostVoiceIP != hubIP)
+	ch.VoiceHubPeerID = hubPeerID
+	if hubIP != "" || hubPeerID == 0 {
+		ch.HostVoiceIP = hubIP
+	}
+	ch.HostOnline = hubOnline
+	if hubChanged || !hubOnline {
+		ch.HostReady = false
+		ch.HostVoicePort = 0
+		clear(ch.DegradedPeers)
+	}
+	for _, e := range ch.Members {
+		wantHost := hubPeerID != 0 && e.Member.PeerID == hubPeerID
+		if e.Member.IsHost != wantHost {
+			e.Member.IsHost = wantHost
+			rosterChanged = true
+		}
+	}
+	return hubChanged, rosterChanged
+}
+
 // onRoomVoiceHubChanged migrates a room's voice HostSFU target whenever the room's
 // Star Hub changes, topology switches between Star and Mesh, or ownership transfers
 // in Mesh mode. Called BEFORE broadcasting MsgRoomTopologyUpdate and guarded by
@@ -1552,25 +1574,7 @@ func (s *Server) onRoomVoiceHubChanged(roomCode string, roomID, topoRev, newHubP
 		if topoRev == 0 || topoRev >= ch.TopologyRev {
 			hasChannel = true
 			prevRoute := ch.routeSnapshotLocked(relayAddr)
-			hubChanged := ch.VoiceHubPeerID != newHubPeerID || ch.HostVoiceIP != newHubIP
-			ch.VoiceHubPeerID = newHubPeerID
-			if topoRev > ch.TopologyRev {
-				ch.TopologyRev = topoRev
-			}
-			ch.HostVoiceIP = newHubIP
-			ch.HostOnline = newHubOnline
-			if hubChanged || !newHubOnline {
-				ch.HostReady = false
-				ch.HostVoicePort = 0
-				clear(ch.DegradedPeers)
-			}
-			for _, e := range ch.Members {
-				wantHost := newHubPeerID != 0 && e.Member.PeerID == newHubPeerID
-				if e.Member.IsHost != wantHost {
-					e.Member.IsHost = wantHost
-					rosterChanged = true
-				}
-			}
+			_, rosterChanged = ch.syncVoiceHubLocked(topoRev, newHubPeerID, newHubIP, newHubOnline)
 			ch.recomputeRouteLocked()
 			route = ch.routeSnapshotLocked(relayAddr)
 			routeChanged = route != prevRoute

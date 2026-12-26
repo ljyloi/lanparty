@@ -33,7 +33,7 @@ type Server struct {
 	voiceSurvivalGrace time.Duration
 	topoCooldown       time.Duration
 
-	topoMu         sync.Mutex
+	topoMu         sync.RWMutex
 	topoRateMu     sync.Mutex
 	lastTopoSwitch map[uint64]time.Time
 

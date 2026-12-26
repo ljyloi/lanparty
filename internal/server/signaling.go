@@ -310,7 +310,7 @@ func (h *signalingHub) unregisterPeers(roomCode string, roomID, leavingPeerID ui
 			continue
 		}
 		if cl, ok := h.clients[pid]; ok {
-			if roomClosed && pid != leavingPeerID {
+			if pid != leavingPeerID {
 				others = append(others, cl)
 			}
 			if h.hosts[roomCode] == cl && (roomID == 0 || h.hostRoomIDs[roomCode] == roomID) {
@@ -347,7 +347,7 @@ func (h *signalingHub) unregisterPeers(roomCode string, roomID, leavingPeerID ui
 			delete(h.hostTopologyRev, roomCode)
 		}
 	}
-	return host, nil
+	return host, others
 }
 
 func (h *signalingHub) setHost(roomCode string, roomID, topoRev, ownerPeerID uint64, c *wsClient) {
@@ -607,6 +607,19 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 	// Clean up any previous room membership on this same connection first.
 	s.cleanupClient(client, true)
 
+	// Serialize join/peer_sync/hub registration against concurrent topology transitions
+	// (which hold s.topoMu.Lock()) so stale AllowedIPs or old-neighbor PeerSync frames
+	// can never overtake MsgRoomTopologyUpdate.
+	topoRLocked := true
+	s.topoMu.RLock()
+	unlockTopo := func() {
+		if topoRLocked {
+			topoRLocked = false
+			s.topoMu.RUnlock()
+		}
+	}
+	defer unlockTopo()
+
 	member, peers, topoSnap, roster, resumed, err := s.lobby.JoinOrResumeWithTopology(req)
 	if err != nil {
 		client.sendError(errorCodeFor(err), err.Error())
@@ -692,6 +705,7 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 	joinedFrame, marshalErr := protocol.MarshalEnvelope(protocol.MsgRoomJoined, resp)
 	if marshalErr != nil {
 		log.Printf("[signaling] failed to marshal room_joined: %v", marshalErr)
+		unlockTopo()
 		s.cleanupClient(client, !resumed)
 		return
 	}
@@ -754,6 +768,7 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 
 	if sendErr != nil {
 		log.Printf("[signaling] failed to send room_joined: %v", sendErr)
+		unlockTopo()
 		s.cleanupClient(client, !resumed)
 		return
 	}
@@ -784,6 +799,16 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 				Peers:       PeerInfosForMember(curSnap, member.PeerID, subnetCIDR, relayAddr),
 			})
 			topoSnap = curSnap
+			refreshed := make([]*Member, 0, len(curSnap.Members))
+			for _, m := range curSnap.Members {
+				if m.PeerID == member.PeerID {
+					continue
+				}
+				if curSnap.Mode == protocol.TopologyMesh || curSnap.HubPeerID == member.PeerID || m.PeerID == curSnap.HubPeerID {
+					refreshed = append(refreshed, m)
+				}
+			}
+			peers = refreshed
 		} else if curSnap.Mode == protocol.TopologyMesh || (curSnap.Mode == protocol.TopologyStar && curSnap.HubPeerID == member.PeerID) {
 			knownPeers := make(map[uint64]bool, len(peerInfos))
 			for _, p := range peerInfos {
@@ -1060,6 +1085,7 @@ func (s *Server) cleanupClient(client *wsClient, immediate bool) {
 	peerID := client.peerID
 	virtIP := client.virtIP
 	wgPubKey := client.wgPubKey
+	voiceChan := client.voiceChannelID
 	client.roomCode = ""
 	client.roomID = 0
 	client.connID = 0
@@ -1072,6 +1098,13 @@ func (s *Server) cleanupClient(client *wsClient, immediate bool) {
 
 	if roomCode == "" || peerID == 0 {
 		return
+	}
+
+	// When explicitly leaving a room (MsgLeaveRoom or switching rooms), detach the leaving
+	// client from that room's voice channel so a departed peer with no WireGuard tunnel cannot
+	// poison HostSFU degraded state or retain KeyCoordinator on a surviving dynamic-topology room.
+	if immediate && voiceChan == roomCode {
+		s.leaveVoiceClientWithOptions(client, true, true)
 	}
 
 	if immediate || s.cfg.ReconnectGrace <= 0 {
@@ -1144,7 +1177,9 @@ func (s *Server) finalizeLeave(roomCode string, roomID, connID, peerID uint64, v
 			s.topoRateMu.Unlock()
 		}
 	} else {
-		s.relay.UnregisterSessionInRoom(peerID, roomID)
+		for _, pid := range res.EvictedPeerIDs {
+			s.relay.UnregisterSessionInRoom(pid, roomID)
+		}
 	}
 
 	_, others := s.hub.unregisterPeers(roomCode, roomID, peerID, res.EvictedPeerIDs, res.RoomClosed)
@@ -1179,11 +1214,40 @@ func (s *Server) finalizeLeave(roomCode string, roomID, connID, peerID uint64, v
 		return
 	}
 
-	if shelfEvt, changed := s.lobby.RemoveShelfItemsByOwner(roomCode, peerID); changed {
-		s.broadcastShelfSync(roomCode, roomID, shelfEvt)
+	// Notify any legacy v0.6.x clients that were evicted because the room migrated Hub/Owner
+	// without them, so they close cleanly instead of lingering as blackholed 0-peer tunnels.
+	if len(others) > 0 {
+		closedEvt := leftEvt
+		closedEvt.RoomClosed = true
+		for _, cl := range others {
+			cl.mu.Lock()
+			evictVoice := cl.voiceChannelID == roomCode
+			if cl.roomCode == roomCode && (roomID == 0 || cl.roomID == roomID) {
+				cl.roomCode = ""
+				cl.roomID = 0
+				cl.connID = 0
+				cl.peerID = 0
+				cl.role = ""
+				cl.virtIP = ""
+				cl.wgPubKey = ""
+				cl.relayToken = 0
+			}
+			cl.mu.Unlock()
+			if evictVoice {
+				s.leaveVoiceClientWithOptions(cl, true, true)
+			}
+			cl.sendError(errorCodeFor(ErrUpgradeRequired), "room migrated to dynamic topology; please upgrade client")
+			_ = cl.send(protocol.MsgPeerLeft, closedEvt)
+		}
 	}
-	if streamEvt, changed := s.lobby.HandleStreamPeerUnavailable(roomCode, peerID, true); changed {
-		s.broadcastStreamSync(roomCode, roomID, streamEvt)
+
+	for _, evictedID := range res.EvictedPeerIDs {
+		if shelfEvt, changed := s.lobby.RemoveShelfItemsByOwner(roomCode, evictedID); changed {
+			s.broadcastShelfSync(roomCode, roomID, shelfEvt)
+		}
+		if streamEvt, changed := s.lobby.HandleStreamPeerUnavailable(roomCode, evictedID, true); changed {
+			s.broadcastStreamSync(roomCode, roomID, streamEvt)
+		}
 	}
 
 	// Notify peers that held a WireGuard edge to the leaving peer using the atomic pre-leave mode/hub.
@@ -1346,6 +1410,9 @@ func (s *Server) onEndpointsUpdate(client *wsClient, env protocol.Envelope) {
 	if roomCode == "" || peerID == 0 || tooSoon {
 		return
 	}
+
+	s.topoMu.RLock()
+	defer s.topoMu.RUnlock()
 
 	member, peers, topoMode, hubPeerID, ok := s.lobby.UpdateEndpointsWithTopology(roomCode, roomID, peerID, req.Endpoints)
 	if !ok {
