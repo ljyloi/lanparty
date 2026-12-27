@@ -70,6 +70,10 @@ object VpnStateStore {
     }
 
     fun updateStreamState(next: StreamStateUi) {
+        val prev = _streamState.value
+        if (prev.streamId.isNotBlank() && next.streamId.isNotBlank() && prev.streamId != next.streamId) {
+            streamPlayer.resetForNewStream()
+        }
         if (next.width > 0 && next.height > 0) {
             streamPlayer.updateExpectedDimensions(next.width, next.height)
         }
@@ -94,7 +98,12 @@ object VpnStateStore {
         if (uiVisible) {
             streamPlayer.setPlaybackActive(true)
         }
-        sess.watchStream()
+        try {
+            sess.watchStream()
+        } catch (e: Throwable) {
+            streamPlayer.stopPlayback()
+            throw e
+        }
     }
 
     fun leaveStream() {

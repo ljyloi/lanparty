@@ -9,7 +9,7 @@ import (
 
 const (
 	defaultPacerInterval = 2 * time.Millisecond
-	defaultMaxQueueDepth = 640
+	defaultMaxQueueDepth = 1024
 	defaultCacheTTL      = 250 * time.Millisecond
 	defaultCacheSize     = 1024
 )
@@ -49,6 +49,7 @@ type InterleavedPacer struct {
 	burstMaxByte int
 	tokens       float64
 	children     []*childQueue
+	hasChildren  atomic.Bool
 	rrCursor     int
 
 	stopCh  chan struct{}
@@ -73,7 +74,7 @@ func NewInterleavedPacer(sendFn PacketSender, interval time.Duration, initialKbp
 		interval:     interval,
 		maxQueue:     defaultMaxQueueDepth,
 		targetKbps:   initialKbps,
-		burstMaxByte: 6 * MaxPacketSize,
+		burstMaxByte: 10 * MaxPacketSize,
 	}
 	return p
 }
@@ -114,6 +115,9 @@ func (p *InterleavedPacer) SetChildren(children []PacerChild) {
 			continue
 		}
 		if prev, ok := oldByID[ch.PeerID]; ok {
+			// Preserve active slow-viewer isolation state across topology refreshes.
+			ch.KeyframeOnly = prev.child.KeyframeOnly
+			ch.Paused = prev.child.Paused
 			prev.child = ch
 			next = append(next, prev)
 		} else {
@@ -121,9 +125,15 @@ func (p *InterleavedPacer) SetChildren(children []PacerChild) {
 		}
 	}
 	p.children = next
+	p.hasChildren.Store(len(next) > 0)
 	if p.rrCursor >= len(p.children) {
 		p.rrCursor = 0
 	}
+}
+
+// HasChildren reports whether at least one downstream child is currently attached.
+func (p *InterleavedPacer) HasChildren() bool {
+	return p.hasChildren.Load()
 }
 
 // SetChildIsolation updates per-child slow-viewer isolation state (KeyframeOnly / Paused).
@@ -148,15 +158,21 @@ func (p *InterleavedPacer) EnqueueAll(data []byte, isKeyframe bool) {
 	if len(data) == 0 {
 		return
 	}
-	pktCopy := append([]byte(nil), data...)
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if len(p.children) == 0 {
+		return
+	}
+	var pktCopy []byte
 	for _, cq := range p.children {
 		if cq.child.Paused {
 			continue
 		}
 		if cq.child.KeyframeOnly && !isKeyframe {
 			continue
+		}
+		if pktCopy == nil {
+			pktCopy = append([]byte(nil), data...)
 		}
 		p.pushLocked(cq, queuedPacket{data: pktCopy, isKeyframe: isKeyframe})
 	}
@@ -294,8 +310,8 @@ func (p *InterleavedPacer) flushWithElapsed(dt time.Duration) int {
 	if fanout < 1 {
 		fanout = 1
 	}
-	// Total bytes per tick across non-paused children (1.25x video headroom + explicit audio/control overhead).
-	perLinkKbps := float64(p.targetKbps)*1.25 + float64(p.overheadKbps)
+	// Total bytes per tick across non-paused children (1.50x video headroom for IDR bursts + explicit audio overhead).
+	perLinkKbps := float64(p.targetKbps)*1.50 + float64(p.overheadKbps)
 	totalBps := perLinkKbps * 1000.0 * float64(fanout)
 	bytesPerTick := (totalBps / 8.0) * dt.Seconds()
 	p.tokens += bytesPerTick
@@ -322,7 +338,11 @@ func (p *InterleavedPacer) flushWithElapsed(dt time.Duration) int {
 				continue
 			}
 			pkt := cq.items[0]
+			cq.items[0] = queuedPacket{}
 			cq.items = cq.items[1:]
+			if len(cq.items) == 0 {
+				cq.items = cq.items[:0]
+			}
 			p.tokens -= float64(len(pkt.data))
 			ops = append(ops, sendOp{
 				peerID: cq.child.PeerID,

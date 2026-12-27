@@ -345,14 +345,16 @@ type winFrameCapturer struct {
 	monH   int
 
 	// DXGI Output Duplication state (monitor mode).
-	dxgiOK        bool
-	d3dDevice     uintptr
-	d3dCtx        uintptr
-	dupl          uintptr
-	stagingTex    uintptr
-	stagingW      int
-	stagingH      int
-	lastDXGIRetry time.Time
+	dxgiOK         bool
+	d3dDevice      uintptr
+	d3dCtx         uintptr
+	dupl           uintptr
+	stagingTex     uintptr
+	stagingW       int
+	stagingH       int
+	stagingFmt     uint32
+	lastDXGIRetry  time.Time
+	dxgiRetryDelay time.Duration
 
 	// GDI DIB fallback / PrintWindow state.
 	memDC  uintptr
@@ -569,9 +571,19 @@ func (c *winFrameCapturer) releaseDIB() {
 // If the desktop hasn't changed since the previous DXGI frame, returns the last captured frame
 // cleanly so constant-framerate encoding stays smooth without stalling.
 func (c *winFrameCapturer) CaptureBGRA() (bgra []byte, width, height, stride int, err error) {
-	if c.kind == "monitor" && !c.dxgiOK && (c.lastDXGIRetry.IsZero() || time.Since(c.lastDXGIRetry) >= 2*time.Second) {
-		c.lastDXGIRetry = time.Now()
-		_ = c.initDXGI()
+	if c.kind == "monitor" && !c.dxgiOK {
+		delay := c.dxgiRetryDelay
+		if delay <= 0 {
+			delay = 2 * time.Second
+		}
+		if c.lastDXGIRetry.IsZero() || time.Since(c.lastDXGIRetry) >= delay {
+			c.lastDXGIRetry = time.Now()
+			if c.initDXGI() == nil {
+				c.dxgiRetryDelay = 2 * time.Second
+			} else if c.dxgiRetryDelay < 10*time.Second {
+				c.dxgiRetryDelay = delay * 2
+			}
+		}
 	}
 	if c.kind == "monitor" && c.dxgiOK {
 		b, w, h, s, dxErr := c.captureDXGI()
@@ -579,14 +591,15 @@ func (c *winFrameCapturer) CaptureBGRA() (bgra []byte, width, height, stride int
 			if len(b) > 0 {
 				return b, w, h, s, nil
 			}
-			// Initial DXGI_ERROR_WAIT_TIMEOUT on a static desktop before first DWM update:
+			// Initial DXGI_ERROR_WAIT_TIMEOUT or cursor-only update before first DWM present:
 			// seed one frame via GDI BitBlt without tearing down healthy DXGI duplication.
 			return c.captureMonitorGDI()
 		}
 		// If DXGI lost access (UAC, fullscreen/MPO video switch, RDP), tear down and fall back to BitBlt
-		// temporarily, then retry DXGI automatically after 2 seconds.
+		// temporarily, then retry DXGI automatically after backoff.
 		c.releaseDXGI()
 		c.lastDXGIRetry = time.Now()
+		c.dxgiRetryDelay = 2 * time.Second
 	}
 	if c.kind == "window" {
 		return c.captureWindowGDI()
@@ -612,6 +625,15 @@ func (c *winFrameCapturer) captureDXGI() ([]byte, int, int, int, error) {
 		comVtblCall(c.dupl, 14) // IDXGIOutputDuplication::ReleaseFrame
 	}()
 
+	// Cursor-only metadata update (no new desktop image): reuse last captured frame cleanly
+	// instead of reading back an unchanged or uninitialized texture.
+	if frameInfo.LastPresentTime == 0 && frameInfo.AccumulatedFrames == 0 {
+		if len(c.lastBGRA) > 0 {
+			return c.lastBGRA, c.lastW, c.lastH, c.lastStride, nil
+		}
+		return nil, 0, 0, 0, nil
+	}
+
 	srcTex, err := comQueryInterface(res, &iidID3D11Texture2D)
 	if err != nil {
 		return nil, 0, 0, 0, err
@@ -624,8 +646,12 @@ func (c *winFrameCapturer) captureDXGI() ([]byte, int, int, int, error) {
 	if w <= 0 || h <= 0 {
 		return nil, 0, 0, 0, errors.New("empty DXGI frame dimensions")
 	}
+	// Only copy 8-bit BGRA/BGRX textures directly; HDR (FP16/10-bit) falls back to SDR GDI capture cleanly.
+	if desc.Format != 87 && desc.Format != 88 {
+		return nil, 0, 0, 0, fmt.Errorf("unsupported DXGI surface format %d (HDR fallback)", desc.Format)
+	}
 
-	if c.stagingTex == 0 || c.stagingW != w || c.stagingH != h {
+	if c.stagingTex == 0 || c.stagingW != w || c.stagingH != h || c.stagingFmt != desc.Format {
 		comRelease(c.stagingTex)
 		c.stagingTex = 0
 		stageDesc := desc
@@ -641,6 +667,7 @@ func (c *winFrameCapturer) captureDXGI() ([]byte, int, int, int, error) {
 		c.stagingTex = st
 		c.stagingW = w
 		c.stagingH = h
+		c.stagingFmt = desc.Format
 	}
 
 	// ID3D11DeviceContext::CopyResource (vtable 47) + Map (14) + Unmap (15).
@@ -654,7 +681,11 @@ func (c *winFrameCapturer) captureDXGI() ([]byte, int, int, int, error) {
 	defer comVtblCall(c.d3dCtx, 15, c.stagingTex, 0)
 
 	pitch := int(mapped.RowPitch)
-	needed := h * w * 4
+	rowBytes := w * 4
+	if pitch < rowBytes {
+		return nil, 0, 0, 0, fmt.Errorf("DXGI row pitch %d < %d", pitch, rowBytes)
+	}
+	needed := h * rowBytes
 	if cap(c.lastBGRA) < needed {
 		c.lastBGRA = make([]byte, needed)
 	} else {
@@ -662,7 +693,6 @@ func (c *winFrameCapturer) captureDXGI() ([]byte, int, int, int, error) {
 	}
 
 	srcBytes := unsafe.Slice((*byte)(cPtr(mapped.PData)), h*pitch)
-	rowBytes := w * 4
 	for y := 0; y < h; y++ {
 		copy(c.lastBGRA[y*rowBytes:(y+1)*rowBytes], srcBytes[y*pitch:y*pitch+rowBytes])
 	}
@@ -673,6 +703,12 @@ func (c *winFrameCapturer) captureDXGI() ([]byte, int, int, int, error) {
 }
 
 func (c *winFrameCapturer) captureWindowGDI() ([]byte, int, int, int, error) {
+	if iconic, _, _ := procIsIconic.Call(c.hwnd); iconic != 0 {
+		if len(c.lastBGRA) > 0 {
+			return c.lastBGRA, c.lastW, c.lastH, c.lastStride, nil
+		}
+		return nil, 0, 0, 0, errors.New("target window minimized")
+	}
 	var rc winRect
 	r, _, _ := procGetWindowRect.Call(c.hwnd, uintptr(unsafe.Pointer(&rc)))
 	if r == 0 {
@@ -691,11 +727,18 @@ func (c *winFrameCapturer) captureWindowGDI() ([]byte, int, int, int, error) {
 	}
 	ok, _, _ := procPrintWindow.Call(c.hwnd, c.memDC, pwRenderFullContent)
 	if ok == 0 {
-		// Fallback to direct BitBlt from window DC.
+		// Fallback to direct BitBlt from window DC; never overwrite last valid frame with blank DIB on failure.
 		srcDC, _, _ := procGetDC.Call(c.hwnd)
+		var bltOK uintptr
 		if srcDC != 0 {
-			_, _, _ = procBitBlt.Call(c.memDC, 0, 0, uintptr(w), uintptr(h), srcDC, 0, 0, srccopy)
+			bltOK, _, _ = procBitBlt.Call(c.memDC, 0, 0, uintptr(w), uintptr(h), srcDC, 0, 0, srccopy)
 			_, _, _ = procReleaseDC.Call(c.hwnd, srcDC)
+		}
+		if bltOK == 0 {
+			if len(c.lastBGRA) > 0 {
+				return c.lastBGRA, c.lastW, c.lastH, c.lastStride, nil
+			}
+			return nil, 0, 0, 0, errors.New("window capture failed")
 		}
 	}
 	return c.copyFromDIB(w, h), w, h, w * 4, nil

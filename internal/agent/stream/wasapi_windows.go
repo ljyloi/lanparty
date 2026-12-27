@@ -339,6 +339,33 @@ func (s *winWASAPISource) loop(ctx context.Context, onFrame func(AudioFrame)) {
 		defer procCoUninitialize.Call()
 	}
 
+	codec := NewStereoADPCMCodec()
+	startTime := time.Now()
+
+	// Reconnect loop: transparently recovers when USB/Bluetooth headphones are plugged/unplugged,
+	// default playback device changes, or Windows Audio service restarts (AUDCLNT_E_DEVICE_INVALIDATED).
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		if !s.runCaptureSession(ctx, codec, startTime, onFrame) {
+			return
+		}
+		timer := time.NewTimer(300 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+// runCaptureSession opens one WASAPI loopback session and captures until ctx is canceled (returns false)
+// or the audio device is invalidated / fails (returns true so the caller can re-bind cleanly).
+func (s *winWASAPISource) runCaptureSession(ctx context.Context, codec *StereoADPCMCodec, startTime time.Time, onFrame func(AudioFrame)) bool {
 	var (
 		client       uintptr
 		processMode  bool
@@ -357,7 +384,7 @@ func (s *winWASAPISource) loop(ctx context.Context, onFrame func(AudioFrame)) {
 	if client == 0 {
 		c, err := activateDefaultRenderLoopbackAudioClient()
 		if err != nil {
-			return
+			return true
 		}
 		client = c
 	}
@@ -367,8 +394,7 @@ func (s *winWASAPISource) loop(ctx context.Context, onFrame func(AudioFrame)) {
 		}
 	}()
 
-	if processMode {
-		// Process loopback does NOT support GetMixFormat; pass an explicit 48 kHz stereo float32 format.
+	init48kFloat := func(c uintptr) bool {
 		wfx := waveFormatEx{
 			WFormatTag:      waveFormatIEEEFloat,
 			NChannels:       StreamAudioChannels,
@@ -379,77 +405,87 @@ func (s *winWASAPISource) loop(ctx context.Context, onFrame func(AudioFrame)) {
 			CbSize:          0,
 		}
 		flags := uintptr(audclntStreamflagsLoopback | audclntStreamflagsAutoConvert | audclntStreamflagsSrcDefault)
-		// IAudioClient::Initialize = slot 3 (buffer = 40 ms = 400000 * 100ns)
-		hr := comVtblCall(client, 3, audclntSharemodeShared, flags, 400000, 0, uintptr(unsafe.Pointer(&wfx)), 0)
+		hr := comVtblCall(c, 3, audclntSharemodeShared, flags, 400000, 0, uintptr(unsafe.Pointer(&wfx)), 0)
 		runtime.KeepAlive(wfx)
-		if int32(hr) < 0 {
-			// Fallback to default render loopback if Process Loopback initialization fails on older Win10 builds.
+		return int32(hr) >= 0
+	}
+
+	initialized := false
+	if processMode {
+		if init48kFloat(client) {
+			initialized = true
+		} else {
+			// Fallback to default render loopback if Process Loopback fails on older Win10 builds.
 			comRelease(client)
 			client = 0
 			c, err := activateDefaultRenderLoopbackAudioClient()
 			if err != nil {
-				return
+				return true
 			}
 			client = c
 			processMode = false
 		}
 	}
 
-	if !processMode {
-		var mixPtr uintptr
-		// IAudioClient::GetMixFormat = slot 8
-		if hr := comVtblCall(client, 8, uintptr(unsafe.Pointer(&mixPtr))); int32(hr) < 0 || mixPtr == 0 {
-			return
-		}
-		wfx := (*waveFormatEx)(cPtr(mixPtr))
-		srcRate = int(wfx.NSamplesPerSec)
-		srcChannels = int(wfx.NChannels)
-		bytesPerSamp = int(wfx.WBitsPerSample) / 8
-		if wfx.WFormatTag == waveFormatIEEEFloat {
-			isFloat32 = true
-		} else if wfx.WFormatTag == waveFormatExtensible && wfx.CbSize >= 22 {
-			subFmt := *(*windows.GUID)(unsafe.Add(cPtr(mixPtr), waveFormatExtensibleSubFormatOffset))
-			isFloat32 = (subFmt == ksSubtypeIEEEFloat)
+	if !processMode && !initialized {
+		// Prefer OS-managed 48 kHz stereo float32 conversion (AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM) so
+		// 44.1/96 kHz endpoints, 24/32-bit int PCM, and 5.1/7.1 headsets are resampled & downmixed cleanly.
+		if init48kFloat(client) {
+			initialized = true
 		} else {
-			isFloat32 = false
-		}
-		if srcRate <= 0 || srcChannels <= 0 || srcChannels > 8 {
-			_, _, _ = procCoTaskMemFree.Call(mixPtr)
-			return
-		}
+			var mixPtr uintptr
+			// IAudioClient::GetMixFormat = slot 8
+			if hr := comVtblCall(client, 8, uintptr(unsafe.Pointer(&mixPtr))); int32(hr) < 0 || mixPtr == 0 {
+				return true
+			}
+			wfx := (*waveFormatEx)(cPtr(mixPtr))
+			srcRate = int(wfx.NSamplesPerSec)
+			srcChannels = int(wfx.NChannels)
+			bytesPerSamp = int(wfx.WBitsPerSample) / 8
+			if wfx.WFormatTag == waveFormatIEEEFloat {
+				isFloat32 = true
+			} else if wfx.WFormatTag == waveFormatExtensible && wfx.CbSize >= 22 {
+				subFmt := *(*windows.GUID)(unsafe.Add(cPtr(mixPtr), waveFormatExtensibleSubFormatOffset))
+				isFloat32 = (subFmt == ksSubtypeIEEEFloat)
+			} else {
+				isFloat32 = false
+			}
+			if srcRate <= 0 || srcChannels <= 0 || srcChannels > 8 {
+				_, _, _ = procCoTaskMemFree.Call(mixPtr)
+				return true
+			}
 
-		// IAudioClient::Initialize = slot 3
-		hr := comVtblCall(client, 3, audclntSharemodeShared, audclntStreamflagsLoopback, 400000, 0, mixPtr, 0)
-		_, _, _ = procCoTaskMemFree.Call(mixPtr)
-		if int32(hr) < 0 {
-			return
+			// IAudioClient::Initialize = slot 3
+			hr := comVtblCall(client, 3, audclntSharemodeShared, audclntStreamflagsLoopback, 400000, 0, mixPtr, 0)
+			_, _, _ = procCoTaskMemFree.Call(mixPtr)
+			if int32(hr) < 0 {
+				return true
+			}
 		}
 	}
 
 	var capClient uintptr
 	// IAudioClient::GetService = slot 14
 	if hr := comVtblCall(client, 14, uintptr(unsafe.Pointer(&iidIAudioCaptureClient)), uintptr(unsafe.Pointer(&capClient))); int32(hr) < 0 || capClient == 0 {
-		return
+		return true
 	}
 	defer comRelease(capClient)
 
 	// IAudioClient::Start = slot 10
 	if hr := comVtblCall(client, 10); int32(hr) < 0 {
-		return
+		return true
 	}
 	defer comVtblCall(client, 11) // Stop
 
-	codec := NewStereoADPCMCodec()
 	frameSamples := StreamAudioFrameSamplesPerCh * StreamAudioChannels // 1920 int16 per 20 ms
 	pcmBuf := make([]int16, 0, frameSamples*4)
-	startTime := time.Now()
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return false
 		case <-ticker.C:
 		}
 
@@ -457,7 +493,11 @@ func (s *winWASAPISource) loop(ctx context.Context, onFrame func(AudioFrame)) {
 			var packetFrames uint32
 			// IAudioCaptureClient::GetNextPacketSize = slot 5
 			hrSize := comVtblCall(capClient, 5, uintptr(unsafe.Pointer(&packetFrames)))
-			if int32(hrSize) < 0 || packetFrames == 0 {
+			if int32(hrSize) < 0 {
+				// Device invalidated / disconnected — tear down and re-bind cleanly.
+				return true
+			}
+			if packetFrames == 0 {
 				break
 			}
 
@@ -466,12 +506,14 @@ func (s *winWASAPISource) loop(ctx context.Context, onFrame func(AudioFrame)) {
 			var flags uint32
 			// IAudioCaptureClient::GetBuffer = slot 3
 			hrBuf := comVtblCall(capClient, 3, uintptr(unsafe.Pointer(&dataPtr)), uintptr(unsafe.Pointer(&numFrames)), uintptr(unsafe.Pointer(&flags)), 0, 0)
-			if uint32(hrBuf) == audclntSBufferEmpty || int32(hrBuf) < 0 {
+			if uint32(hrBuf) == audclntSBufferEmpty {
 				break
+			}
+			if int32(hrBuf) < 0 {
+				return true
 			}
 			if numFrames > 0 {
 				if (flags&audclntBufferflagsSilent) != 0 || dataPtr == 0 {
-					// Emit silence at 48 kHz stereo proportionally so audio timeline stays smooth.
 					outFrames := int(int64(numFrames) * StreamAudioSampleRate / int64(maxInt(srcRate, 1)))
 					for i := 0; i < outFrames*2; i++ {
 						pcmBuf = append(pcmBuf, 0)
@@ -484,6 +526,13 @@ func (s *winWASAPISource) loop(ctx context.Context, onFrame func(AudioFrame)) {
 					floats := make([]float32, len(raw16))
 					for i, v := range raw16 {
 						floats[i] = float32(v) / 32768.0
+					}
+					pcmBuf = append(pcmBuf, ResampleFloat32ToStereo48kPCM16(floats, srcRate, srcChannels)...)
+				} else if !isFloat32 && bytesPerSamp == 4 {
+					raw32 := unsafe.Slice((*int32)(cPtr(dataPtr)), int(numFrames)*srcChannels)
+					floats := make([]float32, len(raw32))
+					for i, v := range raw32 {
+						floats[i] = float32(v) / 2147483648.0
 					}
 					pcmBuf = append(pcmBuf, ResampleFloat32ToStereo48kPCM16(floats, srcRate, srcChannels)...)
 				}

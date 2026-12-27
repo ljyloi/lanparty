@@ -19,10 +19,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -31,11 +33,13 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -123,6 +127,7 @@ import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         setContent {
             LanPartyTheme {
@@ -226,6 +231,7 @@ private fun LanPartyScreen() {
     val syntheticFrame by VpnStateStore.streamPlayer.syntheticFrame.collectAsState()
     val decodeStatus by VpnStateStore.streamPlayer.decodeStatus.collectAsState()
     val streamMuted by VpnStateStore.streamPlayer.muted.collectAsState()
+    val streamAspectRatio by VpnStateStore.streamPlayer.videoAspectRatio.collectAsState()
     val decoderSummary = remember { VpnStateStore.decoderCaps.summary }
 
     var config by remember { mutableStateOf(loadSavedConfig(context)) }
@@ -243,9 +249,13 @@ private fun LanPartyScreen() {
     val isWatchingStream = vpnState.running &&
         vpnState.virtualIp.isNotBlank() &&
         (streamState.mode == "watching" || streamState.mode == "relaying")
+    val canRetainFullscreen = vpnState.running &&
+        vpnState.virtualIp.isNotBlank() &&
+        streamState.roomActive &&
+        (isWatchingStream || streamState.pausedByBackground)
 
-    LaunchedEffect(isWatchingStream) {
-        if (!isWatchingStream && streamFullscreen) {
+    LaunchedEffect(canRetainFullscreen) {
+        if (!canRetainFullscreen && streamFullscreen) {
             streamFullscreen = false
         }
     }
@@ -423,11 +433,12 @@ private fun LanPartyScreen() {
         }
     }
 
-    if (streamFullscreen && isWatchingStream) {
+    if (streamFullscreen && canRetainFullscreen) {
         FullscreenStreamOverlay(
             stream = streamState,
             syntheticFrame = syntheticFrame,
             decodeStatus = decodeStatus,
+            aspectRatio = streamAspectRatio,
             muted = streamMuted,
             busy = streamBusy,
             onToggleMute = {
@@ -447,6 +458,7 @@ private fun LanPartyScreen() {
         modifier = Modifier
             .fillMaxSize()
             .background(BgCanvas)
+            .safeDrawingPadding()
             .padding(horizontal = 16.dp, vertical = 14.dp),
     ) {
         HeaderBar(state = vpnState, version = coreVersion)
@@ -509,6 +521,7 @@ private fun LanPartyScreen() {
                                 syntheticFrame = syntheticFrame,
                                 decodeStatus = decodeStatus,
                                 decoderSummary = decoderSummary,
+                                aspectRatio = streamAspectRatio,
                                 muted = streamMuted,
                                 busy = streamBusy,
                                 onWatch = { watchRoomStream() },
@@ -554,6 +567,7 @@ private fun LanPartyScreen() {
                             syntheticFrame = syntheticFrame,
                             decodeStatus = decodeStatus,
                             decoderSummary = decoderSummary,
+                            aspectRatio = streamAspectRatio,
                             muted = streamMuted,
                             busy = streamBusy,
                             onWatch = { watchRoomStream() },
@@ -1306,6 +1320,7 @@ private fun FullscreenStreamOverlay(
     stream: StreamStateUi,
     syntheticFrame: SyntheticFrameUi?,
     decodeStatus: String,
+    aspectRatio: Float,
     muted: Boolean,
     busy: Boolean,
     onToggleMute: () -> Unit,
@@ -1315,10 +1330,11 @@ private fun FullscreenStreamOverlay(
     val context = LocalContext.current
     val view = LocalView.current
     var showControls by remember { mutableStateOf(true) }
+    var controlsTouchSeq by remember { mutableStateOf(0) }
 
     BackHandler(onBack = onExitFullscreen)
 
-    LaunchedEffect(showControls) {
+    LaunchedEffect(showControls, controlsTouchSeq) {
         if (showControls) {
             delay(4000L)
             showControls = false
@@ -1329,9 +1345,19 @@ private fun FullscreenStreamOverlay(
         val activity = context.findActivity()
         val window = activity?.window
         val prevOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        val prevCutoutMode = if (window != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes.layoutInDisplayCutoutMode
+        } else {
+            0
+        }
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         if (window != null) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val attrs = window.attributes
+                attrs.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                window.attributes = attrs
+            }
             val controller = WindowCompat.getInsetsController(window, view)
             controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
@@ -1339,27 +1365,32 @@ private fun FullscreenStreamOverlay(
         onDispose {
             if (window != null) {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val attrs = window.attributes
+                    attrs.layoutInDisplayCutoutMode = prevCutoutMode
+                    window.attributes = attrs
+                }
                 WindowCompat.getInsetsController(window, view).show(WindowInsetsCompat.Type.systemBars())
             }
             activity?.requestedOrientation = prevOrientation
         }
     }
 
-    val aspect = if (stream.width > 0 && stream.height > 0) {
-        (stream.width.toFloat() / stream.height.toFloat()).coerceIn(0.5f, 3.0f)
-    } else {
-        16f / 9f
-    }
+    val aspect = aspectRatio.coerceIn(0.5f, 3.0f)
     val isSynthetic = stream.codec.equals("synthetic", ignoreCase = true) || syntheticFrame != null
     val codecText = stream.codec.ifBlank { "h264" }.uppercase(Locale.US)
     val recvMbps = String.format(Locale.US, "%.1f", stream.recvKbps / 1000.0)
     val lossStr = String.format(Locale.US, "%.1f", stream.lossPercent)
+    val tapInteraction = remember { MutableInteractionSource() }
 
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .clickable { showControls = !showControls },
+            .clickable(
+                interactionSource = tapInteraction,
+                indication = null,
+            ) { showControls = !showControls },
         contentAlignment = Alignment.Center,
     ) {
         val screenRatio = if (maxHeight.value > 0f) maxWidth.value / maxHeight.value else 16f / 9f
@@ -1406,12 +1437,32 @@ private fun FullscreenStreamOverlay(
             }
         }
 
+        if (stream.relayBlocked && stream.relayBlockedReason.isNotBlank()) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 24.dp),
+                shape = RoundedCornerShape(10.dp),
+                color = Color.Black.copy(alpha = 0.85f),
+                border = BorderStroke(1.dp, AccentRose.copy(alpha = 0.7f)),
+            ) {
+                Text(
+                    text = stream.relayBlockedReason,
+                    color = AccentRose,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                )
+            }
+        }
+
         if (showControls) {
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
                     .background(Color.Black.copy(alpha = 0.62f))
+                    .displayCutoutPadding()
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
@@ -1452,12 +1503,16 @@ private fun FullscreenStreamOverlay(
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .background(Color.Black.copy(alpha = 0.62f))
+                    .displayCutoutPadding()
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 OutlinedButton(
-                    onClick = onToggleMute,
+                    onClick = {
+                        controlsTouchSeq++
+                        onToggleMute()
+                    },
                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.4f)),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                 ) {
@@ -1491,6 +1546,7 @@ private fun LiveStreamViewerCard(
     syntheticFrame: SyntheticFrameUi?,
     decodeStatus: String,
     decoderSummary: String,
+    aspectRatio: Float,
     muted: Boolean,
     busy: Boolean,
     onWatch: () -> Unit,
@@ -1621,7 +1677,7 @@ private fun LiveStreamViewerCard(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .aspectRatio(16f / 9f)
+                            .aspectRatio(aspectRatio.coerceIn(1.0f, 2.4f))
                             .clip(RoundedCornerShape(10.dp))
                             .background(Color(0xFF060A13)),
                         contentAlignment = Alignment.Center,

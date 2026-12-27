@@ -134,6 +134,14 @@ func NewABRController(cfg ABRConfig) *ABRController {
 	return c
 }
 
+// SetInitialBulkDrops seeds the cumulative P2 BulkDropped baseline so starting or restarting a
+// stream never triggers a false first-second ABR step-down from historical drops.
+func (c *ABRController) SetInitialBulkDrops(initial uint64) {
+	c.mu.Lock()
+	c.lastBulkDrops = initial
+	c.mu.Unlock()
+}
+
 // MaxBitratePerLinkKbps computes the Layer-1 upload budget ceiling per downstream link.
 func MaxBitratePerLinkKbps(uploadBudgetMbps int, fanout int, minKbps, maxKbps int) int {
 	if maxKbps <= 0 {

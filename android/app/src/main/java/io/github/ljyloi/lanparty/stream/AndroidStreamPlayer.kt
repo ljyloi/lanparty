@@ -80,9 +80,13 @@ class AndroidStreamPlayer {
     @Volatile
     private var surface: Surface? = null
     @Volatile
-    private var videoWidth: Int = 1280
+    private var expectedWidth: Int = 1280
     @Volatile
-    private var videoHeight: Int = 720
+    private var expectedHeight: Int = 720
+    @Volatile
+    private var decodedWidth: Int = 0
+    @Volatile
+    private var decodedHeight: Int = 0
 
     private val playbackActive = AtomicBoolean(false)
     private val playbackEpoch = AtomicLong(0L)
@@ -97,6 +101,8 @@ class AndroidStreamPlayer {
     private var configuredMaxInputSize: Int = 0
     private var configuredWidth: Int = 0
     private var configuredHeight: Int = 0
+    private var configuredMaxWidth: Int = 0
+    private var configuredMaxHeight: Int = 0
     private var configuredAdaptive: Boolean = false
     private var lastRawTsUs: Long = -1L
     private var tsWrapEpoch: Long = 0L
@@ -114,20 +120,52 @@ class AndroidStreamPlayer {
     private val _muted = MutableStateFlow(false)
     val muted: StateFlow<Boolean> = _muted.asStateFlow()
 
+    private val _videoAspectRatio = MutableStateFlow(16f / 9f)
+    val videoAspectRatio: StateFlow<Float> = _videoAspectRatio.asStateFlow()
+
     fun updateExpectedDimensions(width: Int, height: Int) {
         if (width >= 320 && height >= 180) {
-            videoWidth = width
-            videoHeight = height
+            expectedWidth = width
+            expectedHeight = height
+            if (decodedWidth == 0 || decodedHeight == 0) {
+                _videoAspectRatio.value = (width.toFloat() / height.toFloat()).coerceIn(0.5f, 3.0f)
+            }
         }
     }
 
     fun setPlaybackActive(active: Boolean) {
         if (active) {
             if (playbackActive.compareAndSet(false, true)) {
-                playbackEpoch.incrementAndGet()
+                val startEpoch = playbackEpoch.incrementAndGet()
+                // Guarantee clean keyframe sync & frameId/PTS state if stopPlayback() cleanup was
+                // superseded by a fast restart before videoExecutor ran.
+                videoExecutor.execute {
+                    if (playbackEpoch.get() != startEpoch) return@execute
+                    synchronized(videoLock) {
+                        waitingForKeyframe = true
+                        needsCodecFlush = codec != null
+                        lastFedFrameId = -1L
+                        lastRawTsUs = -1L
+                        tsWrapEpoch = 0L
+                    }
+                }
             }
         } else {
             stopPlayback()
+        }
+    }
+
+    fun resetForNewStream() {
+        videoQueue.clear()
+        audioQueue.clear()
+        queueDropped.set(false)
+        decodedWidth = 0
+        decodedHeight = 0
+        videoExecutor.execute {
+            synchronized(videoLock) {
+                waitingForKeyframe = true
+                releaseCodecLocked()
+            }
         }
     }
 
@@ -138,6 +176,18 @@ class AndroidStreamPlayer {
                     return@execute
                 }
                 surface = newSurface
+                val mc = codec
+                if (newSurface != null && newSurface.isValid && mc != null) {
+                    // Seamless Surface handoff (e.g. inline <-> fullscreen toggle) without tearing
+                    // down MediaCodec or waiting up to 2s for the next GOP keyframe.
+                    val switched = runCatching {
+                        mc.setOutputSurface(newSurface)
+                        configuredSurface = newSurface
+                    }.isSuccess
+                    if (switched) {
+                        return@execute
+                    }
+                }
                 waitingForKeyframe = true
                 releaseCodecLocked()
             }
@@ -319,13 +369,24 @@ class AndroidStreamPlayer {
                 mc.releaseOutputBuffer(outIdx, true)
             } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 val fmt = mc.outputFormat
-                if (fmt.containsKey(MediaFormat.KEY_WIDTH) && fmt.containsKey(MediaFormat.KEY_HEIGHT)) {
-                    val w = fmt.getInteger(MediaFormat.KEY_WIDTH)
-                    val h = fmt.getInteger(MediaFormat.KEY_HEIGHT)
-                    if (w > 0 && h > 0) {
-                        videoWidth = w
-                        videoHeight = h
-                    }
+                val w = if (fmt.containsKey("crop-right") && fmt.containsKey("crop-left")) {
+                    fmt.getInteger("crop-right") - fmt.getInteger("crop-left") + 1
+                } else if (fmt.containsKey(MediaFormat.KEY_WIDTH)) {
+                    fmt.getInteger(MediaFormat.KEY_WIDTH)
+                } else {
+                    0
+                }
+                val h = if (fmt.containsKey("crop-bottom") && fmt.containsKey("crop-top")) {
+                    fmt.getInteger("crop-bottom") - fmt.getInteger("crop-top") + 1
+                } else if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) {
+                    fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                } else {
+                    0
+                }
+                if (w > 0 && h > 0) {
+                    decodedWidth = w
+                    decodedHeight = h
+                    _videoAspectRatio.value = (w.toFloat() / h.toFloat()).coerceIn(0.5f, 3.0f)
                 }
             } else {
                 break
@@ -346,9 +407,9 @@ class AndroidStreamPlayer {
                 waitingForKeyframe = true
                 needsCodecFlush = true
             }
-            // If an intermediate frame was lost in transit, never feed a broken delta frame into
-            // MediaCodec (which can corrupt or wedge HW decoders); resync cleanly on the next IDR.
-            if (!frame.isKey && !waitingForKeyframe && lastFedFrameId > 0L && frame.frameId > lastFedFrameId + 1L) {
+            // If an intermediate frame was lost or stream restarted backwards, never feed a broken
+            // delta frame into MediaCodec; resync cleanly on the next IDR keyframe.
+            if (!frame.isKey && !waitingForKeyframe && lastFedFrameId > 0L && frame.frameId != lastFedFrameId + 1L) {
                 waitingForKeyframe = true
                 needsCodecFlush = true
                 return
@@ -356,14 +417,13 @@ class AndroidStreamPlayer {
 
             val mime = codecToMime(frame.codec) ?: return
             for (attempt in 0..1) {
-                val resChanged = !configuredAdaptive &&
-                    configuredWidth > 0 &&
-                    configuredHeight > 0 &&
-                    (videoWidth != configuredWidth || videoHeight != configuredHeight)
+                val exceedsAdaptiveMax = configuredAdaptive &&
+                    decodedWidth > 0 && decodedHeight > 0 &&
+                    (decodedWidth > configuredMaxWidth || decodedHeight > configuredMaxHeight)
                 val needsReconfigure = codec == null ||
                     activeCodecName != frame.codec ||
                     configuredSurface !== targetSurface ||
-                    (frame.isKey && (frame.payload.size > configuredMaxInputSize || resChanged))
+                    (frame.isKey && (frame.payload.size > configuredMaxInputSize || exceedsAdaptiveMax))
 
                 if (needsReconfigure) {
                     if (!frame.isKey) {
@@ -452,8 +512,10 @@ class AndroidStreamPlayer {
         minInputOverride: Int = 0,
     ): Boolean {
         releaseCodecLocked()
-        val w = videoWidth.coerceIn(320, 3840)
-        val h = videoHeight.coerceIn(180, 2160)
+        val rawW = if (decodedWidth >= 320) decodedWidth else expectedWidth
+        val rawH = if (decodedHeight >= 180) decodedHeight else expectedHeight
+        val w = rawW.coerceIn(320, 3840)
+        val h = rawH.coerceIn(180, 2160)
         val maxInput = maxOf(minInputOverride, keyframePayload.size * 2, w * h * 3 / 2, 1024 * 1024)
         val candidates = findDecoderCandidates(mime)
 
@@ -485,6 +547,8 @@ class AndroidStreamPlayer {
                     configuredMaxInputSize = maxInput
                     configuredWidth = w
                     configuredHeight = h
+                    configuredMaxWidth = maxOf(w, 1920)
+                    configuredMaxHeight = maxOf(h, 1080)
                     configuredAdaptive = cand.supportsAdaptivePlayback
                     val tier = if (cand.isHardware) "硬解" else "软解"
                     _decodeStatus.value = "MediaCodec ${codecName.uppercase()} $tier"
@@ -561,6 +625,8 @@ class AndroidStreamPlayer {
         configuredMaxInputSize = 0
         configuredWidth = 0
         configuredHeight = 0
+        configuredMaxWidth = 0
+        configuredMaxHeight = 0
         configuredAdaptive = false
         needsCodecFlush = false
         lastFedFrameId = -1L

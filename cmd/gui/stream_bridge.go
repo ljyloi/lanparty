@@ -226,7 +226,7 @@ func (b *streamMediaBridge) pushFrame(frame stream.DecodedFrame) {
 	binary.BigEndian.PutUint32(msg[6:10], frame.TimestampUs)
 	copy(msg[10:], frame.Payload)
 
-	b.broadcastLocked(msg, true)
+	b.broadcastLocked(msg, frame.IsKeyframe, true)
 	b.mu.Unlock()
 }
 
@@ -264,25 +264,30 @@ func (b *streamMediaBridge) pushAudio(audio stream.DecodedAudio) {
 		binary.LittleEndian.PutUint16(msg[8+i*2:10+i*2], uint16(s))
 	}
 	// Audio never evicts already-queued video IDR keyframes if a consumer briefly stalls.
-	b.broadcastLocked(msg, false)
+	b.broadcastLocked(msg, false, false)
 	b.mu.Unlock()
 }
 
-func (b *streamMediaBridge) broadcastLocked(msg []byte, allowEvictOldest bool) {
+func (b *streamMediaBridge) broadcastLocked(msg []byte, isKeyframe bool, isVideo bool) {
 	for _, ch := range b.clients {
-		if !allowEvictOldest && len(ch) >= (cap(ch)*3)/4 {
+		if !isVideo && len(ch) >= (cap(ch)*3)/4 {
 			continue
 		}
 		select {
 		case ch <- msg:
 		default:
-			if !allowEvictOldest {
+			if !isKeyframe {
+				// Never evict an older IDR keyframe for a delta video frame or audio packet;
+				// drop the incoming non-keyframe cleanly and let the player resync on the next IDR.
 				continue
 			}
-			// Drop oldest queued frame so live playback stays at minimum latency.
-			select {
-			case <-ch:
-			default:
+			// Fresh IDR keyframe on a lagging consumer: drain stale queued messages so the new
+			// keyframe is delivered immediately with minimal latency.
+			for len(ch) > 0 {
+				select {
+				case <-ch:
+				default:
+				}
 			}
 			select {
 			case ch <- msg:
@@ -547,17 +552,21 @@ func (a *App) StartLiveStream(req StreamStartRequestGUI) error {
 	a.mu.Lock()
 	eng := a.streamEng
 	running := a.status.Running
-	if req.UploadBudgetMbps >= 0 {
-		a.streamUploadBudgetMbps = req.UploadBudgetMbps
-	}
 	allowRelay := a.streamAllowRelay
 	budget := a.streamUploadBudgetMbps
+	if eng != nil && req.UploadBudgetMbps >= 0 {
+		a.streamUploadBudgetMbps = req.UploadBudgetMbps
+		budget = req.UploadBudgetMbps
+	}
 	a.mu.Unlock()
 	if eng == nil {
 		if running {
 			return errors.New("直播引擎尚未就绪，请稍候或重新进房后重试")
 		}
 		return errors.New("请先加入房间后再开启画面共享")
+	}
+	if a.streamBridge != nil {
+		_, _ = a.streamBridge.ensureStarted()
 	}
 	eng.SetPreferences(allowRelay, budget)
 	encoders := make([]protocol.StreamCodec, 0, len(req.Encoders))
