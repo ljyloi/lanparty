@@ -21,6 +21,7 @@
     channel_title: '',
     muted: false,
     deafened: false,
+    server_muted: false,
     local_level: 0,
     local_speaking: false,
     loopback_test: false,
@@ -1335,12 +1336,17 @@
 
     const muteBtn = $('voiceMuteBtn');
     if (muteBtn) {
+      const serverMuted = !!voiceState.server_muted;
+      const effectiveMuted = !!voiceState.muted || serverMuted;
+      const muteLabel = serverMuted ? '已被房主禁麦' : (voiceState.muted ? '已闭麦' : '开麦');
       if (window.LPIcons) {
-        window.LPIcons.setButton(muteBtn, voiceState.muted ? 'micOff' : 'mic', voiceState.muted ? '已闭麦' : '开麦', 12);
+        window.LPIcons.setButton(muteBtn, effectiveMuted ? 'micOff' : 'mic', muteLabel, 12);
       } else {
-        muteBtn.textContent = voiceState.muted ? '已闭麦' : '开麦';
+        muteBtn.textContent = muteLabel;
       }
-      muteBtn.classList.toggle('btn-danger', !!voiceState.muted);
+      muteBtn.classList.toggle('btn-danger', effectiveMuted);
+      muteBtn.disabled = serverMuted;
+      muteBtn.title = serverMuted ? '你已被房主禁麦，需等待房主解禁后才能发言' : '';
     }
     const deafBtn = $('voiceDeafenBtn');
     if (deafBtn) {
@@ -1437,15 +1443,18 @@
     return ctrl;
   }
 
-  function applyPillAppearance(pill, speaking, muted, deafened, localMuted) {
-    const isSpeaking = !!speaking && !muted && !localMuted && !deafened;
-    const isMuted = !!muted || !!localMuted || !!deafened;
+  function applyPillAppearance(pill, speaking, muted, deafened, localMuted, serverMuted) {
+    const isSpeaking = !!speaking && !muted && !localMuted && !deafened && !serverMuted;
+    const isMuted = !!muted || !!localMuted || !!deafened || !!serverMuted;
     pill.classList.toggle('speaking', isSpeaking);
     pill.classList.toggle('muted', isMuted);
 
     let iconKey = 'volume';
     let tip = '语音在线';
-    if (localMuted) {
+    if (serverMuted) {
+      iconKey = 'micOff';
+      tip = '已被房主禁麦';
+    } else if (localMuted) {
       iconKey = 'volumeMute';
       tip = '本地已屏蔽';
     } else if (deafened) {
@@ -1489,8 +1498,8 @@
       roomSt.room_code && voiceState.channel_id === roomSt.room_code &&
       roomSt.topology_mode !== 'mesh' &&
       roomSt.hub_peer_id && roomSt.owner_peer_id && String(roomSt.hub_peer_id) !== String(roomSt.owner_peer_id));
-    const membersKey = voiceState.channel_id + '|' + selfName + '|' + (decoupledVoiceHub ? 1 : 0) + '|' + peers.map(function (p) {
-      return p.peer_id + ':' + (p.player_name || '') + ':' + (p.local_muted ? 1 : 0) + ':' + (p.is_host ? 1 : 0);
+    const membersKey = voiceState.channel_id + '|' + selfName + '|' + (voiceState.server_muted ? 1 : 0) + '|' + (decoupledVoiceHub ? 1 : 0) + '|' + peers.map(function (p) {
+      return p.peer_id + ':' + (p.player_name || '') + ':' + (p.local_muted ? 1 : 0) + ':' + (p.server_muted ? 1 : 0) + ':' + (p.is_host ? 1 : 0);
     }).join(',');
 
     if (!force && membersKey === lastActiveMembersKey && !wrap.hidden) {
@@ -1538,7 +1547,7 @@
     selfPill.className = 'voice-member-dot';
     selfPill.style.marginLeft = '0';
     selfPill.setAttribute('data-voice-self-dot', '1');
-    applyPillAppearance(selfPill, voiceState.local_speaking, voiceState.muted, voiceState.deafened, false);
+    applyPillAppearance(selfPill, voiceState.local_speaking, voiceState.muted, voiceState.deafened, false, voiceState.server_muted);
     const selfNameEl = document.createElement('span');
     selfNameEl.className = 'voice-active-member-name';
     selfNameEl.textContent = selfName + ' (我)';
@@ -1549,7 +1558,7 @@
     selfStatus.className = 'mono muted';
     selfStatus.style.fontSize = '11px';
     selfStatus.setAttribute('data-voice-self-label', '1');
-    selfStatus.textContent = voiceState.deafened ? '已闭耳' : (voiceState.muted ? '已闭麦' : '本机');
+    selfStatus.textContent = voiceState.server_muted ? '已被房主禁麦' : (voiceState.deafened ? '已闭耳' : (voiceState.muted ? '已闭麦' : '本机'));
     selfRow.appendChild(selfStatus);
     list.appendChild(selfRow);
 
@@ -1564,11 +1573,13 @@
       pill.className = 'voice-member-dot';
       pill.style.marginLeft = '0';
       pill.setAttribute('data-voice-peer-dot', String(p.peer_id));
-      applyPillAppearance(pill, p.speaking, p.muted, p.deafened, p.local_muted);
+      applyPillAppearance(pill, p.speaking, p.muted, p.deafened, p.local_muted, p.server_muted);
 
       const nameEl = document.createElement('span');
       nameEl.className = 'voice-active-member-name';
-      nameEl.textContent = (p.player_name || ('Peer ' + p.peer_id)) + (p.is_host ? (decoupledVoiceHub ? ' (语音中心)' : ' (房主)') : '');
+      nameEl.textContent = (p.player_name || ('Peer ' + p.peer_id)) +
+        (p.is_host ? (decoupledVoiceHub ? ' (语音中心)' : ' (房主)') : '') +
+        (p.server_muted ? ' [已禁麦]' : '');
       info.appendChild(pill);
       info.appendChild(nameEl);
       row.appendChild(info);
@@ -1733,7 +1744,14 @@
     if (!snap) return;
     const prevConnected = !!voiceState.connected;
     const prevChannelID = voiceState.channel_id || '';
-    const prevPeersKey = JSON.stringify(Object.keys(peerStateByID).sort());
+    const prevServerMuted = !!voiceState.server_muted;
+    const peerSig = function (map) {
+      return Object.keys(map).sort().map(function (id) {
+        const p = map[id];
+        return id + ':' + (p && p.server_muted ? 1 : 0);
+      }).join(',');
+    };
+    const prevPeersKey = peerSig(peerStateByID);
     if (fromLevels && (voiceControlPending > 0 || Date.now() < voiceControlGuardUntil)) {
       snap = Object.assign({}, snap, {
         muted: voiceState.muted,
@@ -1747,12 +1765,15 @@
     if (prevConnected !== !!snap.connected || prevChannelID !== nextChannelID) {
       renderLobbyVoiceChannels();
     }
+    if (prevConnected && !!snap.connected && prevChannelID === nextChannelID && prevServerMuted !== !!snap.server_muted && app()) {
+      app().showToast(snap.server_muted ? '你已被房主强制禁麦' : '房主已解除你的禁麦', !!snap.server_muted);
+    }
     renderActiveVoiceMembers(false);
     if (!snap.connected && !snap.local_preview_only && audioBridge.hasActiveResources()) {
       audioBridge.stop();
     }
-    const nextPeersKey = JSON.stringify(Object.keys(peerStateByID).sort());
-    if ((prevConnected !== !!snap.connected || prevPeersKey !== nextPeersKey) && app()) {
+    const nextPeersKey = peerSig(peerStateByID);
+    if ((prevConnected !== !!snap.connected || prevServerMuted !== !!snap.server_muted || prevPeersKey !== nextPeersKey) && app()) {
       app().rerenderMembers();
     } else {
       updateInlineMemberVoiceIndicators();
@@ -1761,16 +1782,16 @@
 
   function updateInlineMemberVoiceIndicators() {
     document.querySelectorAll('[data-voice-self-dot]').forEach(function (el) {
-      applyPillAppearance(el, voiceState.local_speaking, voiceState.muted, voiceState.deafened, false);
+      applyPillAppearance(el, voiceState.local_speaking, voiceState.muted, voiceState.deafened, false, voiceState.server_muted);
     });
     document.querySelectorAll('[data-voice-self-label]').forEach(function (el) {
-      el.textContent = voiceState.deafened ? '已闭耳' : (voiceState.muted ? '已闭麦' : (voiceState.local_speaking ? '说话中' : '本机'));
+      el.textContent = voiceState.server_muted ? '已被房主禁麦' : (voiceState.deafened ? '已闭耳' : (voiceState.muted ? '已闭麦' : (voiceState.local_speaking ? '说话中' : '本机')));
     });
     document.querySelectorAll('[data-voice-peer-dot]').forEach(function (el) {
       const pid = el.getAttribute('data-voice-peer-dot');
       const p = peerStateByID[pid];
       if (!p) return;
-      applyPillAppearance(el, p.speaking, p.muted, p.deafened, p.local_muted);
+      applyPillAppearance(el, p.speaking, p.muted, p.deafened, p.local_muted, p.server_muted);
     });
   }
 
@@ -1784,7 +1805,7 @@
       selfPill.className = 'voice-member-dot';
       selfPill.style.marginLeft = '0';
       selfPill.setAttribute('data-voice-self-dot', '1');
-      applyPillAppearance(selfPill, voiceState.local_speaking, voiceState.muted, voiceState.deafened, false);
+      applyPillAppearance(selfPill, voiceState.local_speaking, voiceState.muted, voiceState.deafened, false, voiceState.server_muted);
       idHost.appendChild(selfPill);
       return;
     }
@@ -1796,7 +1817,7 @@
     pill.className = 'voice-member-dot';
     pill.style.marginLeft = '0';
     pill.setAttribute('data-voice-peer-dot', String(m.peer_id));
-    applyPillAppearance(pill, p.speaking, p.muted, p.deafened, p.local_muted);
+    applyPillAppearance(pill, p.speaking, p.muted, p.deafened, p.local_muted, p.server_muted);
     idHost.appendChild(pill);
 
     nameTd.appendChild(buildPeerVolumeControls(m.peer_id, p));
@@ -2348,6 +2369,10 @@
         if (app()) app().showToast('当前未加入语音频道');
         return;
       }
+      if (voiceState.server_muted) {
+        if (app()) app().showToast('你已被房主禁麦，需等待房主解禁', true);
+        return;
+      }
       if (!backend() || typeof backend().SetVoiceMuted !== 'function') return;
       const nextMuted = !voiceState.muted;
       const prevMuted = !!voiceState.muted;
@@ -2363,7 +2388,13 @@
         const snap = await backend().SetVoiceMuted(nextMuted);
         voiceControlGuardUntil = Date.now() + 250;
         applyVoiceSnapshot(snap, false);
-        if (app()) app().showToast(snap.muted ? '已闭麦' : '已开麦');
+        if (app()) {
+          if (snap && snap.server_muted) {
+            app().showToast('你已被房主禁麦，需等待房主解禁', true);
+          } else {
+            app().showToast(snap.muted ? '已闭麦' : '已开麦');
+          }
+        }
       } catch (err) {
         voiceState = Object.assign({}, voiceState, { muted: prevMuted, deafened: prevDeafened });
         renderVoiceDock();

@@ -381,7 +381,11 @@
                   <h3>房间成员 · 语音与链路</h3>
                   <span id="trafficSummary" class="panel-kicker"></span>
                 </div>
-                <span id="memberSummary" class="panel-kicker">0 ONLINE</span>
+                <div class="member-head-controls">
+                  <button id="roomLockToggleBtn" class="copy-mini room-lock-btn" type="button" hidden title="锁定房间后禁止新成员加入（断线重连成员仍可恢复）">🔓 开放加入</button>
+                  <span id="roomLockBadge" class="room-lock-badge" hidden title="房主已锁定房间，暂不接受新成员加入">🔒 已锁定</span>
+                  <span id="memberSummary" class="panel-kicker">0 ONLINE</span>
+                </div>
               </div>
               <div class="table-wrap">
                 <table class="members-table">

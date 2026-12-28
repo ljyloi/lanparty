@@ -58,6 +58,10 @@ type App struct {
 	ownerPeerID            uint64
 	hubPeerID              uint64
 	hubIP                  string
+	roomLocked             bool
+	roomVoiceMembers       map[uint64]protocol.VoiceMember
+	roomServerMutedPeers   map[uint64]bool
+	kickedMessage          string
 	roster                 []protocol.RoomMember
 	prevStats              map[uint64]peerRateSnap
 	status                 SessionStatus
@@ -91,6 +95,7 @@ type SessionStatus struct {
 	HubIP          string `json:"hub_ip,omitempty"`
 	IsOwner        bool   `json:"is_owner"`
 	IsHub          bool   `json:"is_hub"`
+	RoomLocked     bool   `json:"room_locked"`
 	Game           string `json:"game,omitempty"`
 	Title          string `json:"title,omitempty"`
 	GamePort       int    `json:"game_port,omitempty"`
@@ -108,29 +113,31 @@ type PreflightStatus struct {
 }
 
 type MemberView struct {
-	PeerID        string  `json:"peer_id"`
-	PlayerName    string  `json:"player_name"`
-	Role          string  `json:"role"`
-	IsOwner       bool    `json:"is_owner"`
-	IsHub         bool    `json:"is_hub"`
-	VirtualIP     string  `json:"virtual_ip"`
-	Online        bool    `json:"online"`
-	IsSelf        bool    `json:"is_self"`
-	NetworkLabel  string  `json:"network_label"`
-	NetworkTier   string  `json:"network_tier"`
-	PathKind      string  `json:"path_kind"`
-	PathTier      string  `json:"path_tier"`
-	PathAddr      string  `json:"path_addr,omitempty"`
-	PunchStrategy string  `json:"punch_strategy,omitempty"`
-	RTTms         float64 `json:"rtt_ms"`
-	HasRTT        bool    `json:"has_rtt"`
-	JitterMs      float64 `json:"jitter_ms"`
-	HasJitter     bool    `json:"has_jitter"`
-	TxBps         float64 `json:"tx_bps"`
-	RxBps         float64 `json:"rx_bps"`
-	TxBytes       uint64  `json:"tx_bytes"`
-	RxBytes       uint64  `json:"rx_bytes"`
-	DirectPct     int     `json:"direct_pct"`
+	PeerID           string  `json:"peer_id"`
+	PlayerName       string  `json:"player_name"`
+	Role             string  `json:"role"`
+	IsOwner          bool    `json:"is_owner"`
+	IsHub            bool    `json:"is_hub"`
+	VirtualIP        string  `json:"virtual_ip"`
+	Online           bool    `json:"online"`
+	IsSelf           bool    `json:"is_self"`
+	InVoice          bool    `json:"in_voice"`
+	VoiceServerMuted bool    `json:"voice_server_muted"`
+	NetworkLabel     string  `json:"network_label"`
+	NetworkTier      string  `json:"network_tier"`
+	PathKind         string  `json:"path_kind"`
+	PathTier         string  `json:"path_tier"`
+	PathAddr         string  `json:"path_addr,omitempty"`
+	PunchStrategy    string  `json:"punch_strategy,omitempty"`
+	RTTms            float64 `json:"rtt_ms"`
+	HasRTT           bool    `json:"has_rtt"`
+	JitterMs         float64 `json:"jitter_ms"`
+	HasJitter        bool    `json:"has_jitter"`
+	TxBps            float64 `json:"tx_bps"`
+	RxBps            float64 `json:"rx_bps"`
+	TxBytes          uint64  `json:"tx_bytes"`
+	RxBytes          uint64  `json:"rx_bytes"`
+	DirectPct        int     `json:"direct_pct"`
 }
 
 type PingMemberResult struct {
@@ -158,6 +165,19 @@ type TopologyEvent struct {
 	HubPeerID   string `json:"hub_peer_id,omitempty"`
 	HubIP       string `json:"hub_ip,omitempty"`
 	Reason      string `json:"reason,omitempty"`
+}
+
+type RoomKickedGUIEvent struct {
+	RoomCode string `json:"room_code"`
+	ByName   string `json:"by_name,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+type RoomModerationGUIEvent struct {
+	RoomCode string `json:"room_code"`
+	Locked   bool   `json:"locked"`
+	ByName   string `json:"by_name,omitempty"`
+	Reason   string `json:"reason,omitempty"`
 }
 
 type ConnectRequest struct {
@@ -312,6 +332,14 @@ func (a *App) toggleVoiceMuteFromTray() {
 	}
 	inVoice, _, muted, _ := a.voice.trayInfo()
 	if !inVoice {
+		return
+	}
+	if a.voice.isServerMuted() {
+		a.emit("agent:log", LogEvent{Tag: "voice", Message: "你已被房主禁麦，需等待房主解禁"})
+		a.emit("agent:error", map[string]string{
+			"code":    "server_muted",
+			"message": "你已被房主禁麦，需等待房主解禁",
+		})
 		return
 	}
 	a.SetVoiceMuted(!muted)
@@ -582,6 +610,74 @@ func (a *App) TransferRoomOwner(targetPeerIDStr string) error {
 	return sig.TransferRoomOwner(targetID)
 }
 
+// KickRoomMember lets the current room owner immediately remove another member from the room
+// (and its room voice channel, shelf, and active stream).
+func (a *App) KickRoomMember(targetPeerIDStr string, reason string) error {
+	s := strings.TrimSpace(targetPeerIDStr)
+	targetID, err := strconv.ParseUint(s, 10, 64)
+	if err != nil || targetID == 0 {
+		return errors.New("无效的目标成员 ID")
+	}
+	a.mu.Lock()
+	sig := a.agentSig
+	running := a.status.Running
+	localID := a.localPeerID
+	isOwner := a.status.IsOwner || a.localRole == protocol.RoleHost
+	a.mu.Unlock()
+	if !running || sig == nil {
+		return errors.New("当前未加入房间或信令未连接")
+	}
+	if !isOwner {
+		return errors.New("只有当前房主才能移出房间成员")
+	}
+	if targetID == localID {
+		return errors.New("不能将自己移出房间")
+	}
+	return sig.KickRoomPeer(targetID, strings.TrimSpace(reason))
+}
+
+// SetRoomLocked lets the current room owner lock or unlock new guest joins.
+func (a *App) SetRoomLocked(locked bool) error {
+	a.mu.Lock()
+	sig := a.agentSig
+	running := a.status.Running
+	isOwner := a.status.IsOwner || a.localRole == protocol.RoleHost
+	a.mu.Unlock()
+	if !running || sig == nil {
+		return errors.New("当前未加入房间或信令未连接")
+	}
+	if !isOwner {
+		return errors.New("只有当前房主才能锁定或解锁房间")
+	}
+	return sig.SetRoomLocked(locked)
+}
+
+// SetVoiceMemberMuted lets the current room owner server-mute or unmute a member in the room voice channel.
+func (a *App) SetVoiceMemberMuted(targetPeerIDStr string, serverMuted bool) error {
+	s := strings.TrimSpace(targetPeerIDStr)
+	targetID, err := strconv.ParseUint(s, 10, 64)
+	if err != nil || targetID == 0 {
+		return errors.New("无效的目标成员 ID")
+	}
+	a.mu.Lock()
+	sig := a.agentSig
+	running := a.status.Running
+	roomCode := a.status.RoomCode
+	localID := a.localPeerID
+	isOwner := a.status.IsOwner || a.localRole == protocol.RoleHost
+	a.mu.Unlock()
+	if !running || sig == nil || roomCode == "" {
+		return errors.New("当前未加入房间或信令未连接")
+	}
+	if !isOwner {
+		return errors.New("只有当前房主才能对房间语音成员禁麦/解禁")
+	}
+	if targetID == localID {
+		return errors.New("请使用本地闭麦按钮静音自己")
+	}
+	return sig.SetVoiceMemberMuted(roomCode, targetID, serverMuted)
+}
+
 func (a *App) PingMember(virtualIP string) (PingMemberResult, error) {
 	virtualIP = strings.TrimSpace(virtualIP)
 	if virtualIP == "" {
@@ -621,6 +717,22 @@ func (a *App) Members() []MemberView {
 	ownerID := a.ownerPeerID
 	hubID := a.hubPeerID
 	roster := append([]protocol.RoomMember(nil), a.roster...)
+	var voiceMembers map[uint64]protocol.VoiceMember
+	if len(a.roomVoiceMembers) > 0 {
+		voiceMembers = make(map[uint64]protocol.VoiceMember, len(a.roomVoiceMembers))
+		for k, v := range a.roomVoiceMembers {
+			voiceMembers[k] = v
+		}
+	}
+	var serverMutedPeers map[uint64]bool
+	if len(a.roomServerMutedPeers) > 0 {
+		serverMutedPeers = make(map[uint64]bool, len(a.roomServerMutedPeers))
+		for k, v := range a.roomServerMutedPeers {
+			if v {
+				serverMutedPeers[k] = true
+			}
+		}
+	}
 	a.mu.Unlock()
 
 	var (
@@ -635,7 +747,22 @@ func (a *App) Members() []MemberView {
 		stats = bind.AllPeerStats()
 		rates = a.computePeerRates(stats, time.Now())
 	}
-	return buildMemberViewsWithTopology(roster, localID, localRole, topoMode, ownerID, hubID, paths, strategies, stats, rates)
+	views := buildMemberViewsWithTopology(roster, localID, localRole, topoMode, ownerID, hubID, paths, strategies, stats, rates)
+	if len(voiceMembers) > 0 || len(serverMutedPeers) > 0 {
+		for i := range views {
+			pid, err := strconv.ParseUint(views[i].PeerID, 10, 64)
+			if err != nil {
+				continue
+			}
+			if vm, ok := voiceMembers[pid]; ok {
+				views[i].InVoice = true
+				views[i].VoiceServerMuted = vm.ServerMuted || serverMutedPeers[pid]
+			} else if serverMutedPeers[pid] {
+				views[i].VoiceServerMuted = true
+			}
+		}
+	}
+	return views
 }
 
 func (a *App) computePeerRates(stats map[uint64]netstack.PeerStats, now time.Time) map[uint64][2]float64 {
@@ -906,6 +1033,9 @@ func (a *App) StartAgent(req ConnectRequest) error {
 	a.hubIP = ""
 	a.sessionGen++
 	myGen := a.sessionGen
+	a.roomLocked = false
+	a.roomVoiceMembers = nil
+	a.roomServerMutedPeers = nil
 	a.roster = nil
 	a.prevStats = nil
 	done := a.done
@@ -1023,10 +1153,43 @@ func (a *App) StartAgent(req ConnectRequest) error {
 		agent.WithOnRoomClosed(func(roomCode string) {
 			a.handleRoomVoiceSurvival(roomCode)
 		}),
+		agent.WithOnRoomKicked(func(evt protocol.RoomKickedEvent) {
+			msg := "你已被房主移出房间"
+			if evt.ByName != "" {
+				msg = fmt.Sprintf("你已被房主 %s 移出房间", evt.ByName)
+			}
+			if evt.Reason != "" {
+				msg += "：" + evt.Reason
+			}
+			a.mu.Lock()
+			a.kickedMessage = msg
+			a.mu.Unlock()
+			a.emit("agent:kicked", RoomKickedGUIEvent{
+				RoomCode: evt.RoomCode,
+				ByName:   evt.ByName,
+				Reason:   evt.Reason,
+			})
+		}),
+		agent.WithOnRoomModeration(func(evt protocol.RoomModerationUpdate) {
+			a.mu.Lock()
+			a.roomLocked = evt.Locked
+			a.status.RoomLocked = evt.Locked
+			status := a.status
+			a.mu.Unlock()
+			a.emit("agent:state", status)
+			a.emit("room:moderation", RoomModerationGUIEvent{
+				RoomCode: evt.RoomCode,
+				Locked:   evt.Locked,
+				ByName:   evt.ByName,
+				Reason:   evt.Reason,
+			})
+		}),
 		agent.WithOnReady(func(resp protocol.RoomJoinedResponse) {
 			a.mu.Lock()
 			a.localPeerID = resp.PeerID
 			a.localRole = resp.Role
+			a.roomLocked = resp.Locked
+			a.kickedMessage = ""
 			if len(resp.Members) > 0 {
 				a.roster = append([]protocol.RoomMember(nil), resp.Members...)
 			}
@@ -1088,6 +1251,7 @@ func (a *App) StartAgent(req ConnectRequest) error {
 			a.status.HubIP = hubIP
 			a.status.IsOwner = ownerID != 0 && ownerID == resp.PeerID
 			a.status.IsHub = mode == protocol.TopologyStar && hubID != 0 && hubID == resp.PeerID
+			a.status.RoomLocked = resp.Locked
 			a.status.SignalingState = "connected"
 			a.status.Message = "已入房，虚拟局域网已启动"
 			status := a.status
@@ -1181,6 +1345,11 @@ func (a *App) StartAgent(req ConnectRequest) error {
 			a.voice.mu.Unlock()
 			if inRoom && eng != nil {
 				eng.SetSuppressHostRecovery(!isLiveOwner && !isLiveVoiceHub && wantVPS)
+			} else if !isLiveOwner && !isLiveVoiceHub {
+				a.mu.Lock()
+				a.roomVoiceMembers = nil
+				a.roomServerMutedPeers = nil
+				a.mu.Unlock()
 			}
 			a.emit("agent:state", status)
 			a.emit("topology:update", topoEvt)
@@ -1317,13 +1486,21 @@ func (a *App) StartAgent(req ConnectRequest) error {
 			a.ownerPeerID = 0
 			a.hubPeerID = 0
 			a.hubIP = ""
+			a.roomLocked = false
+			a.roomVoiceMembers = nil
+			a.roomServerMutedPeers = nil
+			kickedMsg := a.kickedMessage
+			a.kickedMessage = ""
 			a.roster = nil
 			a.prevStats = nil
 			a.status = SessionStatus{
 				Running:        false,
 				SignalingState: "disconnected",
 			}
-			if runErr != nil && !errors.Is(runErr, context.Canceled) {
+			if kickedMsg != "" {
+				a.status.LastError = kickedMsg
+				a.status.Message = kickedMsg
+			} else if runErr != nil && !errors.Is(runErr, context.Canceled) {
 				a.status.LastError = runErr.Error()
 				a.status.Message = "连接已退出"
 			} else {

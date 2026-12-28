@@ -37,12 +37,14 @@ func (e *RejectionError) Error() string {
 
 // EventHandlers receives asynchronous room signaling events pushed by the server.
 type EventHandlers struct {
-	OnPeerSync           func(evt protocol.PeerSyncEvent)
-	OnPeerLeft           func(evt protocol.PeerLeftEvent)
-	OnRoomRoster         func(evt protocol.RoomRosterEvent)
-	OnRoomTopologyUpdate func(evt protocol.RoomTopologyUpdateEvent)
-	OnPunchStart         func(evt protocol.PunchStartEvent)
-	OnError              func(evt protocol.ErrorPayload)
+	OnPeerSync             func(evt protocol.PeerSyncEvent)
+	OnPeerLeft             func(evt protocol.PeerLeftEvent)
+	OnRoomRoster           func(evt protocol.RoomRosterEvent)
+	OnRoomTopologyUpdate   func(evt protocol.RoomTopologyUpdateEvent)
+	OnRoomKicked           func(evt protocol.RoomKickedEvent)
+	OnRoomModerationUpdate func(evt protocol.RoomModerationUpdate)
+	OnPunchStart           func(evt protocol.PunchStartEvent)
+	OnError                func(evt protocol.ErrorPayload)
 
 	// On-demand Guest<->Guest shortcut callbacks.
 	OnShortcutSync     func(evt protocol.ShortcutSyncEvent)
@@ -391,6 +393,18 @@ func dispatchEnvelope(env protocol.Envelope, h EventHandlers) {
 				h.OnRoomTopologyUpdate(evt)
 			}
 		}
+	case protocol.MsgRoomKicked:
+		if h.OnRoomKicked != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.RoomKickedEvent](env); err == nil {
+				h.OnRoomKicked(evt)
+			}
+		}
+	case protocol.MsgRoomModerationUpdate:
+		if h.OnRoomModerationUpdate != nil {
+			if evt, err := protocol.UnmarshalPayload[protocol.RoomModerationUpdate](env); err == nil {
+				h.OnRoomModerationUpdate(evt)
+			}
+		}
 	case protocol.MsgPunchStart:
 		if h.OnPunchStart != nil {
 			if evt, err := protocol.UnmarshalPayload[protocol.PunchStartEvent](env); err == nil {
@@ -549,6 +563,30 @@ func (c *Client) SetRoomTopology(mode protocol.TopologyMode, hubPeerID uint64) e
 func (c *Client) TransferRoomOwner(targetPeerID uint64) error {
 	return c.send(protocol.MsgRoomTransferOwner, protocol.RoomTransferOwnerRequest{
 		TargetPeerID: targetPeerID,
+	})
+}
+
+// KickRoomPeer requests immediate removal of targetPeerID by the room owner.
+func (c *Client) KickRoomPeer(targetPeerID uint64, reason string) error {
+	return c.send(protocol.MsgRoomKickPeer, protocol.RoomKickPeerRequest{
+		TargetPeerID: targetPeerID,
+		Reason:       reason,
+	})
+}
+
+// SetRoomLocked toggles whether new guests are blocked from joining the room.
+func (c *Client) SetRoomLocked(locked bool) error {
+	return c.send(protocol.MsgRoomSetLock, protocol.RoomSetLockRequest{
+		Locked: locked,
+	})
+}
+
+// SetVoiceMemberMuted enforces or lifts server-side voice mute on a room voice member.
+func (c *Client) SetVoiceMemberMuted(channelID string, targetPeerID uint64, serverMuted bool) error {
+	return c.send(protocol.MsgVoiceMuteMember, protocol.VoiceMuteMemberRequest{
+		ChannelID:    channelID,
+		TargetPeerID: targetPeerID,
+		ServerMuted:  serverMuted,
 	})
 }
 

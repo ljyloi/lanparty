@@ -70,6 +70,8 @@ type Agent struct {
 	onVoiceKey              func(evt protocol.VoiceKeyDistribute)
 	onSignalingError        func(ep protocol.ErrorPayload)
 	onRoomClosed            func(roomCode string)
+	onRoomKicked            func(evt protocol.RoomKickedEvent)
+	onRoomModeration        func(evt protocol.RoomModerationUpdate)
 	onLog                   func(tag, message string)
 }
 
@@ -269,6 +271,20 @@ func WithOnSignalingError(fn func(protocol.ErrorPayload)) Option {
 func WithOnRoomClosed(fn func(roomCode string)) Option {
 	return func(a *Agent) {
 		a.onRoomClosed = fn
+	}
+}
+
+// WithOnRoomKicked registers a callback invoked when this member is kicked from the room by the owner.
+func WithOnRoomKicked(fn func(evt protocol.RoomKickedEvent)) Option {
+	return func(a *Agent) {
+		a.onRoomKicked = fn
+	}
+}
+
+// WithOnRoomModeration registers a callback invoked when room moderation state (such as lock status) changes.
+func WithOnRoomModeration(fn func(evt protocol.RoomModerationUpdate)) Option {
+	return func(a *Agent) {
+		a.onRoomModeration = fn
 	}
 }
 
@@ -1059,6 +1075,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		hostSFUChanID     uint64
 		hostSFUMembers    []protocol.VoiceMember
 		hasHostSFUMembers bool
+		hostSFUMemberGen  uint64
 		lastHostSFUReport time.Time
 		reannouncePending bool
 	)
@@ -1089,17 +1106,27 @@ func (a *Agent) Run(ctx context.Context) error {
 			sfu.SetChannelID(chanID)
 		}
 	}
+	buildMutedPeers := func(members []protocol.VoiceMember) []uint64 {
+		var muted []uint64
+		for _, m := range members {
+			if m.ServerMuted && m.PeerID != 0 {
+				muted = append(muted, m.PeerID)
+			}
+		}
+		return muted
+	}
 	updateHostSFUMembers := func(members []protocol.VoiceMember) {
 		copied := append([]protocol.VoiceMember(nil), members...)
 		memberIPs := buildMemberIPs(copied)
+		mutedPeers := buildMutedPeers(copied)
 		hostSFUMu.Lock()
 		hostSFUMembers = copied
 		hasHostSFUMembers = true
-		sfu := hostSFU
-		hostSFUMu.Unlock()
-		if sfu != nil {
-			sfu.SetMemberIPs(memberIPs)
+		hostSFUMemberGen++
+		if hostSFU != nil {
+			hostSFU.SetMemberState(memberIPs, mutedPeers)
 		}
+		hostSFUMu.Unlock()
 	}
 	reportHostSFU := func(sig *signaling.Client) {
 		if sig == nil {
@@ -1186,6 +1213,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 	}
 	attachHostSFU := func(sfu *voice.HostSFU) bool {
+		// Enforce strict member ACL immediately from startup before attaching.
+		sfu.SetMemberState(map[uint64]net.IP{}, nil)
+
 		hostSFUMu.Lock()
 		if hostSFUClosed || hostSFU != nil {
 			hostSFUMu.Unlock()
@@ -1194,6 +1224,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		chanID := hostSFUChanID
 		hasMembers := hasHostSFUMembers
+		gen := hostSFUMemberGen
 		members := append([]protocol.VoiceMember(nil), hostSFUMembers...)
 		hostSFU = sfu
 		hostSFUMu.Unlock()
@@ -1202,10 +1233,13 @@ func (a *Agent) Run(ctx context.Context) error {
 			sfu.SetChannelID(chanID)
 		}
 		if hasMembers {
-			sfu.SetMemberIPs(buildMemberIPs(members))
-		} else {
-			// Enforce strict member ACL immediately from startup before any voice roster arrives.
-			sfu.SetMemberIPs(map[uint64]net.IP{})
+			memberIPs := buildMemberIPs(members)
+			mutedPeers := buildMutedPeers(members)
+			hostSFUMu.Lock()
+			if hostSFU == sfu && hostSFUMemberGen == gen {
+				sfu.SetMemberState(memberIPs, mutedPeers)
+			}
+			hostSFUMu.Unlock()
 		}
 		engine.SetVoicePriorityPort(sfu.Port())
 		log.Printf("[voice] host SFU listening on %s (VirtualUDP/InterceptTUN, P0 QoS)", sfu.Addr())
@@ -1485,6 +1519,24 @@ func (a *Agent) Run(ctx context.Context) error {
 		OnRoomTopologyUpdate: func(evt protocol.RoomTopologyUpdateEvent) {
 			reconcileTopology(evt, false)
 		},
+		OnRoomKicked: func(evt protocol.RoomKickedEvent) {
+			log.Printf("[agent] kicked from room %s by %s (reason=%q), shutting down tunnel", evt.RoomCode, evt.ByName, evt.Reason)
+			a.emitLog("room", "已被房主 %s 移出房间", fallbackDash(evt.ByName))
+			if a.onRoomKicked != nil {
+				a.onRoomKicked(evt)
+			}
+			cancelRun()
+		},
+		OnRoomModerationUpdate: func(evt protocol.RoomModerationUpdate) {
+			if evt.Locked {
+				a.emitLog("room", "房主已锁定房间（仅允许断线重连成员恢复）")
+			} else {
+				a.emitLog("room", "房主已解锁房间（允许新成员加入）")
+			}
+			if a.onRoomModeration != nil {
+				a.onRoomModeration(evt)
+			}
+		},
 		OnPeerLeft: func(evt protocol.PeerLeftEvent) {
 			if evt.RoomClosed {
 				log.Printf("[agent] host closed room %s, shutting down tunnel", evt.RoomCode)
@@ -1754,6 +1806,13 @@ func (a *Agent) Run(ctx context.Context) error {
 				Reason:      "reconnected",
 				Peers:       rejoined.Peers,
 			}, true)
+			if a.onRoomModeration != nil {
+				a.onRoomModeration(protocol.RoomModerationUpdate{
+					RoomCode: rejoined.RoomCode,
+					Locked:   rejoined.Locked,
+					Reason:   "reconnected",
+				})
+			}
 			if a.onRosterChange != nil && len(rejoined.Members) > 0 {
 				a.onRosterChange(rejoined.Members)
 			}
@@ -1796,7 +1855,7 @@ func isPermanentJoinError(err error) bool {
 		return false
 	}
 	switch rej.Code {
-	case "unauthorized", "invalid_password", "room_not_found", "invalid_resume_token", "room_full":
+	case "unauthorized", "invalid_password", "room_not_found", "invalid_resume_token", "room_full", "room_locked", "upgrade_required":
 		return true
 	default:
 		return false
