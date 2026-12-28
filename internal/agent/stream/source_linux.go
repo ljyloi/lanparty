@@ -1438,26 +1438,21 @@ func (a *linuxAudioSource) runLoop(ctx context.Context, onFrame func(AudioFrame)
 	pcmReader := skipOptionalWAVHeader(stdout)
 	const frameBytes = StreamAudioFrameSamplesPerCh * StreamAudioChannels * 2 // 3840 bytes = 20ms stereo S16LE
 	raw := make([]byte, frameBytes)
-	pcm := make([]int16, StreamAudioFrameSamplesPerCh*StreamAudioChannels)
-	codec := NewStereoADPCMCodec()
 	startTime := time.Now()
 
 	for ctx.Err() == nil {
 		if _, err := io.ReadFull(pcmReader, raw); err != nil {
 			return
 		}
-		for i := range pcm {
-			pcm[i] = int16(binary.LittleEndian.Uint16(raw[i*2 : i*2+2]))
-		}
-		encoded := codec.Encode(pcm)
-		if len(encoded) == 0 {
-			continue
+		framePCM := make([]int16, StreamAudioFrameSamplesPerCh*StreamAudioChannels)
+		for i := range framePCM {
+			framePCM[i] = int16(binary.LittleEndian.Uint16(raw[i*2 : i*2+2]))
 		}
 		onFrame(AudioFrame{
 			TimestampUs: uint32(time.Since(startTime).Microseconds()),
 			SampleRate:  StreamAudioSampleRate,
 			Channels:    StreamAudioChannels,
-			Payload:     encoded,
+			PCM:         framePCM,
 		})
 	}
 }

@@ -671,42 +671,74 @@ func StreamCodecFromID(id uint8) StreamCodec {
 	}
 }
 
+// StreamAudioCodec identifies the negotiated stereo 48 kHz audio codec for in-room live streaming.
+type StreamAudioCodec string
+
+const (
+	// StreamAudioCodecADPCM is the legacy 48 kHz stereo IMA-ADPCM codec (~387 kbps, v0.6-v0.8 compatible).
+	StreamAudioCodecADPCM StreamAudioCodec = "adpcm"
+	// StreamAudioCodecOpus is the 48 kHz Fullband stereo Opus codec (~128 kbps with In-Band FEC & PLC).
+	StreamAudioCodecOpus StreamAudioCodec = "opus"
+)
+
+// StreamAudioCodecID maps StreamAudioCodec to a 2-bit wire identifier in PacketAudio header flags.
+func StreamAudioCodecID(codec StreamAudioCodec) uint8 {
+	switch codec {
+	case StreamAudioCodecOpus:
+		return 1
+	default:
+		return 0 // ADPCM (exact match with legacy Flags = FlagKeyframe where bits 1..2 are 0)
+	}
+}
+
+// StreamAudioCodecFromID restores StreamAudioCodec from a 2-bit wire identifier in PacketAudio header flags.
+func StreamAudioCodecFromID(id uint8) StreamAudioCodec {
+	switch id & 0x03 {
+	case 1:
+		return StreamAudioCodecOpus
+	default:
+		return StreamAudioCodecADPCM
+	}
+}
+
 // StreamInfo describes the active live stream in a room.
 type StreamInfo struct {
-	StreamID         string        `json:"stream_id"`
-	StreamerPeerID   uint64        `json:"streamer_peer_id"`
-	StreamerName     string        `json:"streamer_name"`
-	StreamerIP       string        `json:"streamer_virtual_ip"`
-	StreamPort       uint16        `json:"stream_port"`
-	Title            string        `json:"title,omitempty"`
-	Codec            StreamCodec   `json:"codec"`
-	Encoders         []StreamCodec `json:"encoders,omitempty"`
-	Width            int           `json:"width"`
-	Height           int           `json:"height"`
-	FPS              int           `json:"fps"`
-	BitrateKbps      int           `json:"bitrate_kbps"`
-	UploadBudgetMbps int           `json:"upload_budget_mbps"`
-	AudioEnabled     bool          `json:"audio_enabled"`
-	StartedAtMs      int64         `json:"started_at_ms"`
-	ViewerCount      int           `json:"viewer_count"`
+	StreamID         string           `json:"stream_id"`
+	StreamerPeerID   uint64           `json:"streamer_peer_id"`
+	StreamerName     string           `json:"streamer_name"`
+	StreamerIP       string           `json:"streamer_virtual_ip"`
+	StreamPort       uint16           `json:"stream_port"`
+	Title            string           `json:"title,omitempty"`
+	Codec            StreamCodec      `json:"codec"`
+	Encoders         []StreamCodec    `json:"encoders,omitempty"`
+	Width            int              `json:"width"`
+	Height           int              `json:"height"`
+	FPS              int              `json:"fps"`
+	BitrateKbps      int              `json:"bitrate_kbps"`
+	UploadBudgetMbps int              `json:"upload_budget_mbps"`
+	AudioEnabled     bool             `json:"audio_enabled"`
+	AudioCodec       StreamAudioCodec `json:"audio_codec,omitempty"`
+	StartedAtMs      int64            `json:"started_at_ms"`
+	ViewerCount      int              `json:"viewer_count"`
 }
 
 // StreamStartRequest requests acquiring the room's single-broadcaster lock and starting a stream.
 type StreamStartRequest struct {
-	Title            string        `json:"title,omitempty"`
-	Codec            StreamCodec   `json:"codec,omitempty"`
-	Encoders         []StreamCodec `json:"encoders,omitempty"`
-	Width            int           `json:"width,omitempty"`
-	Height           int           `json:"height,omitempty"`
-	FPS              int           `json:"fps,omitempty"`
-	BitrateKbps      int           `json:"bitrate_kbps,omitempty"`
-	UploadBudgetMbps int           `json:"upload_budget_mbps,omitempty"`
-	StreamPort       uint16        `json:"stream_port,omitempty"`
-	AudioEnabled     bool          `json:"audio_enabled,omitempty"`
-	ForceTakeover    bool          `json:"force_takeover,omitempty"`
-	SourceID         string        `json:"source_id,omitempty"`
-	SourceKind       string        `json:"source_kind,omitempty"`
-	SourcePID        uint32        `json:"source_pid,omitempty"`
+	Title             string        `json:"title,omitempty"`
+	Codec             StreamCodec   `json:"codec,omitempty"`
+	Encoders          []StreamCodec `json:"encoders,omitempty"`
+	Width             int           `json:"width,omitempty"`
+	Height            int           `json:"height,omitempty"`
+	FPS               int           `json:"fps,omitempty"`
+	BitrateKbps       int           `json:"bitrate_kbps,omitempty"`
+	UploadBudgetMbps  int           `json:"upload_budget_mbps,omitempty"`
+	StreamPort        uint16        `json:"stream_port,omitempty"`
+	AudioEnabled      bool          `json:"audio_enabled,omitempty"`
+	SupportsAudioOpus bool          `json:"supports_audio_opus,omitempty"`
+	ForceTakeover     bool          `json:"force_takeover,omitempty"`
+	SourceID          string        `json:"source_id,omitempty"`
+	SourceKind        string        `json:"source_kind,omitempty"`
+	SourcePID         uint32        `json:"source_pid,omitempty"`
 }
 
 // StreamStopRequest stops the room's active stream (allowed for the broadcaster or room host).
@@ -717,15 +749,16 @@ type StreamStopRequest struct {
 
 // StreamSubscribeRequest subscribes (or re-subscribes on failover) a viewer to the room's active stream.
 type StreamSubscribeRequest struct {
-	StreamID         string        `json:"stream_id,omitempty"`
-	HWDecoders       []StreamCodec `json:"hw_decoders,omitempty"`
-	SWDecoders       []StreamCodec `json:"sw_decoders,omitempty"`
-	AllowRelay       bool          `json:"allow_relay"`
-	UploadBudgetMbps int           `json:"upload_budget_mbps,omitempty"`
-	StreamPort       uint16        `json:"stream_port,omitempty"`
-	RTTMs            int           `json:"rtt_ms,omitempty"`
-	Resubscribe      bool          `json:"resubscribe,omitempty"`
-	ExcludeParentID  uint64        `json:"exclude_parent_id,omitempty"`
+	StreamID          string        `json:"stream_id,omitempty"`
+	HWDecoders        []StreamCodec `json:"hw_decoders,omitempty"`
+	SWDecoders        []StreamCodec `json:"sw_decoders,omitempty"`
+	SupportsAudioOpus bool          `json:"supports_audio_opus,omitempty"`
+	AllowRelay        bool          `json:"allow_relay"`
+	UploadBudgetMbps  int           `json:"upload_budget_mbps,omitempty"`
+	StreamPort        uint16        `json:"stream_port,omitempty"`
+	RTTMs             int           `json:"rtt_ms,omitempty"`
+	Resubscribe       bool          `json:"resubscribe,omitempty"`
+	ExcludeParentID   uint64        `json:"exclude_parent_id,omitempty"`
 }
 
 // StreamUnsubscribeRequest unsubscribes the caller from the room's active stream.
@@ -771,12 +804,13 @@ type StreamTreeEdge struct {
 
 // StreamTopologyEvent distributes the authoritative 2-level relay tree to room members.
 type StreamTopologyEvent struct {
-	RoomCode        string           `json:"room_code"`
-	StreamID        string           `json:"stream_id"`
-	Version         uint64           `json:"version"`
-	Active          bool             `json:"active"`
-	NegotiatedCodec StreamCodec      `json:"negotiated_codec,omitempty"`
-	Nodes           []StreamTreeEdge `json:"nodes,omitempty"`
+	RoomCode             string           `json:"room_code"`
+	StreamID             string           `json:"stream_id"`
+	Version              uint64           `json:"version"`
+	Active               bool             `json:"active"`
+	NegotiatedCodec      StreamCodec      `json:"negotiated_codec,omitempty"`
+	NegotiatedAudioCodec StreamAudioCodec `json:"negotiated_audio_codec,omitempty"`
+	Nodes                []StreamTreeEdge `json:"nodes,omitempty"`
 }
 
 // StreamSyncEvent synchronizes active stream metadata and current relay topology to room members.

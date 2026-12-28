@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+
+	"github.com/ljyloi/lanparty/pkg/protocol"
 )
 
 const (
@@ -21,11 +23,16 @@ var (
 	ErrInvalidAudioPacket = errors.New("invalid stream audio packet")
 )
 
-// AudioFrame is one encoded 20 ms stereo 48 kHz game-audio frame ready for PacketAudio transmission.
+// AudioFrame is one 20 ms stereo 48 kHz game-audio frame ready for PacketAudio transmission.
+// Platform capture sources populate PCM (interleaved L, R int16) so Engine can dynamically encode
+// Stereo Opus (128 kbps) or legacy ADPCM based on viewer negotiation; custom sources/tests may also
+// pass pre-encoded Payload directly.
 type AudioFrame struct {
 	TimestampUs uint32
 	SampleRate  int
 	Channels    int
+	Codec       protocol.StreamAudioCodec
+	PCM         []int16
 	Payload     []byte
 }
 
