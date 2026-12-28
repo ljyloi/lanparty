@@ -1075,6 +1075,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		hostSFUChanID     uint64
 		hostSFUMembers    []protocol.VoiceMember
 		hasHostSFUMembers bool
+		hostSFUMemberGen  uint64
 		lastHostSFUReport time.Time
 		reannouncePending bool
 	)
@@ -1121,12 +1122,11 @@ func (a *Agent) Run(ctx context.Context) error {
 		hostSFUMu.Lock()
 		hostSFUMembers = copied
 		hasHostSFUMembers = true
-		sfu := hostSFU
-		hostSFUMu.Unlock()
-		if sfu != nil {
-			sfu.SetMemberIPs(memberIPs)
-			sfu.SetMutedPeers(mutedPeers)
+		hostSFUMemberGen++
+		if hostSFU != nil {
+			hostSFU.SetMemberState(memberIPs, mutedPeers)
 		}
+		hostSFUMu.Unlock()
 	}
 	reportHostSFU := func(sig *signaling.Client) {
 		if sig == nil {
@@ -1213,6 +1213,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 	}
 	attachHostSFU := func(sfu *voice.HostSFU) bool {
+		// Enforce strict member ACL immediately from startup before attaching.
+		sfu.SetMemberState(map[uint64]net.IP{}, nil)
+
 		hostSFUMu.Lock()
 		if hostSFUClosed || hostSFU != nil {
 			hostSFUMu.Unlock()
@@ -1221,6 +1224,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		chanID := hostSFUChanID
 		hasMembers := hasHostSFUMembers
+		gen := hostSFUMemberGen
 		members := append([]protocol.VoiceMember(nil), hostSFUMembers...)
 		hostSFU = sfu
 		hostSFUMu.Unlock()
@@ -1229,11 +1233,13 @@ func (a *Agent) Run(ctx context.Context) error {
 			sfu.SetChannelID(chanID)
 		}
 		if hasMembers {
-			sfu.SetMemberIPs(buildMemberIPs(members))
-			sfu.SetMutedPeers(buildMutedPeers(members))
-		} else {
-			// Enforce strict member ACL immediately from startup before any voice roster arrives.
-			sfu.SetMemberIPs(map[uint64]net.IP{})
+			memberIPs := buildMemberIPs(members)
+			mutedPeers := buildMutedPeers(members)
+			hostSFUMu.Lock()
+			if hostSFU == sfu && hostSFUMemberGen == gen {
+				sfu.SetMemberState(memberIPs, mutedPeers)
+			}
+			hostSFUMu.Unlock()
 		}
 		engine.SetVoicePriorityPort(sfu.Port())
 		log.Printf("[voice] host SFU listening on %s (VirtualUDP/InterceptTUN, P0 QoS)", sfu.Addr())
@@ -1800,6 +1806,13 @@ func (a *Agent) Run(ctx context.Context) error {
 				Reason:      "reconnected",
 				Peers:       rejoined.Peers,
 			}, true)
+			if a.onRoomModeration != nil {
+				a.onRoomModeration(protocol.RoomModerationUpdate{
+					RoomCode: rejoined.RoomCode,
+					Locked:   rejoined.Locked,
+					Reason:   "reconnected",
+				})
+			}
 			if a.onRosterChange != nil && len(rejoined.Members) > 0 {
 				a.onRosterChange(rejoined.Members)
 			}
@@ -1842,7 +1855,7 @@ func isPermanentJoinError(err error) bool {
 		return false
 	}
 	switch rej.Code {
-	case "unauthorized", "invalid_password", "room_not_found", "invalid_resume_token", "room_full":
+	case "unauthorized", "invalid_password", "room_not_found", "invalid_resume_token", "room_full", "room_locked", "upgrade_required":
 		return true
 	default:
 		return false

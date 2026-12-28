@@ -250,6 +250,23 @@ func (ch *VoiceChannelState) rosterSnapshotLocked() []protocol.VoiceMember {
 	return out
 }
 
+func (ch *VoiceChannelState) serverMutedPeerIDsLocked() []uint64 {
+	if ch.IsLobby || len(ch.ServerMutedPeers) == 0 {
+		return nil
+	}
+	out := make([]uint64, 0, len(ch.ServerMutedPeers))
+	for pid, muted := range ch.ServerMutedPeers {
+		if muted && pid != 0 {
+			out = append(out, pid)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
 func (ch *VoiceChannelState) memberClientsLocked(excludePeerID uint64) []*wsClient {
 	if len(ch.Members) == 0 {
 		return nil
@@ -470,6 +487,7 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 	client.mu.RLock()
 	inRoomCode := client.roomCode
 	inRoomID := client.roomID
+	inConnID := client.connID
 	roomPeerID := client.peerID
 	roomVirtIP := client.virtIP
 	roomWGPubKey := client.wgPubKey
@@ -574,6 +592,8 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 		route           protocol.VoiceRouteUpdate
 		routeChanged    bool
 		roster          []protocol.VoiceMember
+		mutedPeerIDs    []uint64
+		initialMuted    bool
 		others          []*wsClient
 		evictedOld      []evictedVoiceMember
 		evictedOldVPSID uint64
@@ -585,7 +605,9 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 	var roomTopoRev uint64
 	if !isLobby {
 		roomExists, roomID, roomTopoRev, roomHasPassword, roomTitle, roomMaxPlayers, roomVoiceHubPeerID, roomHostOnline, roomHostVirtIP = s.lobby.RoomVoiceHubState(req.ChannelID)
-		sameGameRoom = inRoomCode == req.ChannelID && roomPeerID != 0 && (roomID == 0 || inRoomID == 0 || inRoomID == roomID)
+		sameGameRoom = inRoomCode == req.ChannelID && roomPeerID != 0 &&
+			(roomID == 0 || inRoomID == 0 || inRoomID == roomID) &&
+			s.lobby.HasMemberInRoom(req.ChannelID, roomID, roomPeerID, inConnID)
 		if roomExists && !sameGameRoom {
 			if roomHasPassword {
 				joinErr = ErrInvalidPassword
@@ -718,6 +740,7 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 	if joinErr == nil {
 		prevRoute := ch.routeSnapshotLocked(relayAddr)
 		serverMuted := !ch.IsLobby && ch.ServerMutedPeers[peerID]
+		initialMuted = serverMuted
 		ch.Members[peerID] = &voiceMemberEntry{
 			Member: protocol.VoiceMember{
 				PeerID:      peerID,
@@ -737,6 +760,7 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 		route = ch.routeSnapshotLocked(relayAddr)
 		routeChanged = route != prevRoute
 		roster = ch.rosterSnapshotLocked()
+		mutedPeerIDs = ch.serverMutedPeerIDsLocked()
 		others = ch.memberClientsLocked(peerID)
 		vpsChannelID = ch.VPSChannelID
 		title = ch.Title
@@ -753,7 +777,8 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 	}
 
 	// Publish client state and relay session, then re-verify channel membership under
-	// s.voice.mu to close the TOCTOU window against concurrent detachSupersededRoomVoiceLocked.
+	// s.voice.mu to close the TOCTOU window against concurrent detachSupersededRoomVoiceLocked
+	// or concurrent onVoiceMuteMember.
 	client.mu.Lock()
 	client.voiceChannelID = req.ChannelID
 	client.voicePeerID = peerID
@@ -764,14 +789,16 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 	}
 	client.mu.Unlock()
 
-	s.relay.RegisterVoiceSession(vpsChannelID, peerID, relayToken)
+	s.relay.RegisterVoiceSessionWithMute(vpsChannelID, peerID, relayToken, initialMuted)
 
 	s.voice.mu.RLock()
 	curCh, curOK := s.voice.channels[req.ChannelID]
 	stillValid := curOK && curCh.VPSChannelID == vpsChannelID && curCh.Members[peerID] != nil && curCh.Members[peerID].Client == client
 	chRoomID := uint64(0)
+	curMuted := initialMuted
 	if stillValid {
 		chRoomID = curCh.RoomID
+		curMuted = !curCh.IsLobby && curCh.ServerMutedPeers[peerID]
 	}
 	s.voice.mu.RUnlock()
 	if !stillValid {
@@ -782,6 +809,9 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 		}
 		client.mu.Unlock()
 		return
+	}
+	if curMuted != initialMuted {
+		s.relay.SetVoiceSessionMuted(vpsChannelID, peerID, curMuted)
 	}
 
 	// Notify any non-voice room Host first so HostSFU refreshes its IP allowlist before the guest's
@@ -794,8 +824,9 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 		otherSet[cl] = true
 	}
 	rosterEvt := protocol.VoiceRosterEvent{
-		ChannelID: req.ChannelID,
-		Members:   roster,
+		ChannelID:          req.ChannelID,
+		Members:            roster,
+		ServerMutedPeerIDs: mutedPeerIDs,
 	}
 	for _, cl := range rosterRecipients {
 		if !otherSet[cl] {
@@ -804,13 +835,14 @@ func (s *Server) onVoiceJoin(client *wsClient, env protocol.Envelope) {
 	}
 
 	_ = client.send(protocol.MsgVoiceJoined, protocol.VoiceJoinedResponse{
-		ChannelID:     req.ChannelID,
-		Title:         title,
-		PeerID:        peerID,
-		RelayToken:    relayToken,
-		SurvivalToken: survivalToken,
-		Route:         route,
-		Members:       roster,
+		ChannelID:          req.ChannelID,
+		Title:              title,
+		PeerID:             peerID,
+		RelayToken:         relayToken,
+		SurvivalToken:      survivalToken,
+		Route:              route,
+		Members:            roster,
+		ServerMutedPeerIDs: mutedPeerIDs,
 	})
 	for _, cl := range rosterRecipients {
 		if otherSet[cl] {
@@ -866,6 +898,7 @@ func (s *Server) leaveVoiceClientWithOptions(client *wsClient, hostDisconnecting
 		chRoomID     uint64
 		removed      bool
 		roster       []protocol.VoiceMember
+		mutedPeerIDs []uint64
 		route        protocol.VoiceRouteUpdate
 		routeChanged bool
 		remaining    []*wsClient
@@ -896,6 +929,7 @@ func (s *Server) leaveVoiceClientWithOptions(client *wsClient, hostDisconnecting
 					delete(s.voice.channels, channelID)
 				} else {
 					ch.recomputeRouteLocked()
+					mutedPeerIDs = ch.serverMutedPeerIDsLocked()
 				}
 				roster = []protocol.VoiceMember{}
 			} else {
@@ -908,6 +942,7 @@ func (s *Server) leaveVoiceClientWithOptions(client *wsClient, hostDisconnecting
 				route = ch.routeSnapshotLocked(relayAddr)
 				routeChanged = route != prevRoute
 				roster = ch.rosterSnapshotLocked()
+				mutedPeerIDs = ch.serverMutedPeerIDsLocked()
 				remaining = ch.memberClientsLocked(0)
 			}
 		}
@@ -928,8 +963,9 @@ func (s *Server) leaveVoiceClientWithOptions(client *wsClient, hostDisconnecting
 	rosterRecipients := s.roomVoiceRosterRecipients(channelID, chRoomID, remaining, excludePeerID)
 	if len(rosterRecipients) > 0 {
 		rosterEvt := protocol.VoiceRosterEvent{
-			ChannelID: channelID,
-			Members:   roster,
+			ChannelID:          channelID,
+			Members:            roster,
+			ServerMutedPeerIDs: mutedPeerIDs,
 		}
 		// Always deliver updated roster before route update so a newly elected
 		// KeyCoordinator distributes epoch keys against the current member list
@@ -967,9 +1003,10 @@ func (s *Server) onVoiceStateUpdate(client *wsClient, env protocol.Envelope) {
 	}
 
 	var (
-		roster   []protocol.VoiceMember
-		targets  []*wsClient
-		chRoomID uint64
+		roster       []protocol.VoiceMember
+		mutedPeerIDs []uint64
+		targets      []*wsClient
+		chRoomID     uint64
 	)
 	s.voice.mu.Lock()
 	if ch, ok := s.voice.channels[channelID]; ok {
@@ -978,6 +1015,7 @@ func (s *Server) onVoiceStateUpdate(client *wsClient, env protocol.Envelope) {
 			entry.Member.Muted = req.Muted
 			entry.Member.Deafened = req.Deafened
 			roster = ch.rosterSnapshotLocked()
+			mutedPeerIDs = ch.serverMutedPeerIDsLocked()
 			targets = ch.memberClientsLocked(0)
 		}
 	}
@@ -986,8 +1024,9 @@ func (s *Server) onVoiceStateUpdate(client *wsClient, env protocol.Envelope) {
 	rosterRecipients := s.roomVoiceRosterRecipients(channelID, chRoomID, targets, 0)
 	if len(rosterRecipients) > 0 {
 		evt := protocol.VoiceRosterEvent{
-			ChannelID: channelID,
-			Members:   roster,
+			ChannelID:          channelID,
+			Members:            roster,
+			ServerMutedPeerIDs: mutedPeerIDs,
 		}
 		for _, cl := range rosterRecipients {
 			_ = cl.send(protocol.MsgVoiceRoster, evt)
@@ -1161,8 +1200,10 @@ func (s *Server) onVoiceMuteMember(client *wsClient, env protocol.Envelope) {
 
 	var (
 		roster          []protocol.VoiceMember
+		mutedPeerIDs    []uint64
 		targets         []*wsClient
 		chRoomID        uint64
+		vpsChannelID    uint64
 		broadcastRoster bool
 		evictedOld      []evictedVoiceMember
 		evictedOldVPSID uint64
@@ -1192,20 +1233,28 @@ func (s *Server) onVoiceMuteMember(client *wsClient, env protocol.Envelope) {
 					ch.syncVoiceHubLocked(topoRev, voiceHubPeerID, hostVirtIP, hostOnline)
 				}
 				if ch != nil {
+					vpsChannelID = ch.VPSChannelID
 					if ch.ServerMutedPeers == nil {
 						ch.ServerMutedPeers = make(map[uint64]bool)
 					}
+					prevMuted := ch.ServerMutedPeers[req.TargetPeerID]
 					if req.ServerMuted {
 						ch.ServerMutedPeers[req.TargetPeerID] = true
 					} else {
 						delete(ch.ServerMutedPeers, req.TargetPeerID)
+					}
+					if prevMuted != req.ServerMuted {
+						broadcastRoster = true
 					}
 					if entry, ok := ch.Members[req.TargetPeerID]; ok {
 						if entry.Member.ServerMuted != req.ServerMuted {
 							entry.Member.ServerMuted = req.ServerMuted
 							broadcastRoster = true
 						}
+					}
+					if broadcastRoster {
 						roster = ch.rosterSnapshotLocked()
+						mutedPeerIDs = ch.serverMutedPeerIDsLocked()
 						targets = ch.memberClientsLocked(0)
 					}
 				}
@@ -1221,10 +1270,14 @@ func (s *Server) onVoiceMuteMember(client *wsClient, env protocol.Envelope) {
 		client.sendError(errorCodeFor(muteErr), muteErr.Error())
 		return
 	}
+	if vpsChannelID != 0 {
+		s.relay.SetVoiceSessionMuted(vpsChannelID, req.TargetPeerID, req.ServerMuted)
+	}
 	if broadcastRoster {
 		rosterEvt := protocol.VoiceRosterEvent{
-			ChannelID: channelID,
-			Members:   roster,
+			ChannelID:          channelID,
+			Members:            roster,
+			ServerMutedPeerIDs: mutedPeerIDs,
 		}
 		for _, cl := range s.roomVoiceRosterRecipients(channelID, chRoomID, targets, 0) {
 			_ = cl.send(protocol.MsgVoiceRoster, rosterEvt)
@@ -1418,6 +1471,7 @@ func (s *Server) evictPeerFromRoomVoice(roomCode string, roomID, targetPeerID ui
 		evictedClient *wsClient
 		removed       bool
 		roster        []protocol.VoiceMember
+		mutedPeerIDs  []uint64
 		route         protocol.VoiceRouteUpdate
 		routeChanged  bool
 		remaining     []*wsClient
@@ -1433,9 +1487,16 @@ func (s *Server) evictPeerFromRoomVoice(roomCode string, roomID, targetPeerID ui
 		if entry, found := ch.Members[targetPeerID]; found {
 			prevRoute := ch.routeSnapshotLocked(relayAddr)
 			wasCoordinator := ch.KeyCoordinator == targetPeerID
+			wasHost := entry.Member.IsHost || (ch.VoiceHubPeerID != 0 && ch.VoiceHubPeerID == targetPeerID)
 			evictedClient = entry.Client
 			delete(ch.Members, targetPeerID)
 			removed = true
+			if wasHost {
+				ch.HostOnline = false
+				ch.HostReady = false
+				ch.HostVoicePort = 0
+				clear(ch.DegradedPeers)
+			}
 			if len(ch.Members) == 0 {
 				ch.recomputeRouteLocked()
 				roster = []protocol.VoiceMember{}
@@ -1449,6 +1510,7 @@ func (s *Server) evictPeerFromRoomVoice(roomCode string, roomID, targetPeerID ui
 				roster = ch.rosterSnapshotLocked()
 				remaining = ch.memberClientsLocked(0)
 			}
+			mutedPeerIDs = ch.serverMutedPeerIDsLocked()
 		}
 	}
 	s.voice.mu.Unlock()
@@ -1473,8 +1535,9 @@ func (s *Server) evictPeerFromRoomVoice(roomCode string, roomID, targetPeerID ui
 	rosterRecipients := s.roomVoiceRosterRecipients(roomCode, chRoomID, remaining, targetPeerID)
 	if len(rosterRecipients) > 0 {
 		rosterEvt := protocol.VoiceRosterEvent{
-			ChannelID: roomCode,
-			Members:   roster,
+			ChannelID:          roomCode,
+			Members:            roster,
+			ServerMutedPeerIDs: mutedPeerIDs,
 		}
 		for _, cl := range rosterRecipients {
 			_ = cl.send(protocol.MsgVoiceRoster, rosterEvt)
@@ -1497,6 +1560,32 @@ func (s *Server) clearRoomVoiceModerationForPeer(roomCode string, roomID, peerID
 		delete(ch.ServerMutedPeers, peerID)
 	}
 	s.voice.mu.Unlock()
+}
+
+// syncRoomVoiceRosterToClient pushes the room's current voice roster and server-mute state
+// to a specific client (such as a room owner who is not the Voice Hub and not currently in voice).
+func (s *Server) syncRoomVoiceRosterToClient(roomCode string, roomID uint64, cl *wsClient) {
+	if roomCode == "" || cl == nil || isLobbyChannelID(roomCode) {
+		return
+	}
+	var (
+		roster       []protocol.VoiceMember
+		mutedPeerIDs []uint64
+	)
+	s.voice.mu.RLock()
+	if ch, ok := s.voice.channels[roomCode]; ok && !ch.IsLobby && (roomID == 0 || ch.RoomID == 0 || ch.RoomID == roomID) {
+		roster = ch.rosterSnapshotLocked()
+		mutedPeerIDs = ch.serverMutedPeerIDsLocked()
+	} else {
+		roster = []protocol.VoiceMember{}
+	}
+	s.voice.mu.RUnlock()
+
+	_ = cl.send(protocol.MsgVoiceRoster, protocol.VoiceRosterEvent{
+		ChannelID:          roomCode,
+		Members:            roster,
+		ServerMutedPeerIDs: mutedPeerIDs,
+	})
 }
 
 func (s *Server) roomVoiceRosterRecipients(channelID string, roomID uint64, members []*wsClient, excludePeerID uint64) []*wsClient {
@@ -1600,6 +1689,7 @@ func (s *Server) onRoomHostOffline(roomCode string, roomID, offlinePeerID uint64
 		route         protocol.VoiceRouteUpdate
 		routeChanged  bool
 		roster        []protocol.VoiceMember
+		mutedPeerIDs  []uint64
 		rosterChanged bool
 		targets       []*wsClient
 	)
@@ -1631,6 +1721,7 @@ func (s *Server) onRoomHostOffline(roomCode string, roomID, offlinePeerID uint64
 			routeChanged = route != prevRoute
 			if rosterChanged {
 				roster = ch.rosterSnapshotLocked()
+				mutedPeerIDs = ch.serverMutedPeerIDsLocked()
 			}
 			targets = ch.memberClientsLocked(0)
 		}
@@ -1643,8 +1734,9 @@ func (s *Server) onRoomHostOffline(roomCode string, roomID, offlinePeerID uint64
 	for _, cl := range targets {
 		if rosterChanged {
 			_ = cl.send(protocol.MsgVoiceRoster, protocol.VoiceRosterEvent{
-				ChannelID: roomCode,
-				Members:   roster,
+				ChannelID:          roomCode,
+				Members:            roster,
+				ServerMutedPeerIDs: mutedPeerIDs,
 			})
 		}
 		if routeChanged {
@@ -1666,11 +1758,13 @@ func (s *Server) onRoomHostOnline(roomCode string, roomID, hostPeerID uint64, ho
 		route           protocol.VoiceRouteUpdate
 		routeChanged    bool
 		roster          []protocol.VoiceMember
+		mutedPeerIDs    []uint64
 		rosterChanged   bool
 		targets         []*wsClient
 		evictedOld      []evictedVoiceMember
 		evictedOldVPSID uint64
 		stillVoiceHub   bool
+		hasChannel      bool
 	)
 
 	s.voice.mu.Lock()
@@ -1681,6 +1775,7 @@ func (s *Server) onRoomHostOnline(roomCode string, roomID, hostPeerID uint64, ho
 	stillVoiceHub = exists && (roomID == 0 || curRoomID == roomID) && curHubPeerID == hostPeerID && curHubOnline
 	ch, ok := s.voice.channels[roomCode]
 	if ok && !ch.IsLobby && stillVoiceHub {
+		hasChannel = true
 		prevRoute := ch.routeSnapshotLocked(relayAddr)
 		if !ch.SurviveUntil.IsZero() && len(ch.Members) == 0 {
 			ch.SurviveUntil = time.Time{}
@@ -1703,6 +1798,7 @@ func (s *Server) onRoomHostOnline(roomCode string, roomID, hostPeerID uint64, ho
 		route = ch.routeSnapshotLocked(relayAddr)
 		routeChanged = route != prevRoute
 		roster = ch.rosterSnapshotLocked()
+		mutedPeerIDs = ch.serverMutedPeerIDsLocked()
 		targets = ch.memberClientsLocked(0)
 	}
 	s.voice.mu.Unlock()
@@ -1716,17 +1812,20 @@ func (s *Server) onRoomHostOnline(roomCode string, roomID, hostPeerID uint64, ho
 
 	if rosterChanged {
 		rosterEvt := protocol.VoiceRosterEvent{
-			ChannelID: roomCode,
-			Members:   roster,
+			ChannelID:          roomCode,
+			Members:            roster,
+			ServerMutedPeerIDs: mutedPeerIDs,
 		}
 		for _, cl := range s.roomVoiceRosterRecipients(roomCode, roomID, targets, 0) {
 			_ = cl.send(protocol.MsgVoiceRoster, rosterEvt)
 		}
-	} else if hostClient != nil && len(roster) > 0 {
-		// Sync active voice roster to a resuming/reconnecting Host so HostSFU allowlist stays populated.
+	} else if hostClient != nil && hasChannel {
+		// Always sync the current voice roster (even if empty) to a resuming/reconnecting Host
+		// so its HostSFU allowlist and owner moderation UI drop any stale state from before disconnect.
 		_ = hostClient.send(protocol.MsgVoiceRoster, protocol.VoiceRosterEvent{
-			ChannelID: roomCode,
-			Members:   roster,
+			ChannelID:          roomCode,
+			Members:            roster,
+			ServerMutedPeerIDs: mutedPeerIDs,
 		})
 	}
 	if routeChanged {
@@ -1784,6 +1883,7 @@ func (s *Server) onRoomVoiceHubChanged(roomCode string, roomID, topoRev, newHubP
 		route         protocol.VoiceRouteUpdate
 		routeChanged  bool
 		roster        []protocol.VoiceMember
+		mutedPeerIDs  []uint64
 		rosterChanged bool
 		targets       []*wsClient
 		hasChannel    bool
@@ -1800,6 +1900,7 @@ func (s *Server) onRoomVoiceHubChanged(roomCode string, roomID, topoRev, newHubP
 			route = ch.routeSnapshotLocked(relayAddr)
 			routeChanged = route != prevRoute
 			roster = ch.rosterSnapshotLocked()
+			mutedPeerIDs = ch.serverMutedPeerIDsLocked()
 			targets = ch.memberClientsLocked(0)
 		}
 	}
@@ -1811,8 +1912,9 @@ func (s *Server) onRoomVoiceHubChanged(roomCode string, roomID, topoRev, newHubP
 
 	if rosterChanged {
 		rosterEvt := protocol.VoiceRosterEvent{
-			ChannelID: roomCode,
-			Members:   roster,
+			ChannelID:          roomCode,
+			Members:            roster,
+			ServerMutedPeerIDs: mutedPeerIDs,
 		}
 		recipients := s.roomVoiceRosterRecipients(roomCode, roomID, targets, 0)
 		hasNewHub := false
@@ -1825,12 +1927,13 @@ func (s *Server) onRoomVoiceHubChanged(roomCode string, roomID, topoRev, newHubP
 		if newHubClient != nil && !hasNewHub {
 			_ = newHubClient.send(protocol.MsgVoiceRoster, rosterEvt)
 		}
-	} else if newHubClient != nil && len(roster) > 0 {
-		// Ensure a newly promoted voice hub that is not currently in voice still receives
-		// the active voice roster so its HostSFU allowlist is populated immediately.
+	} else if newHubClient != nil {
+		// Ensure a newly promoted voice hub that is not currently in voice receives
+		// the current voice roster (even if empty) so its HostSFU allowlist is synced immediately.
 		_ = newHubClient.send(protocol.MsgVoiceRoster, protocol.VoiceRosterEvent{
-			ChannelID: roomCode,
-			Members:   roster,
+			ChannelID:          roomCode,
+			Members:            roster,
+			ServerMutedPeerIDs: mutedPeerIDs,
 		})
 	}
 	if routeChanged && len(targets) > 0 {
@@ -1859,6 +1962,10 @@ func (s *Server) onRoomClosedVoice(roomCode string, roomID uint64) {
 		scheduleCleanup bool
 		cleanupCh       *VoiceChannelState
 		deadline        time.Time
+		vpsChannelID    uint64
+		unmutedAny      bool
+		roster          []protocol.VoiceMember
+		targets         []*wsClient
 	)
 
 	s.voice.mu.Lock()
@@ -1868,6 +1975,23 @@ func (s *Server) onRoomClosedVoice(roomCode string, roomID uint64) {
 				delete(s.voice.channels, roomCode)
 			}
 		} else {
+			// The game room (and its owner) is permanently gone; lift any owner-imposed
+			// server-mutes so surviving voice participants are never permanently stuck muted.
+			vpsChannelID = ch.VPSChannelID
+			if len(ch.ServerMutedPeers) > 0 {
+				clear(ch.ServerMutedPeers)
+				unmutedAny = true
+			}
+			for _, e := range ch.Members {
+				if e.Member.ServerMuted {
+					e.Member.ServerMuted = false
+					unmutedAny = true
+				}
+			}
+			if unmutedAny {
+				roster = ch.rosterSnapshotLocked()
+				targets = ch.memberClientsLocked(0)
+			}
 			deadline = time.Now().Add(grace)
 			ch.SurviveUntil = deadline
 			cleanupCh = ch
@@ -1875,6 +1999,19 @@ func (s *Server) onRoomClosedVoice(roomCode string, roomID uint64) {
 		}
 	}
 	s.voice.mu.Unlock()
+
+	if vpsChannelID != 0 {
+		s.relay.ClearVoiceChannelMutes(vpsChannelID)
+	}
+	if unmutedAny && len(targets) > 0 {
+		rosterEvt := protocol.VoiceRosterEvent{
+			ChannelID: roomCode,
+			Members:   roster,
+		}
+		for _, cl := range targets {
+			_ = cl.send(protocol.MsgVoiceRoster, rosterEvt)
+		}
+	}
 
 	if scheduleCleanup {
 		s.scheduleGraceTimer(grace, func() {

@@ -557,7 +557,7 @@ async function kickRoomMember(peerID, playerName) {
   syncMemberRoleButtonsDisabled();
   try {
     await backend().KickRoomMember(String(peerID), '');
-    toast('已将 ' + (playerName || '该成员') + ' 移出房间', true);
+    toast('已发送移出请求：' + (playerName || '该成员'), true);
   } catch (err) {
     toast(errorText(err));
   } finally {
@@ -578,7 +578,7 @@ async function toggleVoiceMemberMute(peerID, playerName, nextMuted) {
   syncMemberRoleButtonsDisabled();
   try {
     await backend().SetVoiceMemberMuted(String(peerID), !!nextMuted);
-    toast((nextMuted ? '已对 ' : '已为 ') + (playerName || '该成员') + (nextMuted ? ' 强制禁麦' : ' 解除禁麦'), true);
+    toast((nextMuted ? '已发送禁麦请求：' : '已发送解禁请求：') + (playerName || '该成员'), true);
   } catch (err) {
     toast(errorText(err));
   } finally {
@@ -3372,7 +3372,7 @@ function init() {
     }
     toast(msg, false);
     addLog('err', msg);
-    switchView('lobby');
+    switchView('session');
   });
   window.runtime.EventsOn('room:moderation', function (evt) {
     if (!evt) return;
@@ -3381,7 +3381,9 @@ function init() {
       currentStatus.room_locked = !!evt.locked;
     }
     renderRoomLockControl();
-    toast(evt.locked ? '房主已锁定房间（禁止新成员加入）' : '房主已解锁房间（恢复开放加入）', true);
+    if (evt.reason !== 'reconnected') {
+      toast(evt.locked ? '房主已锁定房间（禁止新成员加入）' : '房主已解锁房间（恢复开放加入）', true);
+    }
   });
   window.runtime.EventsOn('topology:update', function (evt) {
     if (!evt) return;

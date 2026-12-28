@@ -791,10 +791,14 @@ func (e *VoiceEngine) ApplyRoster(evt protocol.VoiceRosterEvent) {
 			continue
 		}
 		if tr, ok := e.peers[id]; ok {
+			wasMuted := tr.info.ServerMuted
 			tr.info = m
 			if m.ServerMuted {
 				tr.speaking = false
 				tr.level = 0
+				if !wasMuted {
+					tr.jb = NewJitterBuffer()
+				}
 			}
 		} else {
 			e.peers[id] = &peerTrack{
@@ -1103,7 +1107,7 @@ func (e *VoiceEngine) handleVoiceData(payload []byte, fromHost bool) {
 	lvl := FrameRMS(pcm)
 
 	e.mu.Lock()
-	if cur, ok := e.peers[f.SenderPeerID]; ok {
+	if cur, ok := e.peers[f.SenderPeerID]; ok && !cur.info.ServerMuted {
 		cur.level = lvl
 		cur.speaking = speaking || lvl > 0.01
 		cur.lastVoice = now
@@ -1290,6 +1294,9 @@ func (e *VoiceEngine) PullPlaybackPCM() []int16 {
 	var opusReqs []opusDecodeReq
 	if connected {
 		for id, tr := range e.peers {
+			if tr.info.ServerMuted {
+				continue
+			}
 			pop := tr.jb.PopEx()
 			if !pop.OK {
 				continue
@@ -1392,15 +1399,18 @@ func (e *VoiceEngine) PullPlaybackPCM() []int16 {
 		if req.jb != nil {
 			req.jb.UpdateLastGoodPCM(pcm)
 		}
-		if !req.plc {
+		e.mu.Lock()
+		cur, ok := e.peers[req.peerID]
+		mutedNow := !ok || cur.info.ServerMuted
+		if !mutedNow && !req.plc {
 			lvl := FrameRMS(pcm)
-			e.mu.Lock()
-			if cur, ok := e.peers[req.peerID]; ok {
-				cur.level = lvl
-				cur.speaking = req.speaking || lvl > 0.01
-				cur.lastVoice = now
-			}
-			e.mu.Unlock()
+			cur.level = lvl
+			cur.speaking = req.speaking || lvl > 0.01
+			cur.lastVoice = now
+		}
+		e.mu.Unlock()
+		if mutedNow {
+			continue
 		}
 		if !req.deafened {
 			inputs = append(inputs, MixInput{
@@ -1418,6 +1428,13 @@ func (e *VoiceEngine) PullPlaybackPCM() []int16 {
 		e.dsp.FeedPlaybackReference(mixed)
 	}
 	return mixed
+}
+
+// IsServerMuted reports whether the room owner currently has the local peer server-muted.
+func (e *VoiceEngine) IsServerMuted() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.serverMuted
 }
 
 // SetMuted toggles local microphone mute.

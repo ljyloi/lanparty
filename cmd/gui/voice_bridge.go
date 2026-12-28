@@ -110,15 +110,29 @@ func (vs *voiceSession) activeChannelInfo() (bool, string) {
 
 func (vs *voiceSession) trayInfo() (inVoice bool, label string, muted, deafened bool) {
 	vs.mu.Lock()
-	defer vs.mu.Unlock()
-	if vs.engine == nil {
+	eng := vs.engine
+	if eng == nil {
+		vs.mu.Unlock()
 		return false, "", false, false
 	}
 	label = strings.TrimSpace(vs.title)
 	if label == "" {
 		label = vs.channelID
 	}
-	return true, label, vs.muted, vs.deafened
+	muted = vs.muted
+	deafened = vs.deafened
+	vs.mu.Unlock()
+	if eng.IsServerMuted() {
+		muted = true
+	}
+	return true, label, muted, deafened
+}
+
+func (vs *voiceSession) isServerMuted() bool {
+	vs.mu.Lock()
+	eng := vs.engine
+	vs.mu.Unlock()
+	return eng != nil && eng.IsServerMuted()
 }
 
 func (vs *voiceSession) pttSupportedLocked() bool {
@@ -1191,7 +1205,7 @@ func (a *App) handleRoomSignalingReconnected(client *signaling.Client) {
 
 // handleRoomVoiceJoined processes the server's voice_joined confirmation over the room signaling WS.
 func (a *App) handleRoomVoiceJoined(resp protocol.VoiceJoinedResponse) {
-	a.syncRoomVoiceMembers(resp.ChannelID, resp.Members)
+	a.syncRoomVoiceMembers(resp.ChannelID, resp.Members, resp.ServerMutedPeerIDs)
 
 	a.voice.mu.Lock()
 	eng := a.voice.engine
@@ -1229,7 +1243,11 @@ func (a *App) handleRoomVoiceJoined(resp protocol.VoiceJoinedResponse) {
 	}
 	a.voice.mu.Unlock()
 
-	a.emit("voice:roster", protocol.VoiceRosterEvent{ChannelID: resp.ChannelID, Members: resp.Members})
+	a.emit("voice:roster", protocol.VoiceRosterEvent{
+		ChannelID:          resp.ChannelID,
+		Members:            resp.Members,
+		ServerMutedPeerIDs: resp.ServerMutedPeerIDs,
+	})
 	a.emit("voice:route", snap.RouteBadge)
 	a.emit("voice:state", snap)
 
@@ -1270,14 +1288,19 @@ func (a *App) handleRoomSignalingError(ep protocol.ErrorPayload) {
 		return
 	}
 
-	// Topology/owner control-plane errors must NEVER hijack a concurrent JoinVoiceChannel wait.
-	isTopologyErr := ep.Code == "upgrade_required" ||
+	// Topology/owner/moderation control-plane errors must NEVER hijack a concurrent JoinVoiceChannel wait.
+	isControlPlaneErr := ep.Code == "upgrade_required" ||
 		ep.Code == "unsupported_type" ||
+		ep.Code == "forbidden" ||
+		ep.Code == "peer_not_found" ||
+		ep.Code == "room_locked" ||
 		strings.Contains(lowerMsg, "topology") ||
-		strings.Contains(lowerMsg, "owner")
+		strings.Contains(lowerMsg, "owner") ||
+		strings.Contains(lowerMsg, "kick") ||
+		strings.Contains(lowerMsg, "server-mute")
 
 	var errCh chan error
-	if !isTopologyErr {
+	if !isControlPlaneErr {
 		a.voice.mu.Lock()
 		errCh = a.voice.joinErrCh
 		if errCh != nil {
@@ -1293,7 +1316,7 @@ func (a *App) handleRoomSignalingError(ep protocol.ErrorPayload) {
 	case ep.Code == "upgrade_required":
 		msg = "房间内存在旧版本客户端，需全员升级后才能切换拓扑或转让房主"
 	case ep.Code == "unsupported_type":
-		msg = "当前信令服务端版本较旧，不支持动态拓扑切换或房主转让（请升级服务端至 v0.7.0+）"
+		msg = "当前信令服务端版本较旧，不支持该房间控制功能（请升级服务端）"
 	case strings.Contains(lowerMsg, "topology switch cooldown"):
 		msg = "拓扑切换过于频繁，请稍候再试"
 	case msg == "":
@@ -1390,7 +1413,7 @@ func (a *App) abortSurvivalCleanup(expectedGen uint64) {
 	}
 }
 
-func (a *App) syncRoomVoiceMembers(channelID string, members []protocol.VoiceMember) {
+func (a *App) syncRoomVoiceMembers(channelID string, members []protocol.VoiceMember, serverMutedPeerIDs []uint64) {
 	if channelID == "" {
 		return
 	}
@@ -1398,12 +1421,22 @@ func (a *App) syncRoomVoiceMembers(channelID string, members []protocol.VoiceMem
 	matchesRoom := a.status.Running && a.status.RoomCode == channelID
 	if matchesRoom {
 		next := make(map[uint64]protocol.VoiceMember, len(members))
+		muted := make(map[uint64]bool, len(serverMutedPeerIDs))
+		for _, pid := range serverMutedPeerIDs {
+			if pid != 0 {
+				muted[pid] = true
+			}
+		}
 		for _, m := range members {
 			if m.PeerID != 0 {
 				next[m.PeerID] = m
+				if m.ServerMuted {
+					muted[m.PeerID] = true
+				}
 			}
 		}
 		a.roomVoiceMembers = next
+		a.roomServerMutedPeers = muted
 	}
 	a.mu.Unlock()
 	if matchesRoom {
@@ -1412,7 +1445,7 @@ func (a *App) syncRoomVoiceMembers(channelID string, members []protocol.VoiceMem
 }
 
 func (a *App) handleRoomVoiceRoster(evt protocol.VoiceRosterEvent) {
-	a.syncRoomVoiceMembers(evt.ChannelID, evt.Members)
+	a.syncRoomVoiceMembers(evt.ChannelID, evt.Members, evt.ServerMutedPeerIDs)
 
 	a.voice.mu.Lock()
 	eng := a.voice.engine
@@ -1504,10 +1537,17 @@ func (a *App) leaveVoiceInternal(checkGen bool, expectedGen uint64) error {
 	a.voice.lastBadge = voice.RouteBadge{Mode: voice.BadgeDisconnected, Label: "未连接语音"}
 	a.voice.mu.Unlock()
 
+	clearedRoomVoice := false
 	if inRoom {
 		a.mu.Lock()
 		sig := a.agentSig
 		b := a.bind
+		isOwner, isVoiceHub := a.localVoiceRolesLocked()
+		if !isOwner && !isVoiceHub {
+			a.roomVoiceMembers = nil
+			a.roomServerMutedPeers = nil
+			clearedRoomVoice = true
+		}
 		a.mu.Unlock()
 		if b != nil {
 			b.SetVoiceHandler(nil)
@@ -1527,6 +1567,9 @@ func (a *App) leaveVoiceInternal(checkGen bool, expectedGen uint64) error {
 		_ = eng.Close()
 	}
 
+	if clearedRoomVoice {
+		a.emit("agent:members", a.Members())
+	}
 	a.emit("voice:state", a.VoiceState())
 	return nil
 }
@@ -1611,6 +1654,13 @@ func (a *App) SetVoiceExternalDenoiseKind(kind string) {
 
 // SetVoiceMuted toggles local microphone mute. Unmuting automatically undeafens (matching KOOK/Discord).
 func (a *App) SetVoiceMuted(muted bool) voice.TelemetrySnapshot {
+	if !muted && a.voice.isServerMuted() {
+		a.emit("agent:log", LogEvent{Tag: "voice", Message: "你已被房主禁麦，需等待房主解禁"})
+		snap := a.VoiceState()
+		a.emit("voice:state", snap)
+		return snap
+	}
+
 	a.voice.mu.Lock()
 	a.voice.muted = muted
 	if !muted && a.voice.deafened {

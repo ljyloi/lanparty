@@ -60,6 +60,7 @@ type App struct {
 	hubIP                  string
 	roomLocked             bool
 	roomVoiceMembers       map[uint64]protocol.VoiceMember
+	roomServerMutedPeers   map[uint64]bool
 	kickedMessage          string
 	roster                 []protocol.RoomMember
 	prevStats              map[uint64]peerRateSnap
@@ -176,6 +177,7 @@ type RoomModerationGUIEvent struct {
 	RoomCode string `json:"room_code"`
 	Locked   bool   `json:"locked"`
 	ByName   string `json:"by_name,omitempty"`
+	Reason   string `json:"reason,omitempty"`
 }
 
 type ConnectRequest struct {
@@ -330,6 +332,14 @@ func (a *App) toggleVoiceMuteFromTray() {
 	}
 	inVoice, _, muted, _ := a.voice.trayInfo()
 	if !inVoice {
+		return
+	}
+	if a.voice.isServerMuted() {
+		a.emit("agent:log", LogEvent{Tag: "voice", Message: "你已被房主禁麦，需等待房主解禁"})
+		a.emit("agent:error", map[string]string{
+			"code":    "server_muted",
+			"message": "你已被房主禁麦，需等待房主解禁",
+		})
 		return
 	}
 	a.SetVoiceMuted(!muted)
@@ -714,6 +724,15 @@ func (a *App) Members() []MemberView {
 			voiceMembers[k] = v
 		}
 	}
+	var serverMutedPeers map[uint64]bool
+	if len(a.roomServerMutedPeers) > 0 {
+		serverMutedPeers = make(map[uint64]bool, len(a.roomServerMutedPeers))
+		for k, v := range a.roomServerMutedPeers {
+			if v {
+				serverMutedPeers[k] = true
+			}
+		}
+	}
 	a.mu.Unlock()
 
 	var (
@@ -729,7 +748,7 @@ func (a *App) Members() []MemberView {
 		rates = a.computePeerRates(stats, time.Now())
 	}
 	views := buildMemberViewsWithTopology(roster, localID, localRole, topoMode, ownerID, hubID, paths, strategies, stats, rates)
-	if len(voiceMembers) > 0 {
+	if len(voiceMembers) > 0 || len(serverMutedPeers) > 0 {
 		for i := range views {
 			pid, err := strconv.ParseUint(views[i].PeerID, 10, 64)
 			if err != nil {
@@ -737,7 +756,9 @@ func (a *App) Members() []MemberView {
 			}
 			if vm, ok := voiceMembers[pid]; ok {
 				views[i].InVoice = true
-				views[i].VoiceServerMuted = vm.ServerMuted
+				views[i].VoiceServerMuted = vm.ServerMuted || serverMutedPeers[pid]
+			} else if serverMutedPeers[pid] {
+				views[i].VoiceServerMuted = true
 			}
 		}
 	}
@@ -1012,6 +1033,9 @@ func (a *App) StartAgent(req ConnectRequest) error {
 	a.hubIP = ""
 	a.sessionGen++
 	myGen := a.sessionGen
+	a.roomLocked = false
+	a.roomVoiceMembers = nil
+	a.roomServerMutedPeers = nil
 	a.roster = nil
 	a.prevStats = nil
 	done := a.done
@@ -1157,6 +1181,7 @@ func (a *App) StartAgent(req ConnectRequest) error {
 				RoomCode: evt.RoomCode,
 				Locked:   evt.Locked,
 				ByName:   evt.ByName,
+				Reason:   evt.Reason,
 			})
 		}),
 		agent.WithOnReady(func(resp protocol.RoomJoinedResponse) {
@@ -1320,6 +1345,11 @@ func (a *App) StartAgent(req ConnectRequest) error {
 			a.voice.mu.Unlock()
 			if inRoom && eng != nil {
 				eng.SetSuppressHostRecovery(!isLiveOwner && !isLiveVoiceHub && wantVPS)
+			} else if !isLiveOwner && !isLiveVoiceHub {
+				a.mu.Lock()
+				a.roomVoiceMembers = nil
+				a.roomServerMutedPeers = nil
+				a.mu.Unlock()
 			}
 			a.emit("agent:state", status)
 			a.emit("topology:update", topoEvt)
@@ -1458,6 +1488,7 @@ func (a *App) StartAgent(req ConnectRequest) error {
 			a.hubIP = ""
 			a.roomLocked = false
 			a.roomVoiceMembers = nil
+			a.roomServerMutedPeers = nil
 			kickedMsg := a.kickedMessage
 			a.kickedMessage = ""
 			a.roster = nil

@@ -320,6 +320,7 @@ type RoomModerationUpdate struct {
 	Locked   bool   `json:"locked"`
 	ByPeerID uint64 `json:"by_peer_id,omitempty"`
 	ByName   string `json:"by_name,omitempty"`
+	Reason   string `json:"reason,omitempty"` // "" | "reconnected"
 }
 
 // PunchStartEvent coordinates simultaneous UDP hole punching between two peers,
@@ -604,13 +605,14 @@ type VoiceRouteUpdate struct {
 
 // VoiceJoinedResponse confirms entry into a voice channel and provides relay credentials, roster, and route.
 type VoiceJoinedResponse struct {
-	ChannelID     string           `json:"channel_id"`
-	Title         string           `json:"title"`
-	PeerID        uint64           `json:"peer_id"`
-	RelayToken    uint64           `json:"relay_token"`
-	SurvivalToken string           `json:"survival_token,omitempty"`
-	Route         VoiceRouteUpdate `json:"route"`
-	Members       []VoiceMember    `json:"members"`
+	ChannelID          string           `json:"channel_id"`
+	Title              string           `json:"title"`
+	PeerID             uint64           `json:"peer_id"`
+	RelayToken         uint64           `json:"relay_token"`
+	SurvivalToken      string           `json:"survival_token,omitempty"`
+	Route              VoiceRouteUpdate `json:"route"`
+	Members            []VoiceMember    `json:"members"`
+	ServerMutedPeerIDs []uint64         `json:"server_muted_peer_ids,omitempty"`
 }
 
 // VoiceLeaveRequest leaves the current voice channel (without closing a game room).
@@ -627,8 +629,9 @@ type VoiceStateUpdate struct {
 
 // VoiceRosterEvent broadcasts the live member list of a voice channel.
 type VoiceRosterEvent struct {
-	ChannelID string        `json:"channel_id"`
-	Members   []VoiceMember `json:"members"`
+	ChannelID          string        `json:"channel_id"`
+	Members            []VoiceMember `json:"members"`
+	ServerMutedPeerIDs []uint64      `json:"server_muted_peer_ids,omitempty"`
 }
 
 // VoiceKeyDistribute relays an X25519+ChaCha20-Poly1305 sealed room voice key from the coordinator to a peer.

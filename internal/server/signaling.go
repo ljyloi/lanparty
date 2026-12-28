@@ -889,6 +889,8 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 
 	if topoSnap != nil && member.PeerID == topoSnap.VoiceHubPeerID {
 		s.onRoomHostOnline(req.RoomCode, member.RoomID, member.PeerID, member.VirtualIP, client)
+	} else if topoSnap != nil && member.PeerID == topoSnap.OwnerPeerID {
+		s.syncRoomVoiceRosterToClient(req.RoomCode, member.RoomID, client)
 	}
 
 	action := "joined"
@@ -980,6 +982,9 @@ func (s *Server) onSetRoomLock(client *wsClient, env protocol.Envelope) {
 		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
 		return
 	}
+
+	s.topoMu.Lock()
+	defer s.topoMu.Unlock()
 
 	actorName, changed, err := s.lobby.SetRoomLocked(roomCode, roomID, peerID, req.Locked)
 	if err != nil {
@@ -1203,6 +1208,9 @@ func (s *Server) applyTopologyTransitionLocked(snap *RoomTopologySnapshot, trigg
 			snap.VoiceHubOnline,
 			memberClients[snap.VoiceHubPeerID],
 		)
+	}
+	if ownerClient != nil && (snap.OwnerPeerID != snap.VoiceHubPeerID || snap.PrevVoiceHubPeerID == snap.VoiceHubPeerID) {
+		s.syncRoomVoiceRosterToClient(snap.RoomCode, snap.RoomID, ownerClient)
 	}
 
 	// 3. Broadcast tailored RoomTopologyUpdateEvent (with exact AllowedIPs per recipient).

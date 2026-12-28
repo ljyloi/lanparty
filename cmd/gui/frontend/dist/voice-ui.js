@@ -1744,7 +1744,14 @@
     if (!snap) return;
     const prevConnected = !!voiceState.connected;
     const prevChannelID = voiceState.channel_id || '';
-    const prevPeersKey = JSON.stringify(Object.keys(peerStateByID).sort());
+    const prevServerMuted = !!voiceState.server_muted;
+    const peerSig = function (map) {
+      return Object.keys(map).sort().map(function (id) {
+        const p = map[id];
+        return id + ':' + (p && p.server_muted ? 1 : 0);
+      }).join(',');
+    };
+    const prevPeersKey = peerSig(peerStateByID);
     if (fromLevels && (voiceControlPending > 0 || Date.now() < voiceControlGuardUntil)) {
       snap = Object.assign({}, snap, {
         muted: voiceState.muted,
@@ -1758,12 +1765,15 @@
     if (prevConnected !== !!snap.connected || prevChannelID !== nextChannelID) {
       renderLobbyVoiceChannels();
     }
+    if (prevConnected && !!snap.connected && prevChannelID === nextChannelID && prevServerMuted !== !!snap.server_muted && app()) {
+      app().showToast(snap.server_muted ? '你已被房主强制禁麦' : '房主已解除你的禁麦', !!snap.server_muted);
+    }
     renderActiveVoiceMembers(false);
     if (!snap.connected && !snap.local_preview_only && audioBridge.hasActiveResources()) {
       audioBridge.stop();
     }
-    const nextPeersKey = JSON.stringify(Object.keys(peerStateByID).sort());
-    if ((prevConnected !== !!snap.connected || prevPeersKey !== nextPeersKey) && app()) {
+    const nextPeersKey = peerSig(peerStateByID);
+    if ((prevConnected !== !!snap.connected || prevServerMuted !== !!snap.server_muted || prevPeersKey !== nextPeersKey) && app()) {
       app().rerenderMembers();
     } else {
       updateInlineMemberVoiceIndicators();
@@ -2378,7 +2388,13 @@
         const snap = await backend().SetVoiceMuted(nextMuted);
         voiceControlGuardUntil = Date.now() + 250;
         applyVoiceSnapshot(snap, false);
-        if (app()) app().showToast(snap.muted ? '已闭麦' : '已开麦');
+        if (app()) {
+          if (snap && snap.server_muted) {
+            app().showToast('你已被房主禁麦，需等待房主解禁', true);
+          } else {
+            app().showToast(snap.muted ? '已闭麦' : '已开麦');
+          }
+        }
       } catch (err) {
         voiceState = Object.assign({}, voiceState, { muted: prevMuted, deafened: prevDeafened });
         renderVoiceDock();

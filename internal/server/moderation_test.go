@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -365,5 +366,294 @@ func TestModeration_VoiceServerMutePersistenceAndAuth(t *testing.T) {
 	bobUnmutedRoster, _ := protocol.UnmarshalPayload[protocol.VoiceRosterEvent](readUntilType(t, wsBob, protocol.MsgVoiceRoster))
 	if len(bobUnmutedRoster.Members) != 1 || bobUnmutedRoster.Members[0].ServerMuted {
 		t.Fatalf("expected Bob ServerMuted=false after owner unmute, got %+v", bobUnmutedRoster)
+	}
+}
+
+func TestModeration_VPSSFUServerMuteDropsAndUnmutes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := DefaultConfig()
+	cfg.HTTPAddr = "127.0.0.1:0"
+	cfg.UDPAddr = "127.0.0.1:0"
+	cfg.GroupSecret = "vpsmute-sec"
+
+	srv := New(cfg)
+	httpAddr, udpAddr, _, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayUDP, err := net.ResolveUDPAddr("udp", udpAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wsOwner := dialTestWS(t, httpAddr)
+	defer wsOwner.Close()
+	wsBob := dialTestWS(t, httpAddr)
+	defer wsBob.Close()
+	wsCarol := dialTestWS(t, httpAddr)
+	defer wsCarol.Close()
+
+	sendEnvelope(t, wsOwner, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		GroupSecret: "vpsmute-sec", RoomCode: "vpsmute-room", Role: protocol.RoleHost,
+		PlayerName: "Alice", WGPubKey: "wg-a", SupportsDynamicTopology: true,
+	})
+	_, _ = protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, wsOwner, protocol.MsgRoomJoined))
+
+	sendEnvelope(t, wsBob, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		GroupSecret: "vpsmute-sec", RoomCode: "vpsmute-room", Role: protocol.RoleGuest,
+		PlayerName: "Bob", WGPubKey: "wg-b", SupportsDynamicTopology: true,
+	})
+	joinedBob, _ := protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, wsBob, protocol.MsgRoomJoined))
+
+	sendEnvelope(t, wsCarol, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		GroupSecret: "vpsmute-sec", RoomCode: "vpsmute-room", Role: protocol.RoleGuest,
+		PlayerName: "Carol", WGPubKey: "wg-c", SupportsDynamicTopology: true,
+	})
+	_, _ = protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, wsCarol, protocol.MsgRoomJoined))
+
+	// Bob and Carol join room voice (route defaults to VPS SFU).
+	sendEnvelope(t, wsBob, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID: "vpsmute-room", VoicePubKey: "vpk-b", SupportsOpus: true,
+	})
+	voiceB, _ := protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](readUntilType(t, wsBob, protocol.MsgVoiceJoined))
+
+	sendEnvelope(t, wsCarol, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID: "vpsmute-room", VoicePubKey: "vpk-c", SupportsOpus: true,
+	})
+	voiceC, _ := protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](readUntilType(t, wsCarol, protocol.MsgVoiceJoined))
+
+	bindVoiceUDP := func(token, chanID, peerID uint64) *net.UDPConn {
+		t.Helper()
+		conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 512)
+		ping := protocol.EncodeVoicePingFrame(protocol.VoicePingFrame{
+			SessionToken: token, ChannelID: chanID, SenderPeerID: peerID, Nonce: 1,
+		})
+		if _, err := conn.WriteToUDP(ping, relayUDP); err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		n, _, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("read challenge pong: %v", err)
+		}
+		pong, err := protocol.DecodeVoicePingFrame(buf[:n])
+		if err != nil || !pong.IsPong || pong.Challenge == 0 {
+			t.Fatalf("unexpected challenge pong: %+v err=%v", pong, err)
+		}
+		echo := protocol.EncodeVoicePingFrame(protocol.VoicePingFrame{
+			SessionToken: token, ChannelID: chanID, SenderPeerID: peerID, Nonce: 2, Challenge: pong.Challenge,
+		})
+		if _, err := conn.WriteToUDP(echo, relayUDP); err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		n, _, err = conn.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("read bound pong: %v", err)
+		}
+		pong2, err := protocol.DecodeVoicePingFrame(buf[:n])
+		if err != nil || !pong2.IsPong || pong2.Challenge != 0 {
+			t.Fatalf("expected bound pong with zero challenge, got %+v err=%v", pong2, err)
+		}
+		return conn
+	}
+
+	udpBob := bindVoiceUDP(voiceB.RelayToken, voiceB.Route.VPSChannelID, voiceB.PeerID)
+	defer udpBob.Close()
+	udpCarol := bindVoiceUDP(voiceC.RelayToken, voiceC.Route.VPSChannelID, voiceC.PeerID)
+	defer udpCarol.Close()
+
+	// Owner server-mutes Bob -> VPS SFU must drop Bob's PacketVoiceData while still answering VoicePing.
+	sendEnvelope(t, wsOwner, protocol.MsgVoiceMuteMember, protocol.VoiceMuteMemberRequest{
+		ChannelID: "vpsmute-room", TargetPeerID: joinedBob.PeerID, ServerMuted: true,
+	})
+	_ = readUntilType(t, wsBob, protocol.MsgVoiceRoster)
+	_ = readUntilType(t, wsCarol, protocol.MsgVoiceRoster)
+
+	buf := make([]byte, 512)
+	pingMuted := protocol.EncodeVoicePingFrame(protocol.VoicePingFrame{
+		SessionToken: voiceB.RelayToken, ChannelID: voiceB.Route.VPSChannelID, SenderPeerID: voiceB.PeerID, Nonce: 99,
+	})
+	_, _ = udpBob.WriteToUDP(pingMuted, relayUDP)
+	_ = udpBob.SetReadDeadline(time.Now().Add(time.Second))
+	if n, _, err := udpBob.ReadFromUDP(buf); err != nil || protocol.ClassifyPacket(buf[:n]) != protocol.PacketVoicePong {
+		t.Fatalf("expected VPS SFU to answer VoicePing for muted Bob, n=%d err=%v", n, err)
+	}
+
+	voicePkt := protocol.EncodeVoiceFrame(protocol.VoiceFrame{
+		SessionToken: voiceB.RelayToken,
+		ChannelID:    voiceB.Route.VPSChannelID,
+		SenderPeerID: voiceB.PeerID,
+		Epoch:        1,
+		Seq:          1,
+		Timestamp:    960,
+		Payload:      []byte("forged-audio-from-muted-bob"),
+	})
+	_, _ = udpBob.WriteToUDP(voicePkt, relayUDP)
+	_ = udpCarol.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	if n, _, err := udpCarol.ReadFromUDP(buf); err == nil {
+		t.Fatalf("expected VPS SFU to drop PacketVoiceData from muted Bob, but Carol received %d bytes", n)
+	}
+
+	// Owner unmutes Bob -> VPS SFU immediately resumes forwarding Bob's PacketVoiceData to Carol.
+	sendEnvelope(t, wsOwner, protocol.MsgVoiceMuteMember, protocol.VoiceMuteMemberRequest{
+		ChannelID: "vpsmute-room", TargetPeerID: joinedBob.PeerID, ServerMuted: false,
+	})
+	_ = readUntilType(t, wsBob, protocol.MsgVoiceRoster)
+	_ = readUntilType(t, wsCarol, protocol.MsgVoiceRoster)
+
+	_, _ = udpBob.WriteToUDP(voicePkt, relayUDP)
+	_ = udpCarol.SetReadDeadline(time.Now().Add(time.Second))
+	if n, _, err := udpCarol.ReadFromUDP(buf); err != nil || protocol.ClassifyPacket(buf[:n]) != protocol.PacketVoiceData {
+		t.Fatalf("expected VPS SFU to forward Bob's PacketVoiceData after unmute, n=%d err=%v", n, err)
+	}
+}
+
+func TestModeration_NonVoiceOwnerTransferSyncAndOutOfVoiceUnmute(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := DefaultConfig()
+	cfg.HTTPAddr = "127.0.0.1:0"
+	cfg.UDPAddr = "127.0.0.1:0"
+	cfg.GroupSecret = "xfer-sec"
+
+	srv := New(cfg)
+	httpAddr, _, _, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wsAlice := dialTestWS(t, httpAddr)
+	defer wsAlice.Close()
+	wsBob := dialTestWS(t, httpAddr)
+	defer wsBob.Close()
+	wsCarol := dialTestWS(t, httpAddr)
+	defer wsCarol.Close()
+
+	sendEnvelope(t, wsAlice, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		GroupSecret: "xfer-sec", RoomCode: "xfer-room", Role: protocol.RoleHost,
+		PlayerName: "Alice", WGPubKey: "wg-a", SupportsDynamicTopology: true,
+	})
+	_, _ = protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, wsAlice, protocol.MsgRoomJoined))
+
+	sendEnvelope(t, wsBob, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		GroupSecret: "xfer-sec", RoomCode: "xfer-room", Role: protocol.RoleGuest,
+		PlayerName: "Bob", WGPubKey: "wg-b", SupportsDynamicTopology: true,
+	})
+	joinedBob, _ := protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, wsBob, protocol.MsgRoomJoined))
+
+	sendEnvelope(t, wsCarol, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		GroupSecret: "xfer-sec", RoomCode: "xfer-room", Role: protocol.RoleGuest,
+		PlayerName: "Carol", WGPubKey: "wg-c", SupportsDynamicTopology: true,
+	})
+	joinedCarol, _ := protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, wsCarol, protocol.MsgRoomJoined))
+
+	// Carol joins room voice; Alice mutes Carol; Carol then leaves voice while still in room.
+	sendEnvelope(t, wsCarol, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID: "xfer-room", VoicePubKey: "vpk-c", SupportsOpus: true,
+	})
+	_, _ = protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](readUntilType(t, wsCarol, protocol.MsgVoiceJoined))
+	_ = readUntilType(t, wsAlice, protocol.MsgVoiceRoster)
+
+	sendEnvelope(t, wsAlice, protocol.MsgVoiceMuteMember, protocol.VoiceMuteMemberRequest{
+		ChannelID: "xfer-room", TargetPeerID: joinedCarol.PeerID, ServerMuted: true,
+	})
+	mutedEvt, _ := protocol.UnmarshalPayload[protocol.VoiceRosterEvent](readUntilType(t, wsAlice, protocol.MsgVoiceRoster))
+	if len(mutedEvt.ServerMutedPeerIDs) != 1 || mutedEvt.ServerMutedPeerIDs[0] != joinedCarol.PeerID {
+		t.Fatalf("expected ServerMutedPeerIDs=[Carol], got %+v", mutedEvt.ServerMutedPeerIDs)
+	}
+
+	sendEnvelope(t, wsCarol, protocol.MsgVoiceLeave, protocol.VoiceLeaveRequest{ChannelID: "xfer-room"})
+	afterLeaveEvt, _ := protocol.UnmarshalPayload[protocol.VoiceRosterEvent](readUntilType(t, wsAlice, protocol.MsgVoiceRoster))
+	if len(afterLeaveEvt.Members) != 0 || len(afterLeaveEvt.ServerMutedPeerIDs) != 1 || afterLeaveEvt.ServerMutedPeerIDs[0] != joinedCarol.PeerID {
+		t.Fatalf("expected Carol to remain in ServerMutedPeerIDs after leaving voice, got %+v", afterLeaveEvt)
+	}
+
+	// Alice transfers ownership to Bob in Star mode (Alice remains Star Hub; Bob is NOT in voice).
+	sendEnvelope(t, wsAlice, protocol.MsgRoomTransferOwner, protocol.RoomTransferOwnerRequest{
+		TargetPeerID: joinedBob.PeerID,
+	})
+	bobSyncedRoster, _ := protocol.UnmarshalPayload[protocol.VoiceRosterEvent](readUntilType(t, wsBob, protocol.MsgVoiceRoster))
+	if len(bobSyncedRoster.ServerMutedPeerIDs) != 1 || bobSyncedRoster.ServerMutedPeerIDs[0] != joinedCarol.PeerID {
+		t.Fatalf("expected new non-hub owner Bob to receive ServerMutedPeerIDs=[Carol], got %+v", bobSyncedRoster)
+	}
+
+	// Bob unmutes Carol while Carol is STILL outside voice -> Bob receives updated VoiceRosterEvent with empty ServerMutedPeerIDs.
+	sendEnvelope(t, wsBob, protocol.MsgVoiceMuteMember, protocol.VoiceMuteMemberRequest{
+		ChannelID: "xfer-room", TargetPeerID: joinedCarol.PeerID, ServerMuted: false,
+	})
+	bobUnmutedEvt, _ := protocol.UnmarshalPayload[protocol.VoiceRosterEvent](readUntilType(t, wsBob, protocol.MsgVoiceRoster))
+	if len(bobUnmutedEvt.ServerMutedPeerIDs) != 0 {
+		t.Fatalf("expected empty ServerMutedPeerIDs after out-of-voice unmute, got %+v", bobUnmutedEvt)
+	}
+
+	// Carol rejoins voice -> ServerMuted must be false.
+	sendEnvelope(t, wsCarol, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID: "xfer-room", VoicePubKey: "vpk-c", SupportsOpus: true,
+	})
+	carolRejoined, _ := protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](readUntilType(t, wsCarol, protocol.MsgVoiceJoined))
+	if len(carolRejoined.Members) != 1 || carolRejoined.Members[0].ServerMuted || len(carolRejoined.ServerMutedPeerIDs) != 0 {
+		t.Fatalf("expected Carol unmuted on rejoin, got %+v", carolRejoined)
+	}
+}
+
+func TestModeration_RoomClosedClearsServerMutesOnSurvivingVoice(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := DefaultConfig()
+	cfg.HTTPAddr = "127.0.0.1:0"
+	cfg.UDPAddr = "127.0.0.1:0"
+	cfg.GroupSecret = "closemute-sec"
+
+	srv := New(cfg)
+	httpAddr, _, _, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wsOwner := dialTestWS(t, httpAddr)
+	defer wsOwner.Close()
+	wsBob := dialTestWS(t, httpAddr)
+	defer wsBob.Close()
+
+	sendEnvelope(t, wsOwner, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		GroupSecret: "closemute-sec", RoomCode: "closemute-room", Role: protocol.RoleHost,
+		PlayerName: "Alice", WGPubKey: "wg-a", SupportsDynamicTopology: true,
+	})
+	joinedOwner, _ := protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, wsOwner, protocol.MsgRoomJoined))
+
+	sendEnvelope(t, wsBob, protocol.MsgJoinRoom, protocol.JoinRoomRequest{
+		GroupSecret: "closemute-sec", RoomCode: "closemute-room", Role: protocol.RoleGuest,
+		PlayerName: "Bob", WGPubKey: "wg-b", SupportsDynamicTopology: true,
+	})
+	joinedBob, _ := protocol.UnmarshalPayload[protocol.RoomJoinedResponse](readUntilType(t, wsBob, protocol.MsgRoomJoined))
+
+	sendEnvelope(t, wsBob, protocol.MsgVoiceJoin, protocol.VoiceJoinRequest{
+		ChannelID: "closemute-room", VoicePubKey: "vpk-b", SupportsOpus: true,
+	})
+	_, _ = protocol.UnmarshalPayload[protocol.VoiceJoinedResponse](readUntilType(t, wsBob, protocol.MsgVoiceJoined))
+	_ = readUntilType(t, wsOwner, protocol.MsgVoiceRoster)
+
+	sendEnvelope(t, wsOwner, protocol.MsgVoiceMuteMember, protocol.VoiceMuteMemberRequest{
+		ChannelID: "closemute-room", TargetPeerID: joinedBob.PeerID, ServerMuted: true,
+	})
+	bobMuted, _ := protocol.UnmarshalPayload[protocol.VoiceRosterEvent](readUntilType(t, wsBob, protocol.MsgVoiceRoster))
+	if len(bobMuted.Members) != 1 || !bobMuted.Members[0].ServerMuted {
+		t.Fatalf("expected Bob muted before room close, got %+v", bobMuted)
+	}
+
+	// Simulate permanent room teardown while Bob's voice channel survives on VPS SFU.
+	srv.onRoomClosedVoice("closemute-room", joinedOwner.PeerID*0) // roomID=0 matches channel directly
+	bobAfterClose, _ := protocol.UnmarshalPayload[protocol.VoiceRosterEvent](readUntilType(t, wsBob, protocol.MsgVoiceRoster))
+	if len(bobAfterClose.Members) != 1 || bobAfterClose.Members[0].ServerMuted || len(bobAfterClose.ServerMutedPeerIDs) != 0 {
+		t.Fatalf("expected surviving voice member to be unmuted on room close, got %+v", bobAfterClose)
 	}
 }

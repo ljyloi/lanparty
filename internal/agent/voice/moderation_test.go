@@ -210,3 +210,77 @@ func TestHostSFU_DropsServerMutedPeerDataButRepliesToPing(t *testing.T) {
 		t.Fatalf("expected forwarded VoiceData after unmute, n=%d err=%v", n, err)
 	}
 }
+
+func TestVoiceEngine_ServerMuteFlushesBufferedPlayback(t *testing.T) {
+	receiver, err := NewEngine(Config{
+		LocalPeerID:  202,
+		SessionToken: 9002,
+		Codec:        protocol.VoiceCodecADPCM24k,
+		Settings:     DefaultSettings(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.Close()
+
+	var key [32]byte
+	for i := range key {
+		key[i] = byte(i + 7)
+	}
+	if err := receiver.cipher.SetEpochKey(1, key); err != nil {
+		t.Fatal(err)
+	}
+
+	receiver.ApplyRouteUpdate(protocol.VoiceRouteUpdate{
+		ChannelID:    "room-flush",
+		ActiveHub:    protocol.VoiceHubVPS,
+		VPSChannelID: 99,
+		Codec:        protocol.VoiceCodecADPCM24k,
+	})
+	receiver.ApplyRoster(protocol.VoiceRosterEvent{
+		ChannelID: "room-flush",
+		Members: []protocol.VoiceMember{
+			{PeerID: 101, PlayerName: "Speaker", ServerMuted: false},
+			{PeerID: 202, PlayerName: "Listener", ServerMuted: false},
+		},
+	})
+
+	// Push several loud audio frames into peer 101's jitter buffer while unmuted.
+	adpcm := NewADPCM24kCodec()
+	loud := makeLoudSpeechFrame()
+	flags := protocol.WithVoiceCodec(protocol.VoiceFlagSpeaking, protocol.VoiceCodecADPCM24k)
+	for seq := uint16(1); seq <= 5; seq++ {
+		rawPayload := adpcm.Encode(loud)
+		epoch, ct, err := receiver.cipher.EncryptVoice(99, 101, seq, uint32(seq)*FrameSamples, flags, rawPayload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire := protocol.EncodeVoiceFrame(protocol.VoiceFrame{
+			SessionToken: 9001,
+			ChannelID:    99,
+			SenderPeerID: 101,
+			Epoch:        epoch,
+			Seq:          seq,
+			Timestamp:    uint32(seq) * FrameSamples,
+			Flags:        flags,
+			Payload:      ct,
+		})
+		receiver.HandleInboundUDP(protocol.PacketVoiceData, nil, wire)
+	}
+
+	// Transition peer 101 to ServerMuted=true; buffered audio must be flushed immediately.
+	receiver.ApplyRoster(protocol.VoiceRosterEvent{
+		ChannelID: "room-flush",
+		Members: []protocol.VoiceMember{
+			{PeerID: 101, PlayerName: "Speaker", ServerMuted: true},
+			{PeerID: 202, PlayerName: "Listener", ServerMuted: false},
+		},
+	})
+
+	for i := 0; i < 4; i++ {
+		mixed := receiver.PullPlaybackPCM()
+		if rms := FrameRMS(mixed); rms > 0.0001 {
+			t.Fatalf("expected silent playback immediately after server-mute flush (frame %d rms=%f)", i, rms)
+		}
+	}
+}

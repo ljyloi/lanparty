@@ -52,6 +52,7 @@ type voiceSession struct {
 	PeerID       uint64
 	SessionToken uint64
 	ChannelID    uint64
+	Muted        bool
 	Addr         *net.UDPAddr
 	path         udpPacketPath
 	writeOOB     []byte
@@ -475,7 +476,14 @@ func (r *RelayServer) removeVoiceSessionLocked(sess *voiceSession) {
 // RegisterVoiceSession authorizes a peer to participate in a VPS voice SFU channel.
 // Voice sessions are tracked independently from game-room relay sessions so lobby-only
 // voice clients and surviving voice channels after game-room close continue uninterrupted.
+// RegisterVoiceSession registers a peer's VPS voice SFU session for channelID.
 func (r *RelayServer) RegisterVoiceSession(channelID, peerID, token uint64) {
+	r.RegisterVoiceSessionWithMute(channelID, peerID, token, false)
+}
+
+// RegisterVoiceSessionWithMute atomically registers a peer's VPS voice SFU session with its initial
+// server-muted state so a muted peer never has an unmuted forwarding window on join.
+func (r *RelayServer) RegisterVoiceSessionWithMute(channelID, peerID, token uint64, muted bool) {
 	if channelID == 0 || peerID == 0 || token == 0 {
 		return
 	}
@@ -489,6 +497,7 @@ func (r *RelayServer) RegisterVoiceSession(channelID, peerID, token uint64) {
 	)
 	if existing, ok := r.voiceByPeer[peerID]; ok {
 		if existing.ChannelID == channelID && existing.SessionToken == token {
+			existing.Muted = muted
 			return
 		}
 		// Only inherit an address that already passed voice return-routability verification.
@@ -505,6 +514,7 @@ func (r *RelayServer) RegisterVoiceSession(channelID, peerID, token uint64) {
 		PeerID:       peerID,
 		SessionToken: token,
 		ChannelID:    channelID,
+		Muted:        muted,
 		Addr:         prevAddr,
 		path:         prevPath,
 		writeOOB:     prevOOB,
@@ -517,6 +527,34 @@ func (r *RelayServer) RegisterVoiceSession(channelID, peerID, token uint64) {
 		r.voiceChannels[channelID] = ch
 	}
 	ch[peerID] = sess
+}
+
+// SetVoiceSessionMuted updates the server-muted forwarding flag on a peer's VPS SFU voice session.
+func (r *RelayServer) SetVoiceSessionMuted(channelID, peerID uint64, muted bool) {
+	if channelID == 0 || peerID == 0 {
+		return
+	}
+	r.mu.Lock()
+	if ch := r.voiceChannels[channelID]; ch != nil {
+		if sess, ok := ch[peerID]; ok {
+			sess.Muted = muted
+		}
+	}
+	r.mu.Unlock()
+}
+
+// ClearVoiceChannelMutes clears server-muted flags for all sessions in a voice channel (e.g. on ownerless survival).
+func (r *RelayServer) ClearVoiceChannelMutes(channelID uint64) {
+	if channelID == 0 {
+		return
+	}
+	r.mu.Lock()
+	if ch := r.voiceChannels[channelID]; ch != nil {
+		for _, sess := range ch {
+			sess.Muted = false
+		}
+	}
+	r.mu.Unlock()
 }
 
 // UnregisterVoiceSession revokes a peer's VPS voice SFU session for channelID.
@@ -978,7 +1016,7 @@ func (r *RelayServer) forwardVoice(conn *net.UDPConn, src *net.UDPAddr, path udp
 		sender.writeOOB = udpPathControlMessage(src, path)
 	}
 
-	if payloadLen == 0 {
+	if payloadLen == 0 || sender.Muted {
 		r.mu.Unlock()
 		return
 	}

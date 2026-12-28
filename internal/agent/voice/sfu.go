@@ -217,6 +217,50 @@ func (s *HostSFU) SetMutedPeers(peerIDs []uint64) {
 	s.mu.Unlock()
 }
 
+// SetMemberState atomically updates the authorized voice channel members, their
+// VirtualIP bindings, and the server-muted peer set under a single lock acquisition.
+func (s *HostSFU) SetMemberState(members map[uint64]net.IP, mutedPeerIDs []uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.strictMembers = true
+	nextMembers := make(map[uint64]struct{}, len(members))
+	nextIPs := make(map[uint64]net.IP, len(members))
+	for id, ip := range members {
+		if id == 0 {
+			continue
+		}
+		nextMembers[id] = struct{}{}
+		if ip != nil && !ip.IsUnspecified() {
+			nextIPs[id] = append(net.IP(nil), ip...)
+		}
+	}
+	nextMuted := make(map[uint64]bool, len(mutedPeerIDs))
+	for _, id := range mutedPeerIDs {
+		if id != 0 {
+			if _, ok := nextMembers[id]; ok {
+				nextMuted[id] = true
+			}
+		}
+	}
+
+	s.members = nextMembers
+	s.memberIPs = nextIPs
+	s.mutedPeers = nextMuted
+
+	for id, addr := range s.peerAddrs {
+		if _, ok := nextMembers[id]; !ok {
+			delete(s.peerAddrs, id)
+			continue
+		}
+		if expectedIP, hasIP := nextIPs[id]; hasIP {
+			if addr == nil || !s.ipAllowedLocked(addr.IP, expectedIP) {
+				delete(s.peerAddrs, id)
+			}
+		}
+	}
+}
+
 // Stats returns a snapshot of HostSFU forwarding counters.
 func (s *HostSFU) Stats() HostSFUStats {
 	s.mu.RLock()
