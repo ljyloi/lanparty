@@ -110,6 +110,14 @@ type FrameReceiver struct {
 	framesDelivered atomic.Uint64
 	nacksSent       atomic.Uint64
 	plisSent        atomic.Uint64
+
+	audioMu             sync.Mutex
+	audioClosed         bool
+	audioOpusInitFailed bool
+	audioOpusDec        *StereoOpusCodec
+	hasAudioSeq         bool
+	lastAudioSeq        uint32
+	lastAudioCodec      protocol.StreamAudioCodec
 }
 
 // NewFrameReceiver creates a FrameReceiver for an active subscription.
@@ -138,6 +146,21 @@ func NewFrameReceiver(cfg ReceiverConfig) *FrameReceiver {
 		frames:             make(map[uint32]*frameAssembler),
 		subscribedAt:       now,
 		lastReportAt:       now,
+	}
+}
+
+// Close releases any lazily instantiated audio decoder resources (such as the Stereo Opus WASM module).
+func (r *FrameReceiver) Close() {
+	if r == nil {
+		return
+	}
+	r.audioMu.Lock()
+	r.audioClosed = true
+	dec := r.audioOpusDec
+	r.audioOpusDec = nil
+	r.audioMu.Unlock()
+	if dec != nil {
+		_ = dec.Close()
 	}
 }
 
@@ -184,16 +207,8 @@ func (r *FrameReceiver) OnPacket(hdr PacketHeader, payload []byte, now time.Time
 		onAudio := r.onAudio
 		streamID := r.streamID
 		r.mu.Unlock()
-		if onAudio != nil && len(payload) >= streamAudioADPCMHeaderSize {
-			if pcm, err := DecodeStereoADPCM(payload); err == nil && len(pcm) > 0 {
-				onAudio(DecodedAudio{
-					StreamID:    streamID,
-					TimestampUs: hdr.TimestampUs,
-					SampleRate:  StreamAudioSampleRate,
-					Channels:    StreamAudioChannels,
-					PCM:         pcm,
-				})
-			}
+		if onAudio != nil && len(payload) > 0 {
+			r.decodeAndDeliverAudio(hdr, payload, streamID, onAudio)
 		}
 		return
 	}
@@ -565,6 +580,120 @@ func (r *FrameReceiver) Stats() ReceiverStats {
 		LossPermille:    loss,
 		RTTMs:           rtt,
 		RecvKbps:        kbps,
+	}
+}
+
+func (r *FrameReceiver) decodeAndDeliverAudio(hdr PacketHeader, payload []byte, streamID string, onAudio func(DecodedAudio)) {
+	codec := hdr.AudioCodec()
+	if codec != protocol.StreamAudioCodecOpus {
+		if len(payload) < streamAudioADPCMHeaderSize {
+			return
+		}
+		var pcm []int16
+		r.audioMu.Lock()
+		if r.audioClosed || (r.hasAudioSeq && !seqGreater(hdr.Seq, r.lastAudioSeq)) {
+			r.audioMu.Unlock()
+			return
+		}
+		if decoded, err := DecodeStereoADPCM(payload); err == nil && len(decoded) > 0 {
+			pcm = decoded
+			r.hasAudioSeq = true
+			r.lastAudioSeq = hdr.Seq
+			r.lastAudioCodec = protocol.StreamAudioCodecADPCM
+		}
+		r.audioMu.Unlock()
+		if len(pcm) > 0 {
+			onAudio(DecodedAudio{
+				StreamID:    streamID,
+				TimestampUs: hdr.TimestampUs,
+				SampleRate:  StreamAudioSampleRate,
+				Channels:    StreamAudioChannels,
+				PCM:         pcm,
+			})
+		}
+		return
+	}
+
+	const frameDurUs = uint32(StreamAudioFrameSamplesPerCh * 1_000_000 / StreamAudioSampleRate)
+	var frames []DecodedAudio
+
+	r.audioMu.Lock()
+	if r.audioClosed || r.audioOpusInitFailed {
+		r.audioMu.Unlock()
+		return
+	}
+	if r.hasAudioSeq && !seqGreater(hdr.Seq, r.lastAudioSeq) {
+		r.audioMu.Unlock()
+		return
+	}
+	gap := uint32(1)
+	if r.hasAudioSeq && r.lastAudioCodec == protocol.StreamAudioCodecOpus {
+		gap = hdr.Seq - r.lastAudioSeq
+	}
+	if r.audioOpusDec == nil {
+		dec, err := NewStereoOpusCodec(StreamAudioOpusBitrateKbps)
+		if err != nil {
+			r.audioOpusInitFailed = true
+			r.audioMu.Unlock()
+			return
+		}
+		r.audioOpusDec = dec
+	}
+	dec := r.audioOpusDec
+
+	// Recover small packet gaps using Opus PLC (for earlier lost frames) + DecodeFEC for seq-1.
+	// Note: at 128 kbps stereo AppAudio (CELT-only), DecodeFEC gracefully falls back to smooth CELT PLC,
+	// while LBRR In-Band FEC activates automatically if libopus enters Hybrid/SILK mode.
+	if gap == 2 {
+		if fecPCM, err := dec.DecodeFEC(payload, StreamAudioFrameSamplesPerCh); err == nil && len(fecPCM) > 0 {
+			frames = append(frames, DecodedAudio{
+				StreamID:    streamID,
+				TimestampUs: hdr.TimestampUs - frameDurUs,
+				SampleRate:  StreamAudioSampleRate,
+				Channels:    StreamAudioChannels,
+				PCM:         fecPCM,
+			})
+		}
+	} else if gap > 2 && gap <= 4 {
+		plcCount := gap - 2
+		for i := uint32(0); i < plcCount; i++ {
+			if plcPCM, err := dec.DecodePLC(StreamAudioFrameSamplesPerCh); err == nil && len(plcPCM) > 0 {
+				frames = append(frames, DecodedAudio{
+					StreamID:    streamID,
+					TimestampUs: hdr.TimestampUs - (gap-1-i)*frameDurUs,
+					SampleRate:  StreamAudioSampleRate,
+					Channels:    StreamAudioChannels,
+					PCM:         plcPCM,
+				})
+			}
+		}
+		if fecPCM, err := dec.DecodeFEC(payload, StreamAudioFrameSamplesPerCh); err == nil && len(fecPCM) > 0 {
+			frames = append(frames, DecodedAudio{
+				StreamID:    streamID,
+				TimestampUs: hdr.TimestampUs - frameDurUs,
+				SampleRate:  StreamAudioSampleRate,
+				Channels:    StreamAudioChannels,
+				PCM:         fecPCM,
+			})
+		}
+	}
+
+	if pcm, err := dec.Decode(payload); err == nil && len(pcm) > 0 {
+		frames = append(frames, DecodedAudio{
+			StreamID:    streamID,
+			TimestampUs: hdr.TimestampUs,
+			SampleRate:  StreamAudioSampleRate,
+			Channels:    StreamAudioChannels,
+			PCM:         pcm,
+		})
+		r.hasAudioSeq = true
+		r.lastAudioSeq = hdr.Seq
+		r.lastAudioCodec = protocol.StreamAudioCodecOpus
+	}
+	r.audioMu.Unlock()
+
+	for _, f := range frames {
+		onAudio(f)
 	}
 }
 

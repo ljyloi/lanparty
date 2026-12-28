@@ -149,7 +149,6 @@ type darwinVideoSource struct {
 	fallback *SyntheticSource
 	fbCancel context.CancelFunc
 	audioMu  sync.Mutex
-	adpcm    *StereoADPCMCodec
 	audioBuf []int16
 }
 
@@ -167,7 +166,6 @@ func newDarwinVideoSource(req protocol.StreamStartRequest, target ABRTarget) *da
 		audioEnabled: req.AudioEnabled,
 		codec:        codec,
 		target:       target,
-		adpcm:        NewStereoADPCMCodec(),
 		audioBuf:     make([]int16, 0, StreamAudioFrameSamplesPerCh*StreamAudioChannels*4),
 	}
 }
@@ -462,15 +460,14 @@ func lpDarwinOnAudioPCM(
 	var outFrames []AudioFrame
 	baseTs := uint32(tsUs)
 	for len(s.audioBuf) >= frameSamples {
-		encoded := s.adpcm.Encode(s.audioBuf[:frameSamples])
-		if len(encoded) > 0 {
-			outFrames = append(outFrames, AudioFrame{
-				TimestampUs: baseTs + uint32(len(outFrames))*frameDurUs,
-				SampleRate:  StreamAudioSampleRate,
-				Channels:    StreamAudioChannels,
-				Payload:     encoded,
-			})
-		}
+		framePCM := make([]int16, frameSamples)
+		copy(framePCM, s.audioBuf[:frameSamples])
+		outFrames = append(outFrames, AudioFrame{
+			TimestampUs: baseTs + uint32(len(outFrames))*frameDurUs,
+			SampleRate:  StreamAudioSampleRate,
+			Channels:    StreamAudioChannels,
+			PCM:         framePCM,
+		})
 		rem := copy(s.audioBuf, s.audioBuf[frameSamples:])
 		s.audioBuf = s.audioBuf[:rem]
 	}

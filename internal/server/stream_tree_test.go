@@ -407,3 +407,143 @@ func TestStreamReportParentAuthUnlimitedBudgetAndGhostPruning(t *testing.T) {
 		t.Fatalf("expected 2 placed viewers after all relays opted out, got %d", prunedEvt.Stream.ViewerCount)
 	}
 }
+
+func TestLobbyStreamAudioCodecNegotiation(t *testing.T) {
+	l := NewLobby("", 16)
+	host, guests := addStreamTestRoom(t, l, "AUD1", []struct {
+		name string
+		eps  protocol.Endpoints
+	}{
+		{name: "NewViewer", eps: protocol.Endpoints{V4: "2.2.2.2:5001", NATType: protocol.NATCone}},
+		{name: "OldViewer", eps: protocol.Endpoints{V4: "3.3.3.3:5002", NATType: protocol.NATCone}},
+	})
+	gOpus, gLegacy := guests[0], guests[1]
+
+	// 1. Opus-capable broadcaster starts stream -> defaults to Opus.
+	evt, err := l.StartStream("AUD1", host.PeerID, protocol.StreamStartRequest{
+		Codec:             protocol.StreamCodecH264,
+		Encoders:          []protocol.StreamCodec{protocol.StreamCodecH264},
+		AudioEnabled:      true,
+		SupportsAudioOpus: true,
+	})
+	if err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+	if evt.Topology.NegotiatedAudioCodec != protocol.StreamAudioCodecOpus || evt.Stream.AudioCodec != protocol.StreamAudioCodecOpus {
+		t.Fatalf("initial audio codec = (%q, %q), want opus", evt.Topology.NegotiatedAudioCodec, evt.Stream.AudioCodec)
+	}
+
+	// 2. Opus-capable viewer subscribes -> stays Opus.
+	evt, err = l.SubscribeStream("AUD1", gOpus.PeerID, protocol.StreamSubscribeRequest{
+		HWDecoders:        []protocol.StreamCodec{protocol.StreamCodecH264},
+		SupportsAudioOpus: true,
+	})
+	if err != nil {
+		t.Fatalf("SubscribeStream gOpus: %v", err)
+	}
+	if evt.Topology.NegotiatedAudioCodec != protocol.StreamAudioCodecOpus {
+		t.Fatalf("audio codec with Opus viewer = %q, want opus", evt.Topology.NegotiatedAudioCodec)
+	}
+
+	// 3. Legacy v0.8.x viewer (SupportsAudioOpus=false) subscribes -> downgrades to ADPCM.
+	evt, err = l.SubscribeStream("AUD1", gLegacy.PeerID, protocol.StreamSubscribeRequest{
+		HWDecoders:        []protocol.StreamCodec{protocol.StreamCodecH264},
+		SupportsAudioOpus: false,
+	})
+	if err != nil {
+		t.Fatalf("SubscribeStream gLegacy: %v", err)
+	}
+	if evt.Topology.NegotiatedAudioCodec != protocol.StreamAudioCodecADPCM || evt.Stream.AudioCodec != protocol.StreamAudioCodecADPCM {
+		t.Fatalf("audio codec with legacy viewer = (%q, %q), want adpcm", evt.Topology.NegotiatedAudioCodec, evt.Stream.AudioCodec)
+	}
+
+	// 4. Legacy viewer unsubscribes -> upgrades cleanly back to Opus.
+	evt, changed := l.UnsubscribeStream("AUD1", gLegacy.PeerID, evt.Stream.StreamID)
+	if !changed {
+		t.Fatalf("expected UnsubscribeStream to change topology")
+	}
+	if evt.Topology.NegotiatedAudioCodec != protocol.StreamAudioCodecOpus || evt.Stream.AudioCodec != protocol.StreamAudioCodecOpus {
+		t.Fatalf("audio codec after legacy viewer leaves = (%q, %q), want opus", evt.Topology.NegotiatedAudioCodec, evt.Stream.AudioCodec)
+	}
+
+	// 5. Legacy broadcaster (SupportsAudioOpus=false) stays on ADPCM even with Opus viewers.
+	evt, err = l.StartStream("AUD1", host.PeerID, protocol.StreamStartRequest{
+		Codec:             protocol.StreamCodecH264,
+		Encoders:          []protocol.StreamCodec{protocol.StreamCodecH264},
+		AudioEnabled:      true,
+		SupportsAudioOpus: false,
+	})
+	if err != nil {
+		t.Fatalf("StartStream legacy broadcaster update: %v", err)
+	}
+	if evt.Topology.NegotiatedAudioCodec != protocol.StreamAudioCodecADPCM {
+		t.Fatalf("audio codec for legacy broadcaster = %q, want adpcm", evt.Topology.NegotiatedAudioCodec)
+	}
+}
+
+func TestStreamTree_PruneUnplacedLegacyViewerUpgradesAudioToOpus(t *testing.T) {
+	l := NewLobby("", 16)
+	host, guests := addStreamTestRoom(t, l, "PRUNE1", []struct {
+		name string
+		eps  protocol.Endpoints
+	}{
+		{name: "V1", eps: protocol.Endpoints{V4: "1.1.1.2:5000", NATType: protocol.NATCone}},
+		{name: "V2", eps: protocol.Endpoints{V4: "1.1.1.3:5000", NATType: protocol.NATCone}},
+		{name: "V3", eps: protocol.Endpoints{V4: "1.1.1.4:5000", LAN: "192.168.1.4:5000", NATType: protocol.NATPublic}},
+		{name: "Legacy", eps: protocol.Endpoints{V4: "1.1.1.5:5000", NATType: protocol.NATSymmetricRand}},
+	})
+	v1, v2, v3, legacy := guests[0], guests[1], guests[2], guests[3]
+
+	_, err := l.StartStream("PRUNE1", host.PeerID, protocol.StreamStartRequest{
+		Title:             "Prune Test",
+		Codec:             protocol.StreamCodecH264,
+		Encoders:          []protocol.StreamCodec{protocol.StreamCodecH264},
+		BitrateKbps:       3000,
+		AudioEnabled:      true,
+		SupportsAudioOpus: true,
+	})
+	if err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+
+	// StreamMaxFanout=2: v1 (relay-enabled) and v2 (no-relay) occupy the 2 Depth-1 slots.
+	if _, err := l.SubscribeStream("PRUNE1", v1.PeerID, protocol.StreamSubscribeRequest{
+		HWDecoders: []protocol.StreamCodec{protocol.StreamCodecH264}, SupportsAudioOpus: true, AllowRelay: true, UploadBudgetMbps: 12,
+	}); err != nil {
+		t.Fatalf("subscribe v1: %v", err)
+	}
+	if _, err := l.SubscribeStream("PRUNE1", v2.PeerID, protocol.StreamSubscribeRequest{
+		HWDecoders: []protocol.StreamCodec{protocol.StreamCodecH264}, SupportsAudioOpus: true, AllowRelay: false,
+	}); err != nil {
+		t.Fatalf("subscribe v2: %v", err)
+	}
+	// v3 (Opus, higher Depth-1 score) and legacy (ADPCM-only) are placed at Depth-2 under v1.
+	if _, err := l.SubscribeStream("PRUNE1", v3.PeerID, protocol.StreamSubscribeRequest{
+		HWDecoders: []protocol.StreamCodec{protocol.StreamCodecH264}, SupportsAudioOpus: true, AllowRelay: false,
+	}); err != nil {
+		t.Fatalf("subscribe v3: %v", err)
+	}
+	evt, err := l.SubscribeStream("PRUNE1", legacy.PeerID, protocol.StreamSubscribeRequest{
+		HWDecoders: []protocol.StreamCodec{protocol.StreamCodecH264}, SupportsAudioOpus: false, AllowRelay: false,
+	})
+	if err != nil {
+		t.Fatalf("subscribe legacy: %v", err)
+	}
+	if evt.Topology.NegotiatedAudioCodec != protocol.StreamAudioCodecADPCM {
+		t.Fatalf("expected ADPCM with legacy Depth-2 viewer present, got %q", evt.Topology.NegotiatedAudioCodec)
+	}
+
+	// Now v1 (the sole Depth-1 relay) leaves: v2 & v3 fill both Depth-1 slots with AllowRelay=false,
+	// so legacy cannot be placed anywhere and is pruned by pruneUnplacedAndRefreshLocked!
+	evt, changed := l.HandleStreamPeerUnavailable("PRUNE1", v1.PeerID, false)
+	if !changed {
+		t.Fatalf("expected stream topology update when v1 left")
+	}
+	if evt.Stream.ViewerCount != 2 {
+		t.Fatalf("expected ViewerCount=2 after pruning unplaced legacy viewer, got %d", evt.Stream.ViewerCount)
+	}
+	if evt.Topology.NegotiatedAudioCodec != protocol.StreamAudioCodecOpus || evt.Stream.AudioCodec != protocol.StreamAudioCodecOpus {
+		t.Fatalf("expected audio codec to upgrade back to opus after pruning legacy viewer, got topo=%q info=%q",
+			evt.Topology.NegotiatedAudioCodec, evt.Stream.AudioCodec)
+	}
+}

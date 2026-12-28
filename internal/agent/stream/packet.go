@@ -66,6 +66,13 @@ func (h PacketHeader) Codec() protocol.StreamCodec {
 	return protocol.StreamCodecFromID(id)
 }
 
+// AudioCodec returns the StreamAudioCodec encoded in PacketAudio header flags.
+// Legacy v0.6-v0.8.2 audio packets set Flags = FlagKeyframe (bits 1..2 == 0), mapping cleanly to ADPCM.
+func (h PacketHeader) AudioCodec() protocol.StreamAudioCodec {
+	id := (h.Flags & codecMask) >> codecShift
+	return protocol.StreamAudioCodecFromID(id)
+}
+
 // IsKeyframe reports whether FlagKeyframe is set.
 func (h PacketHeader) IsKeyframe() bool {
 	return h.Flags&FlagKeyframe != 0
@@ -82,6 +89,11 @@ func MakeHeaderFlags(codec protocol.StreamCodec, keyframe bool, slowMode bool) u
 		f |= FlagSlowMode
 	}
 	return f
+}
+
+// MakeAudioHeaderFlags packs FlagKeyframe (so game audio survives video slow-mode) plus the 2-bit audio codec ID.
+func MakeAudioHeaderFlags(codec protocol.StreamAudioCodec) uint8 {
+	return FlagKeyframe | ((protocol.StreamAudioCodecID(codec) & 0x03) << codecShift)
 }
 
 // HashStreamID computes a deterministic 32-bit FNV-1a hash of streamID for wire packet filtering.

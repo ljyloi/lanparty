@@ -339,7 +339,6 @@ func (s *winWASAPISource) loop(ctx context.Context, onFrame func(AudioFrame)) {
 		defer procCoUninitialize.Call()
 	}
 
-	codec := NewStereoADPCMCodec()
 	startTime := time.Now()
 
 	// Reconnect loop: transparently recovers when USB/Bluetooth headphones are plugged/unplugged,
@@ -350,7 +349,7 @@ func (s *winWASAPISource) loop(ctx context.Context, onFrame func(AudioFrame)) {
 			return
 		default:
 		}
-		if !s.runCaptureSession(ctx, codec, startTime, onFrame) {
+		if !s.runCaptureSession(ctx, startTime, onFrame) {
 			return
 		}
 		timer := time.NewTimer(300 * time.Millisecond)
@@ -365,7 +364,7 @@ func (s *winWASAPISource) loop(ctx context.Context, onFrame func(AudioFrame)) {
 
 // runCaptureSession opens one WASAPI loopback session and captures until ctx is canceled (returns false)
 // or the audio device is invalidated / fails (returns true so the caller can re-bind cleanly).
-func (s *winWASAPISource) runCaptureSession(ctx context.Context, codec *StereoADPCMCodec, startTime time.Time, onFrame func(AudioFrame)) bool {
+func (s *winWASAPISource) runCaptureSession(ctx context.Context, startTime time.Time, onFrame func(AudioFrame)) bool {
 	var (
 		client       uintptr
 		processMode  bool
@@ -541,14 +540,14 @@ func (s *winWASAPISource) runCaptureSession(ctx context.Context, codec *StereoAD
 			comVtblCall(capClient, 4, uintptr(numFrames))
 
 			for len(pcmBuf) >= frameSamples {
-				chunk := pcmBuf[:frameSamples]
-				encoded := codec.Encode(chunk)
-				if len(encoded) > 0 && onFrame != nil {
+				if onFrame != nil {
+					framePCM := make([]int16, frameSamples)
+					copy(framePCM, pcmBuf[:frameSamples])
 					onFrame(AudioFrame{
 						TimestampUs: uint32(time.Since(startTime).Microseconds()),
 						SampleRate:  StreamAudioSampleRate,
 						Channels:    StreamAudioChannels,
-						Payload:     encoded,
+						PCM:         framePCM,
 					})
 				}
 				rem := copy(pcmBuf, pcmBuf[frameSamples:])

@@ -913,7 +913,13 @@
         const loss = Number(snap.loss_percent || 0).toFixed(1);
         statNet.textContent = `${snap.rtt_ms || 0} ms · ${loss}% 丢包`;
       }
-      if (statCodec) statCodec.textContent = codecLabel(snap.codec);
+      if (statCodec) {
+        const audioOn = !!(snap.stream && snap.stream.audio_enabled);
+        const audioTag = audioOn
+          ? (snap.audio_codec === 'opus' ? ' · Opus 128k' : (snap.audio_codec === 'adpcm' ? ' · ADPCM' : ''))
+          : '';
+        statCodec.textContent = codecLabel(snap.codec) + audioTag;
+      }
       if (statViewers) statViewers.textContent = `${(snap.stream && snap.stream.viewer_count) || 0} / 6`;
       if (audioCtrl) {
         audioCtrl.hidden = !isWatching;

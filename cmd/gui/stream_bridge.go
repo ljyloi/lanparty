@@ -364,32 +364,34 @@ type StreamTreeEdgeView struct {
 
 // StreamTopologyView is a JS-safe DTO for protocol.StreamTopologyEvent.
 type StreamTopologyView struct {
-	RoomCode        string               `json:"room_code"`
-	StreamID        string               `json:"stream_id"`
-	Version         uint64               `json:"version"`
-	Active          bool                 `json:"active"`
-	NegotiatedCodec protocol.StreamCodec `json:"negotiated_codec,omitempty"`
-	Nodes           []StreamTreeEdgeView `json:"nodes,omitempty"`
+	RoomCode             string                    `json:"room_code"`
+	StreamID             string                    `json:"stream_id"`
+	Version              uint64                    `json:"version"`
+	Active               bool                      `json:"active"`
+	NegotiatedCodec      protocol.StreamCodec      `json:"negotiated_codec,omitempty"`
+	NegotiatedAudioCodec protocol.StreamAudioCodec `json:"negotiated_audio_codec,omitempty"`
+	Nodes                []StreamTreeEdgeView      `json:"nodes,omitempty"`
 }
 
 // StreamInfoView is a JS-safe DTO for protocol.StreamInfo with stringified StreamerPeerID.
 type StreamInfoView struct {
-	StreamID         string                 `json:"stream_id"`
-	StreamerPeerID   string                 `json:"streamer_peer_id"`
-	StreamerName     string                 `json:"streamer_name"`
-	StreamerIP       string                 `json:"streamer_virtual_ip"`
-	StreamPort       uint16                 `json:"stream_port"`
-	Title            string                 `json:"title,omitempty"`
-	Codec            protocol.StreamCodec   `json:"codec"`
-	Encoders         []protocol.StreamCodec `json:"encoders,omitempty"`
-	Width            int                    `json:"width"`
-	Height           int                    `json:"height"`
-	FPS              int                    `json:"fps"`
-	BitrateKbps      int                    `json:"bitrate_kbps"`
-	UploadBudgetMbps int                    `json:"upload_budget_mbps"`
-	AudioEnabled     bool                   `json:"audio_enabled"`
-	StartedAtMs      int64                  `json:"started_at_ms"`
-	ViewerCount      int                    `json:"viewer_count"`
+	StreamID         string                    `json:"stream_id"`
+	StreamerPeerID   string                    `json:"streamer_peer_id"`
+	StreamerName     string                    `json:"streamer_name"`
+	StreamerIP       string                    `json:"streamer_virtual_ip"`
+	StreamPort       uint16                    `json:"stream_port"`
+	Title            string                    `json:"title,omitempty"`
+	Codec            protocol.StreamCodec      `json:"codec"`
+	Encoders         []protocol.StreamCodec    `json:"encoders,omitempty"`
+	Width            int                       `json:"width"`
+	Height           int                       `json:"height"`
+	FPS              int                       `json:"fps"`
+	BitrateKbps      int                       `json:"bitrate_kbps"`
+	UploadBudgetMbps int                       `json:"upload_budget_mbps"`
+	AudioEnabled     bool                      `json:"audio_enabled"`
+	AudioCodec       protocol.StreamAudioCodec `json:"audio_codec,omitempty"`
+	StartedAtMs      int64                     `json:"started_at_ms"`
+	ViewerCount      int                       `json:"viewer_count"`
 }
 
 // StreamTelemetryView is a JS-safe GUI view of stream.TelemetrySnapshot where all 64-bit
@@ -407,6 +409,7 @@ type StreamTelemetryView struct {
 	ParentPathLabel    string                    `json:"parent_path_label,omitempty"`
 	Children           []StreamChildEndpointView `json:"children,omitempty"`
 	Codec              protocol.StreamCodec      `json:"codec,omitempty"`
+	AudioCodec         protocol.StreamAudioCodec `json:"audio_codec,omitempty"`
 	DecodeHint         string                    `json:"decode_hint,omitempty"`
 	Width              int                       `json:"width"`
 	Height             int                       `json:"height"`
@@ -458,6 +461,7 @@ func toStreamTelemetryView(s stream.TelemetrySnapshot) StreamTelemetryView {
 		ParentPathLabel:    s.ParentPathLabel,
 		Children:           toStreamChildViews(s.Children),
 		Codec:              s.Codec,
+		AudioCodec:         s.AudioCodec,
 		DecodeHint:         s.DecodeHint,
 		Width:              s.Width,
 		Height:             s.Height,
@@ -496,6 +500,7 @@ func toStreamTelemetryView(s stream.TelemetrySnapshot) StreamTelemetryView {
 			BitrateKbps:      s.Stream.BitrateKbps,
 			UploadBudgetMbps: s.Stream.UploadBudgetMbps,
 			AudioEnabled:     s.Stream.AudioEnabled,
+			AudioCodec:       s.Stream.AudioCodec,
 			StartedAtMs:      s.Stream.StartedAtMs,
 			ViewerCount:      s.Stream.ViewerCount,
 		}
@@ -519,12 +524,13 @@ func toStreamTelemetryView(s stream.TelemetrySnapshot) StreamTelemetryView {
 			})
 		}
 		out.Topology = &StreamTopologyView{
-			RoomCode:        s.Topology.RoomCode,
-			StreamID:        s.Topology.StreamID,
-			Version:         s.Topology.Version,
-			Active:          s.Topology.Active,
-			NegotiatedCodec: s.Topology.NegotiatedCodec,
-			Nodes:           nodes,
+			RoomCode:             s.Topology.RoomCode,
+			StreamID:             s.Topology.StreamID,
+			Version:              s.Topology.Version,
+			Active:               s.Topology.Active,
+			NegotiatedCodec:      s.Topology.NegotiatedCodec,
+			NegotiatedAudioCodec: s.Topology.NegotiatedAudioCodec,
+			Nodes:                nodes,
 		}
 	}
 	return out

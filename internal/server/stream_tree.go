@@ -20,27 +20,30 @@ const (
 )
 
 type streamSubscriber struct {
-	peerID           uint64
-	streamPort       uint16
-	hwDecoders       []protocol.StreamCodec
-	swDecoders       []protocol.StreamCodec
-	allowRelay       bool
-	uploadBudgetMbps int
-	rttMs            int
-	joinedAt         time.Time
-	excludeParentID  uint64
-	excludeUntil     time.Time
-	lastDepth        int
-	lastParentID     uint64
+	peerID            uint64
+	streamPort        uint16
+	hwDecoders        []protocol.StreamCodec
+	swDecoders        []protocol.StreamCodec
+	supportsAudioOpus bool
+	allowRelay        bool
+	uploadBudgetMbps  int
+	rttMs             int
+	joinedAt          time.Time
+	excludeParentID   uint64
+	excludeUntil      time.Time
+	lastDepth         int
+	lastParentID      uint64
 }
 
 type roomStreamState struct {
-	info            protocol.StreamInfo
-	version         uint64
-	negotiatedCodec protocol.StreamCodec
-	subscribers     map[uint64]*streamSubscriber
-	demotedUntil    map[uint64]time.Time
-	nodes           []protocol.StreamTreeEdge
+	info                 protocol.StreamInfo
+	version              uint64
+	negotiatedCodec      protocol.StreamCodec
+	supportsAudioOpus    bool
+	negotiatedAudioCodec protocol.StreamAudioCodec
+	subscribers          map[uint64]*streamSubscriber
+	demotedUntil         map[uint64]time.Time
+	nodes                []protocol.StreamTreeEdge
 }
 
 func normalizeStreamCodec(c protocol.StreamCodec) protocol.StreamCodec {
@@ -105,12 +108,13 @@ func cloneStreamTopology(roomCode string, st *roomStreamState) *protocol.StreamT
 		nodes[i] = cp
 	}
 	return &protocol.StreamTopologyEvent{
-		RoomCode:        roomCode,
-		StreamID:        st.info.StreamID,
-		Version:         st.version,
-		Active:          true,
-		NegotiatedCodec: st.negotiatedCodec,
-		Nodes:           nodes,
+		RoomCode:             roomCode,
+		StreamID:             st.info.StreamID,
+		Version:              st.version,
+		Active:               true,
+		NegotiatedCodec:      st.negotiatedCodec,
+		NegotiatedAudioCodec: st.negotiatedAudioCodec,
+		Nodes:                nodes,
 	}
 }
 
@@ -215,11 +219,16 @@ func (l *Lobby) StartStream(roomCode string, peerID uint64, req protocol.StreamS
 		st.info.UploadBudgetMbps = req.UploadBudgetMbps
 		st.info.StreamPort = req.StreamPort
 		st.info.AudioEnabled = req.AudioEnabled
+		st.supportsAudioOpus = req.SupportsAudioOpus
 		placed := l.recomputeTreeLocked(room, now)
 		l.pruneUnplacedAndRefreshLocked(room, placed)
 		return l.streamSyncLocked(room), nil
 	}
 
+	initialAudioCodec := protocol.StreamAudioCodecADPCM
+	if req.SupportsAudioOpus {
+		initialAudioCodec = protocol.StreamAudioCodecOpus
+	}
 	st := &roomStreamState{
 		info: protocol.StreamInfo{
 			StreamID:         randomHexToken(8),
@@ -236,11 +245,14 @@ func (l *Lobby) StartStream(roomCode string, peerID uint64, req protocol.StreamS
 			BitrateKbps:      req.BitrateKbps,
 			UploadBudgetMbps: req.UploadBudgetMbps,
 			AudioEnabled:     req.AudioEnabled,
+			AudioCodec:       initialAudioCodec,
 			StartedAtMs:      now.UnixMilli(),
 		},
-		negotiatedCodec: codec,
-		subscribers:     make(map[uint64]*streamSubscriber),
-		demotedUntil:    make(map[uint64]time.Time),
+		negotiatedCodec:      codec,
+		supportsAudioOpus:    req.SupportsAudioOpus,
+		negotiatedAudioCodec: initialAudioCodec,
+		subscribers:          make(map[uint64]*streamSubscriber),
+		demotedUntil:         make(map[uint64]time.Time),
 	}
 	room.Stream = st
 	l.recomputeTreeLocked(room, now)
@@ -318,14 +330,15 @@ func (l *Lobby) SubscribeStream(roomCode string, peerID uint64, req protocol.Str
 	}
 
 	sub := &streamSubscriber{
-		peerID:           peerID,
-		streamPort:       port,
-		hwDecoders:       normalizeCodecList(req.HWDecoders),
-		swDecoders:       normalizeCodecList(req.SWDecoders),
-		allowRelay:       req.AllowRelay,
-		uploadBudgetMbps: budget,
-		rttMs:            rtt,
-		joinedAt:         now,
+		peerID:            peerID,
+		streamPort:        port,
+		hwDecoders:        normalizeCodecList(req.HWDecoders),
+		swDecoders:        normalizeCodecList(req.SWDecoders),
+		supportsAudioOpus: req.SupportsAudioOpus,
+		allowRelay:        req.AllowRelay,
+		uploadBudgetMbps:  budget,
+		rttMs:             rtt,
+		joinedAt:          now,
 	}
 	if already {
 		sub.joinedAt = existing.joinedAt
@@ -478,7 +491,7 @@ func (l *Lobby) HandleStreamPeerUnavailable(roomCode string, peerID uint64, stop
 }
 
 // pruneUnplacedAndRefreshLocked removes any subscribers that could not be placed in the tree
-// and refreshes ViewerCount, NegotiatedCodec, and per-node DecodeHint so no ghost subscribers remain.
+// and refreshes ViewerCount, NegotiatedCodec, NegotiatedAudioCodec, and per-node DecodeHint so no ghost subscribers remain.
 func (l *Lobby) pruneUnplacedAndRefreshLocked(room *Room, placed map[uint64]bool) {
 	if room == nil || room.Stream == nil {
 		return
@@ -494,6 +507,8 @@ func (l *Lobby) pruneUnplacedAndRefreshLocked(room *Room, placed map[uint64]bool
 	}
 	st.info.ViewerCount = len(st.subscribers)
 	st.negotiatedCodec = negotiateStreamCodec(st.info, st.subscribers)
+	st.negotiatedAudioCodec = negotiateStreamAudioCodec(st.supportsAudioOpus, st.subscribers)
+	st.info.AudioCodec = st.negotiatedAudioCodec
 	for i := range st.nodes {
 		if st.nodes[i].Depth == 0 {
 			continue
@@ -635,6 +650,18 @@ func negotiateStreamCodec(info protocol.StreamInfo, subs map[uint64]*streamSubsc
 	return protocol.StreamCodecH264
 }
 
+func negotiateStreamAudioCodec(broadcasterSupportsOpus bool, subs map[uint64]*streamSubscriber) protocol.StreamAudioCodec {
+	if !broadcasterSupportsOpus {
+		return protocol.StreamAudioCodecADPCM
+	}
+	for _, sub := range subs {
+		if !sub.supportsAudioOpus {
+			return protocol.StreamAudioCodecADPCM
+		}
+	}
+	return protocol.StreamAudioCodecOpus
+}
+
 func decodeHintForSubscriber(sub *streamSubscriber, codec protocol.StreamCodec) string {
 	if codec == protocol.StreamCodecSynthetic {
 		return "synthetic"
@@ -668,6 +695,8 @@ func (l *Lobby) recomputeTreeLocked(room *Room, now time.Time) map[uint64]bool {
 	}
 
 	st.negotiatedCodec = negotiateStreamCodec(st.info, st.subscribers)
+	st.negotiatedAudioCodec = negotiateStreamAudioCodec(st.supportsAudioOpus, st.subscribers)
+	st.info.AudioCodec = st.negotiatedAudioCodec
 	st.info.ViewerCount = len(st.subscribers)
 	st.version++
 
