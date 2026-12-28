@@ -491,7 +491,7 @@ func (l *Lobby) HandleStreamPeerUnavailable(roomCode string, peerID uint64, stop
 }
 
 // pruneUnplacedAndRefreshLocked removes any subscribers that could not be placed in the tree
-// and refreshes ViewerCount, NegotiatedCodec, and per-node DecodeHint so no ghost subscribers remain.
+// and refreshes ViewerCount, NegotiatedCodec, NegotiatedAudioCodec, and per-node DecodeHint so no ghost subscribers remain.
 func (l *Lobby) pruneUnplacedAndRefreshLocked(room *Room, placed map[uint64]bool) {
 	if room == nil || room.Stream == nil {
 		return
@@ -507,6 +507,8 @@ func (l *Lobby) pruneUnplacedAndRefreshLocked(room *Room, placed map[uint64]bool
 	}
 	st.info.ViewerCount = len(st.subscribers)
 	st.negotiatedCodec = negotiateStreamCodec(st.info, st.subscribers)
+	st.negotiatedAudioCodec = negotiateStreamAudioCodec(st.supportsAudioOpus, st.subscribers)
+	st.info.AudioCodec = st.negotiatedAudioCodec
 	for i := range st.nodes {
 		if st.nodes[i].Depth == 0 {
 			continue

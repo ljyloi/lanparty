@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ljyloi/lanparty/internal/agent/netstack"
+	"github.com/ljyloi/lanparty/internal/agent/opuswasm"
 	"github.com/ljyloi/lanparty/pkg/protocol"
 )
 
@@ -167,21 +168,25 @@ type Engine struct {
 	relayBlockReason string
 
 	// Broadcaster pipeline.
-	source                 FrameSource
-	audioSource            AudioSource
-	broadcasterAudioMu     sync.Mutex
-	broadcasterAudioOpus   *StereoOpusCodec
-	broadcasterAudioADPCM  *StereoADPCMCodec
-	negotiatedAudioCodec   protocol.StreamAudioCodec
-	abr                    *ABRController
-	broadcasterPacer       *InterleavedPacer
-	broadcasterCache       *RetransmitCache
-	seqCounter             atomic.Uint32
-	audioSeqCounter        atomic.Uint32
-	broadcasterFrameSeq    atomic.Uint32
-	broadcasterTarget      ABRTarget
-	broadcasterActualCodec protocol.StreamCodec
-	broadcasterSpec        broadcasterPipelineSpec
+	source                      FrameSource
+	audioSource                 AudioSource
+	broadcasterAudioMu          sync.Mutex
+	broadcasterAudioActive      bool
+	broadcasterAudioGen         uint64
+	broadcasterAudioOpusFailed  bool
+	broadcasterAudioOpus        *StereoOpusCodec
+	broadcasterAudioADPCM       *StereoADPCMCodec
+	negotiatedAudioCodec        protocol.StreamAudioCodec
+	broadcasterActualAudioCodec protocol.StreamAudioCodec
+	abr                         *ABRController
+	broadcasterPacer            *InterleavedPacer
+	broadcasterCache            *RetransmitCache
+	seqCounter                  atomic.Uint32
+	audioSeqCounter             atomic.Uint32
+	broadcasterFrameSeq         atomic.Uint32
+	broadcasterTarget           ABRTarget
+	broadcasterActualCodec      protocol.StreamCodec
+	broadcasterSpec             broadcasterPipelineSpec
 
 	// Viewer + Depth-1 Relay pipeline.
 	receiver   *FrameReceiver
@@ -723,6 +728,7 @@ func (e *Engine) ApplyTopology(topo protocol.StreamTopologyEvent) {
 type pendingSourceOps struct {
 	startSrc        FrameSource
 	startAudio      AudioSource
+	startAudioGen   uint64
 	startStreamID   string
 	startStreamHash uint32
 
@@ -753,8 +759,9 @@ func (e *Engine) runPendingSourceOps(ops pendingSourceOps) {
 		e.mu.Unlock()
 		if stillCurrent {
 			streamHash := ops.startStreamHash
+			audioGen := ops.startAudioGen
 			_ = ops.startAudio.Start(e.ctx, func(af AudioFrame) {
-				e.onBroadcasterAudioFrame(streamHash, af)
+				e.onBroadcasterAudioFrame(streamHash, audioGen, af)
 			})
 		}
 	}
@@ -790,6 +797,9 @@ func (e *Engine) applyTopologyLocked(topo protocol.StreamTopologyEvent, detached
 	} else {
 		// Un-upgraded v0.8.x server omits NegotiatedAudioCodec -> stay on ADPCM for full compatibility.
 		e.negotiatedAudioCodec = protocol.StreamAudioCodecADPCM
+	}
+	if e.negotiatedAudioCodec == protocol.StreamAudioCodecOpus && e.roomStream != nil && e.roomStream.AudioEnabled {
+		opuswasm.Prewarm()
 	}
 
 	// Find local node in topology.
@@ -876,7 +886,11 @@ func (e *Engine) applyTopologyLocked(topo protocol.StreamTopologyEvent, detached
 		}
 		if e.broadcasterPacer != nil {
 			if wantSpec.audioEnabled {
-				e.broadcasterPacer.SetOverheadKbps(streamAudioOverheadKbps(e.negotiatedAudioCodec))
+				effectiveAudio := e.negotiatedAudioCodec
+				if e.broadcasterActualAudioCodec != "" {
+					effectiveAudio = e.broadcasterActualAudioCodec
+				}
+				e.broadcasterPacer.SetOverheadKbps(streamAudioOverheadKbps(effectiveAudio))
 			} else {
 				e.broadcasterPacer.SetOverheadKbps(0)
 			}
@@ -916,6 +930,7 @@ func (e *Engine) applyTopologyLocked(topo protocol.StreamTopologyEvent, detached
 	}
 	if e.relay != nil {
 		e.relay.SetAllowRelay(e.allowRelay)
+		e.relay.SetNegotiatedAudioCodec(e.negotiatedAudioCodec)
 		e.relay.SetChildren(pacerChildren)
 	}
 }
@@ -1011,13 +1026,24 @@ func (e *Engine) startBroadcasterLocked(detached *detachedPipelines, ops *pendin
 	}
 	e.broadcasterTarget = e.abr.Target()
 	e.broadcasterActualCodec = ""
+	e.broadcasterActualAudioCodec = ""
 	e.broadcasterSpec = e.currentBroadcasterSpecLocked()
 	e.broadcasterCache = NewRetransmitCache(defaultCacheSize, defaultCacheTTL)
 	e.broadcasterPacer = NewInterleavedPacer(e.sendUDPToPeer, e.cfg.PacerInterval, e.broadcasterTarget.BitrateKbps)
 	if audioEnabled {
 		e.broadcasterPacer.SetOverheadKbps(streamAudioOverheadKbps(e.negotiatedAudioCodec))
+		if e.negotiatedAudioCodec == protocol.StreamAudioCodecOpus {
+			opuswasm.Prewarm()
+		}
 	}
 	e.broadcasterPacer.Start()
+
+	e.broadcasterAudioMu.Lock()
+	e.broadcasterAudioGen++
+	audioGen := e.broadcasterAudioGen
+	e.broadcasterAudioActive = true
+	e.broadcasterAudioOpusFailed = false
+	e.broadcasterAudioMu.Unlock()
 
 	var (
 		src      FrameSource
@@ -1046,6 +1072,7 @@ func (e *Engine) startBroadcasterLocked(detached *detachedPipelines, ops *pendin
 
 	ops.startSrc = src
 	ops.startAudio = audioSrc
+	ops.startAudioGen = audioGen
 	ops.startStreamID = e.activeStreamID
 	ops.startStreamHash = e.activeStreamHash
 }
@@ -1060,8 +1087,11 @@ func (e *Engine) detachBroadcasterLocked() (FrameSource, AudioSource, *StereoOpu
 	e.broadcasterCache = nil
 	e.abr = nil
 	e.broadcasterActualCodec = ""
+	e.broadcasterActualAudioCodec = ""
 
 	e.broadcasterAudioMu.Lock()
+	e.broadcasterAudioActive = false
+	e.broadcasterAudioOpusFailed = false
 	audioEnc := e.broadcasterAudioOpus
 	e.broadcasterAudioOpus = nil
 	e.broadcasterAudioADPCM = nil
@@ -1074,6 +1104,10 @@ func (e *Engine) startViewerLocked(parentPeerID uint64, hopDepth uint8, detached
 	vp, vr := e.detachViewerLocked()
 	detached.add(nil, vp)
 	detached.addReceiver(vr)
+
+	if e.negotiatedAudioCodec == protocol.StreamAudioCodecOpus && e.roomStream != nil && e.roomStream.AudioEnabled {
+		opuswasm.Prewarm()
+	}
 
 	streamID := e.activeStreamID
 	streamHash := e.activeStreamHash
@@ -1094,6 +1128,7 @@ func (e *Engine) startViewerLocked(parentPeerID uint64, hopDepth uint8, detached
 		},
 	)
 	e.relay.SetAllowRelay(e.allowRelay)
+	e.relay.SetNegotiatedAudioCodec(e.negotiatedAudioCodec)
 
 	e.receiver = NewFrameReceiver(ReceiverConfig{
 		LocalPeerID:        e.cfg.LocalPeerID,
@@ -1133,7 +1168,7 @@ func (e *Engine) detachViewerLocked() (*InterleavedPacer, *FrameReceiver) {
 	return pacer, rx
 }
 
-func (e *Engine) onBroadcasterAudioFrame(streamHash uint32, af AudioFrame) {
+func (e *Engine) onBroadcasterAudioFrame(streamHash uint32, audioGen uint64, af AudioFrame) {
 	e.mu.Lock()
 	pacer := e.broadcasterPacer
 	activeHash := e.activeStreamHash
@@ -1145,13 +1180,21 @@ func (e *Engine) onBroadcasterAudioFrame(streamHash uint32, af AudioFrame) {
 
 	var payload []byte
 	wireCodec := protocol.StreamAudioCodecADPCM
+	opusJustFailed := false
 
 	if len(af.PCM) > 0 {
 		e.broadcasterAudioMu.Lock()
-		if targetAudioCodec == protocol.StreamAudioCodecOpus {
+		if !e.broadcasterAudioActive || e.broadcasterAudioGen != audioGen {
+			e.broadcasterAudioMu.Unlock()
+			return
+		}
+		if targetAudioCodec == protocol.StreamAudioCodecOpus && !e.broadcasterAudioOpusFailed {
 			if e.broadcasterAudioOpus == nil {
 				if enc, err := NewStereoOpusCodec(StreamAudioOpusBitrateKbps); err == nil {
 					e.broadcasterAudioOpus = enc
+				} else {
+					e.broadcasterAudioOpusFailed = true
+					opusJustFailed = true
 				}
 			}
 			if e.broadcasterAudioOpus != nil {
@@ -1174,6 +1217,41 @@ func (e *Engine) onBroadcasterAudioFrame(streamHash uint32, af AudioFrame) {
 		if af.Codec != "" {
 			wireCodec = af.Codec
 		}
+	}
+
+	if opusJustFailed {
+		e.mu.Lock()
+		if e.activeStreamHash == streamHash && e.broadcasterPacer == pacer {
+			e.broadcasterActualAudioCodec = protocol.StreamAudioCodecADPCM
+			pacer.SetOverheadKbps(streamAudioOverheadKbps(protocol.StreamAudioCodecADPCM))
+		}
+		e.mu.Unlock()
+	}
+
+	// Re-check broadcaster active state and negotiated codec before enqueueing so an in-flight
+	// Opus packet is never emitted after a mid-encode downgrade to ADPCM (or after detach).
+	e.mu.Lock()
+	stillActive := e.broadcasterPacer == pacer && e.activeStreamHash == streamHash
+	curAudioCodec := e.negotiatedAudioCodec
+	e.mu.Unlock()
+	if !stillActive {
+		return
+	}
+	if wireCodec == protocol.StreamAudioCodecOpus && curAudioCodec != protocol.StreamAudioCodecOpus {
+		if len(af.PCM) == 0 {
+			return
+		}
+		e.broadcasterAudioMu.Lock()
+		if !e.broadcasterAudioActive || e.broadcasterAudioGen != audioGen {
+			e.broadcasterAudioMu.Unlock()
+			return
+		}
+		if e.broadcasterAudioADPCM == nil {
+			e.broadcasterAudioADPCM = NewStereoADPCMCodec()
+		}
+		payload = e.broadcasterAudioADPCM.Encode(af.PCM)
+		wireCodec = protocol.StreamAudioCodecADPCM
+		e.broadcasterAudioMu.Unlock()
 	}
 
 	if len(payload) == 0 || len(payload) > MaxFragmentPayload {
@@ -1741,6 +1819,9 @@ func (e *Engine) Snapshot() TelemetrySnapshot {
 	}
 	if e.mode == "broadcasting" && e.broadcasterActualCodec != "" {
 		snap.Codec = e.broadcasterActualCodec
+	}
+	if e.mode == "broadcasting" && e.broadcasterActualAudioCodec != "" {
+		snap.AudioCodec = e.broadcasterActualAudioCodec
 	}
 	if e.broadcasterPacer != nil {
 		pkts, _, _ := e.broadcasterPacer.Stats()

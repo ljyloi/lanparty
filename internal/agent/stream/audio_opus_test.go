@@ -438,3 +438,212 @@ func (s *audioSpyPacketConn) WriteToUDP(p []byte, addr *net.UDPAddr) (int, error
 	}
 	return s.PacketConn.WriteToUDP(p, addr)
 }
+
+func TestFrameReceiver_CrossCodecOutOfOrderRejected(t *testing.T) {
+	enc, err := NewStereoOpusCodec(StreamAudioOpusBitrateKbps)
+	if err != nil {
+		t.Fatalf("NewStereoOpusCodec: %v", err)
+	}
+	defer enc.Close()
+	adpcm := NewStereoADPCMCodec()
+
+	var (
+		mu        sync.Mutex
+		delivered []DecodedAudio
+	)
+	rx := NewFrameReceiver(ReceiverConfig{
+		LocalPeerID:  2,
+		StreamID:     "ooo-cross-codec",
+		ParentPeerID: 1,
+		HopDepth:     1,
+		OnAudio: func(a DecodedAudio) {
+			mu.Lock()
+			delivered = append(delivered, a)
+			mu.Unlock()
+		},
+	})
+	defer rx.Close()
+
+	streamHash := HashStreamID("ooo-cross-codec")
+	now := time.Now()
+	const frameDurUs = uint32(20000)
+
+	pcm := generateStereoSine48k(440, 660, 14000, 0, StreamAudioFrameSamplesPerCh)
+	opusPkt := enc.Encode(pcm)
+	adpcmPkt := adpcm.Encode(pcm)
+
+	send := func(seq uint32, codec protocol.StreamAudioCodec, payload []byte) {
+		rx.OnPacket(PacketHeader{
+			SubType:     PacketAudio,
+			Flags:       MakeAudioHeaderFlags(codec),
+			StreamHash:  streamHash,
+			Seq:         seq,
+			TimestampUs: seq * frameDurUs,
+			FragIdx:     0,
+			FragCnt:     1,
+			PayloadLen:  uint16(len(payload)),
+		}, payload, now)
+	}
+
+	// Deliver ADPCM seq=10, then an older out-of-order Opus seq=8 -> must be rejected!
+	send(10, protocol.StreamAudioCodecADPCM, adpcmPkt)
+	send(8, protocol.StreamAudioCodecOpus, opusPkt)
+	// Deliver Opus seq=12 (jump across codec switch -> should NOT generate bogus PLC/FEC for seq=11).
+	send(12, protocol.StreamAudioCodecOpus, opusPkt)
+	// Deliver an older out-of-order ADPCM seq=11 -> must also be rejected!
+	send(11, protocol.StreamAudioCodecADPCM, adpcmPkt)
+
+	mu.Lock()
+	got := append([]DecodedAudio(nil), delivered...)
+	mu.Unlock()
+
+	if len(got) != 2 {
+		t.Fatalf("expected exactly 2 audio frames (seq=10 ADPCM, seq=12 Opus), got %d", len(got))
+	}
+	if got[0].TimestampUs != 10*frameDurUs || got[1].TimestampUs != 12*frameDurUs {
+		t.Fatalf("unexpected timestamps: got [%d, %d], want [%d, %d]", got[0].TimestampUs, got[1].TimestampUs, 10*frameDurUs, 12*frameDurUs)
+	}
+}
+
+func TestEngine_PostDetachAudioCallbackLeaksZeroOpusEncoder(t *testing.T) {
+	audioSrc := &fakePCMAudioSource{ready: make(chan struct{})}
+	bConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	bPort := uint16(bConn.LocalAddr().(*net.UDPAddr).Port)
+
+	eng, err := NewEngine(EngineConfig{
+		LocalPeerID:    1,
+		LocalRole:      protocol.RoleHost,
+		LocalVirtualIP: "127.0.0.1",
+		PacketConn:     bConn,
+		SourceFactory: func(req protocol.StreamStartRequest, target ABRTarget) FrameSource {
+			return NewSyntheticSource(req.Title, target)
+		},
+		AudioFactory: func(req protocol.StreamStartRequest) AudioSource {
+			return audioSrc
+		},
+	})
+	if err != nil {
+		_ = bConn.Close()
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	streamInfo := &protocol.StreamInfo{
+		StreamID:       "detach-leak-test",
+		StreamerPeerID: 1,
+		StreamerIP:     "127.0.0.1",
+		StreamPort:     bPort,
+		Codec:          protocol.StreamCodecSynthetic,
+		Width:          640,
+		Height:         360,
+		FPS:            15,
+		BitrateKbps:    1500,
+		AudioEnabled:   true,
+		AudioCodec:     protocol.StreamAudioCodecOpus,
+	}
+	eng.ApplyStreamSync(protocol.StreamSyncEvent{
+		RoomCode: "R",
+		Active:   true,
+		Stream:   streamInfo,
+		Topology: &protocol.StreamTopologyEvent{
+			RoomCode:             "R",
+			StreamID:             "detach-leak-test",
+			Version:              1,
+			Active:               true,
+			NegotiatedCodec:      protocol.StreamCodecSynthetic,
+			NegotiatedAudioCodec: protocol.StreamAudioCodecOpus,
+			Nodes: []protocol.StreamTreeEdge{
+				{PeerID: 1, Depth: 0, VirtualIP: "127.0.0.1", StreamPort: bPort},
+			},
+		},
+	})
+
+	select {
+	case <-audioSrc.ready:
+	case <-time.After(2 * time.Second):
+		t.Fatal("audio source never started")
+	}
+
+	// Stop the stream (detaches broadcaster), then fire a late OS audio callback.
+	eng.ApplyStreamSync(protocol.StreamSyncEvent{RoomCode: "R", Active: false})
+
+	pcm := generateStereoSine48k(440, 660, 12000, 0, StreamAudioFrameSamplesPerCh)
+	audioSrc.Emit(AudioFrame{PCM: pcm, TimestampUs: 20000})
+
+	eng.broadcasterAudioMu.Lock()
+	leakedEnc := eng.broadcasterAudioOpus
+	active := eng.broadcasterAudioActive
+	eng.broadcasterAudioMu.Unlock()
+	if active || leakedEnc != nil {
+		t.Fatalf("expected post-detach audio callback to leave broadcasterAudioOpus=nil, active=%v enc=%v", active, leakedEnc)
+	}
+}
+
+func TestCutThroughRelay_DropsOpusAudioWhenDowngradedToADPCM(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		sent [][]byte
+	)
+	pacer := NewInterleavedPacer(func(_ uint64, _ *net.UDPAddr, pkt []byte) error {
+		cp := append([]byte(nil), pkt...)
+		mu.Lock()
+		sent = append(sent, cp)
+		mu.Unlock()
+		return nil
+	}, 2*time.Millisecond, 3000)
+	pacer.Start()
+	defer pacer.Stop()
+
+	childAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 49999}
+	relay := NewCutThroughRelay(pacer, nil, nil, nil)
+	relay.SetChildren([]PacerChild{{PeerID: 3, Addr: childAddr}})
+	relay.SetNegotiatedAudioCodec(protocol.StreamAudioCodecADPCM)
+
+	now := time.Now()
+	var buf [MaxPacketSize]byte
+
+	// Opus audio packet must be dropped while negotiated audio codec is ADPCM.
+	opusHdr := PacketHeader{
+		SubType:     PacketAudio,
+		Flags:       MakeAudioHeaderFlags(protocol.StreamAudioCodecOpus),
+		StreamHash:  1234,
+		Seq:         1,
+		TimestampUs: 20000,
+		FragIdx:     0,
+		FragCnt:     1,
+		PayloadLen:  4,
+	}
+	opusRaw, _ := EncodePacket(buf[:0], opusHdr, []byte{1, 2, 3, 4})
+	relay.OnMediaPacket(opusHdr, opusRaw, now)
+
+	// ADPCM audio packet must be forwarded.
+	adpcmHdr := PacketHeader{
+		SubType:     PacketAudio,
+		Flags:       MakeAudioHeaderFlags(protocol.StreamAudioCodecADPCM),
+		StreamHash:  1234,
+		Seq:         2,
+		TimestampUs: 40000,
+		FragIdx:     0,
+		FragCnt:     1,
+		PayloadLen:  4,
+	}
+	adpcmRaw, _ := EncodePacket(buf[:0], adpcmHdr, []byte{5, 6, 7, 8})
+	relay.OnMediaPacket(adpcmHdr, adpcmRaw, now)
+
+	time.Sleep(25 * time.Millisecond)
+
+	mu.Lock()
+	got := append([][]byte(nil), sent...)
+	mu.Unlock()
+
+	if len(got) != 1 {
+		t.Fatalf("expected only 1 forwarded packet (ADPCM), got %d", len(got))
+	}
+	hdr, _, err := DecodePacket(got[0])
+	if err != nil || hdr.AudioCodec() != protocol.StreamAudioCodecADPCM {
+		t.Fatalf("expected forwarded packet to be ADPCM, got hdr=%+v err=%v", hdr, err)
+	}
+}

@@ -14,7 +14,8 @@ const (
 )
 
 // StereoOpusCodec wraps a dedicated isolated wazero libopus 1.5.2 instance configured for
-// 48 kHz Fullband stereo game audio (OPUS_APPLICATION_AUDIO, 128 kbps VBR, In-Band FEC enabled).
+// 48 kHz Fullband stereo game audio (OPUS_APPLICATION_AUDIO, 128 kbps VBR, In-Band FEC enabled
+// for Hybrid/SILK frames with smooth native CELT PLC fallback when running CELT-only).
 type StereoOpusCodec struct {
 	inner *opuswasm.Codec
 }
@@ -52,7 +53,9 @@ func (c *StereoOpusCodec) Decode(data []byte) ([]int16, error) {
 	return pcm, nil
 }
 
-// DecodeFEC recovers a lost previous 20 ms stereo frame using In-Band FEC carried in nextPacket.
+// DecodeFEC attempts to recover a lost previous 20 ms stereo frame from nextPacket's LBRR In-Band FEC
+// when present (e.g. Hybrid/SILK frames); at 128 kbps fullband stereo AppAudio (CELT-only), libopus
+// gracefully falls back to smooth CELT packet loss concealment.
 func (c *StereoOpusCodec) DecodeFEC(nextPacket []byte, frameSamplesPerCh int) ([]int16, error) {
 	pcm, err := c.inner.DecodeFEC(nextPacket, frameSamplesPerCh)
 	if err != nil {

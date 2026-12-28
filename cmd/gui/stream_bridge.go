@@ -364,12 +364,13 @@ type StreamTreeEdgeView struct {
 
 // StreamTopologyView is a JS-safe DTO for protocol.StreamTopologyEvent.
 type StreamTopologyView struct {
-	RoomCode        string               `json:"room_code"`
-	StreamID        string               `json:"stream_id"`
-	Version         uint64               `json:"version"`
-	Active          bool                 `json:"active"`
-	NegotiatedCodec protocol.StreamCodec `json:"negotiated_codec,omitempty"`
-	Nodes           []StreamTreeEdgeView `json:"nodes,omitempty"`
+	RoomCode             string                    `json:"room_code"`
+	StreamID             string                    `json:"stream_id"`
+	Version              uint64                    `json:"version"`
+	Active               bool                      `json:"active"`
+	NegotiatedCodec      protocol.StreamCodec      `json:"negotiated_codec,omitempty"`
+	NegotiatedAudioCodec protocol.StreamAudioCodec `json:"negotiated_audio_codec,omitempty"`
+	Nodes                []StreamTreeEdgeView      `json:"nodes,omitempty"`
 }
 
 // StreamInfoView is a JS-safe DTO for protocol.StreamInfo with stringified StreamerPeerID.
@@ -523,12 +524,13 @@ func toStreamTelemetryView(s stream.TelemetrySnapshot) StreamTelemetryView {
 			})
 		}
 		out.Topology = &StreamTopologyView{
-			RoomCode:        s.Topology.RoomCode,
-			StreamID:        s.Topology.StreamID,
-			Version:         s.Topology.Version,
-			Active:          s.Topology.Active,
-			NegotiatedCodec: s.Topology.NegotiatedCodec,
-			Nodes:           nodes,
+			RoomCode:             s.Topology.RoomCode,
+			StreamID:             s.Topology.StreamID,
+			Version:              s.Topology.Version,
+			Active:               s.Topology.Active,
+			NegotiatedCodec:      s.Topology.NegotiatedCodec,
+			NegotiatedAudioCodec: s.Topology.NegotiatedAudioCodec,
+			Nodes:                nodes,
 		}
 	}
 	return out

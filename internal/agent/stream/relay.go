@@ -5,18 +5,21 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/ljyloi/lanparty/pkg/protocol"
 )
 
 // CutThroughRelay implements Depth-1 zero-decode, zero-frame-reassembly UDP packet forwarding.
 // Incoming media packets are immediately cached in a 250ms local ring buffer for hop-by-hop
 // NACK recovery and enqueued to Depth-2 children through InterleavedPacer in <1ms.
 type CutThroughRelay struct {
-	mu           sync.Mutex
-	allowRelay   bool
-	pacer        *InterleavedPacer
-	cache        *RetransmitCache
-	sendUpstream func(subType PacketSubType, payload []byte)
-	lastPLIFwd   time.Time
+	mu                   sync.Mutex
+	allowRelay           bool
+	negotiatedAudioCodec protocol.StreamAudioCodec
+	pacer                *InterleavedPacer
+	cache                *RetransmitCache
+	sendUpstream         func(subType PacketSubType, payload []byte)
+	lastPLIFwd           time.Time
 
 	forwardedPackets atomic.Uint64
 	forwardedBytes   atomic.Uint64
@@ -62,6 +65,14 @@ func (r *CutThroughRelay) SetAllowRelay(allow bool) {
 	r.mu.Unlock()
 }
 
+// SetNegotiatedAudioCodec updates the tree's active negotiated audio codec so the relay
+// never forwards incompatible in-flight Opus packets to legacy ADPCM-only Depth-2 leaves.
+func (r *CutThroughRelay) SetNegotiatedAudioCodec(codec protocol.StreamAudioCodec) {
+	r.mu.Lock()
+	r.negotiatedAudioCodec = codec
+	r.mu.Unlock()
+}
+
 // AllowRelay reports whether forwarding is currently enabled.
 func (r *CutThroughRelay) AllowRelay() bool {
 	r.mu.Lock()
@@ -78,9 +89,16 @@ func (r *CutThroughRelay) OnMediaPacket(hdr PacketHeader, raw []byte, now time.T
 	r.mu.Lock()
 	allow := r.allowRelay
 	pacer := r.pacer
+	negAudioCodec := r.negotiatedAudioCodec
 	r.mu.Unlock()
 
 	if !allow || pacer == nil || !pacer.HasChildren() {
+		return
+	}
+	// Never forward in-flight Opus audio packets down to legacy ADPCM-only Depth-2 children
+	// during an Opus -> ADPCM downgrade window.
+	if hdr.SubType == PacketAudio && hdr.AudioCodec() == protocol.StreamAudioCodecOpus &&
+		negAudioCodec != "" && negAudioCodec != protocol.StreamAudioCodecOpus {
 		return
 	}
 	// Only cache PacketVideo for hop-by-hop NACK recovery; PacketAudio uses an independent

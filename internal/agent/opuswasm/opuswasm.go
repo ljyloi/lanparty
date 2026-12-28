@@ -44,10 +44,22 @@ var (
 
 var (
 	runtimeOnce sync.Once
+	prewarmOnce sync.Once
 	runtimeInst wazero.Runtime
 	compiledMod wazero.CompiledModule
 	runtimeErr  error
 )
+
+// Prewarm kicks off one-shot background decompression and compilation of the embedded
+// libopus.wasm module so subsequent NewCodec calls on audio capture/receive threads avoid
+// first-frame compilation latency.
+func Prewarm() {
+	prewarmOnce.Do(func() {
+		go func() {
+			_, _, _ = getCompiledModule()
+		}()
+	})
+}
 
 // getCompiledModule decompresses and compiles the embedded libopus.wasm once per process.
 func getCompiledModule() (wazero.Runtime, wazero.CompiledModule, error) {
