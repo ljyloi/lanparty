@@ -221,6 +221,7 @@ type VoiceEngine struct {
 	settings      Settings
 	muted         bool
 	deafened      bool
+	serverMuted   bool
 	localLevel    float32
 	localSpeaking bool
 	localVoiceAt  time.Time
@@ -406,6 +407,7 @@ func (e *VoiceEngine) ApplyJoined(resp protocol.VoiceJoinedResponse) {
 	e.serverRoute = protocol.VoiceRouteUpdate{}
 	e.activeCodec = e.cfg.Codec
 	e.survivalToken = resp.SurvivalToken
+	e.serverMuted = false
 	clear(e.distributedKeys)
 	// Reset cipher on channel switch or rejoin; only preserve an early MsgVoiceKeyDistribute
 	// that arrived before the initial ApplyJoined completed for the same pending channel & peer.
@@ -774,6 +776,14 @@ func (e *VoiceEngine) ApplyRoster(evt protocol.VoiceRosterEvent) {
 	}
 
 	e.roster = nextRoster
+	if self, ok := nextRoster[e.localPeerID]; ok {
+		e.serverMuted = self.ServerMuted
+		if e.serverMuted {
+			e.localSpeaking = false
+		}
+	} else {
+		e.serverMuted = false
+	}
 
 	// Update or create peerTrack for each remote member.
 	for id, m := range nextRoster {
@@ -782,6 +792,10 @@ func (e *VoiceEngine) ApplyRoster(evt protocol.VoiceRosterEvent) {
 		}
 		if tr, ok := e.peers[id]; ok {
 			tr.info = m
+			if m.ServerMuted {
+				tr.speaking = false
+				tr.level = 0
+			}
 		} else {
 			e.peers[id] = &peerTrack{
 				info:  m,
@@ -994,6 +1008,10 @@ func (e *VoiceEngine) handleVoiceData(payload []byte, fromHost bool) {
 		e.mu.Unlock()
 		return
 	}
+	if member, inRoster := e.roster[f.SenderPeerID]; inRoster && member.ServerMuted {
+		e.mu.Unlock()
+		return
+	}
 	e.mu.Unlock()
 
 	plain, err := e.cipher.DecryptVoice(f.ChannelID, f.SenderPeerID, f.Epoch, f.Seq, f.Timestamp, f.Flags, f.Payload)
@@ -1019,7 +1037,8 @@ func (e *VoiceEngine) handleVoiceData(payload []byte, fromHost bool) {
 		e.vpsHealth.touchAlive(now)
 	}
 	if len(e.roster) > 0 {
-		if _, inRoster := e.roster[f.SenderPeerID]; !inRoster {
+		member, inRoster := e.roster[f.SenderPeerID]
+		if !inRoster || member.ServerMuted {
 			e.mu.Unlock()
 			return
 		}
@@ -1122,7 +1141,7 @@ func (e *VoiceEngine) FeedCapturePCMWithHint(pcm48k []int16, speechHint int8) er
 	e.txTimestamp += FrameSamples
 	frameTS := e.txTimestamp
 
-	muted := e.muted
+	muted := e.muted || e.serverMuted
 	loopback := e.settings.LoopbackTest
 	connected := e.connected
 	e.localLevel = res.Level
@@ -1209,7 +1228,7 @@ func (e *VoiceEngine) FeedEncodedFrame(codec protocol.VoiceCodec, payload []byte
 	e.txTimestamp += FrameSamples
 	frameTS := e.txTimestamp
 
-	muted := e.muted
+	muted := e.muted || e.serverMuted
 	loopback := e.settings.LoopbackTest
 	connected := e.connected
 	localID := e.localPeerID
@@ -1561,7 +1580,7 @@ func (e *VoiceEngine) Snapshot() TelemetrySnapshot {
 	defer e.mu.Unlock()
 
 	badge := e.computeBadgeLocked(tunnelPath, "")
-	localSpeaking := e.localSpeaking && (!e.muted || e.settings.LoopbackTest) && now.Sub(e.localVoiceAt) < speakingHoldDuration
+	localSpeaking := e.localSpeaking && ((!e.muted && !e.serverMuted) || e.settings.LoopbackTest) && now.Sub(e.localVoiceAt) < speakingHoldDuration
 	pttActive := e.hotkey != nil && e.hotkey.IsPressed()
 	pttSupported := e.hotkey != nil && e.hotkey.Supported()
 
@@ -1573,23 +1592,24 @@ func (e *VoiceEngine) Snapshot() TelemetrySnapshot {
 	peers := make([]PeerAudioState, 0, len(e.peers))
 	for id, tr := range e.peers {
 		jbStats := tr.jb.Stats()
-		speaking := tr.speaking && now.Sub(tr.lastVoice) < speakingHoldDuration
+		speaking := tr.speaking && !tr.info.ServerMuted && now.Sub(tr.lastVoice) < speakingHoldDuration
 		lvl := tr.level
 		if !speaking {
 			lvl = 0
 		}
 		peers = append(peers, PeerAudioState{
-			PeerID:     id,
-			PlayerName: tr.info.PlayerName,
-			Muted:      tr.info.Muted,
-			Deafened:   tr.info.Deafened,
-			LocalMuted: tr.localMuted,
-			Gain:       tr.gain,
-			Speaking:   speaking,
-			Level:      lvl,
-			LossPct:    jbStats.LossPct,
-			JitterMs:   jbStats.JitterMs,
-			IsHost:     tr.info.IsHost,
+			PeerID:      id,
+			PlayerName:  tr.info.PlayerName,
+			Muted:       tr.info.Muted,
+			Deafened:    tr.info.Deafened,
+			ServerMuted: tr.info.ServerMuted,
+			LocalMuted:  tr.localMuted,
+			Gain:        tr.gain,
+			Speaking:    speaking,
+			Level:       lvl,
+			LossPct:     jbStats.LossPct,
+			JitterMs:    jbStats.JitterMs,
+			IsHost:      tr.info.IsHost,
 		})
 	}
 	sort.Slice(peers, func(i, j int) bool {
@@ -1606,6 +1626,7 @@ func (e *VoiceEngine) Snapshot() TelemetrySnapshot {
 		Connected:        e.connected,
 		Muted:            e.muted,
 		Deafened:         e.deafened,
+		ServerMuted:      e.serverMuted,
 		LocalLevel:       e.localLevel,
 		LocalSpeaking:    localSpeaking,
 		LoopbackTest:     e.settings.LoopbackTest,

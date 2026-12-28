@@ -414,6 +414,8 @@ function isLocalRoomOwner() {
 }
 
 let ownerTransferPending = false;
+let roomLockPending = false;
+let moderationPending = false;
 
 function serverSupportsDynamicTopology() {
   return !!(currentStatus && Number(currentStatus.topology_rev) > 0);
@@ -424,6 +426,33 @@ function syncMemberRoleButtonsDisabled() {
   document.querySelectorAll('.member-role-btn').forEach(function (btn) {
     btn.disabled = disabled;
   });
+  document.querySelectorAll('.member-mod-btn').forEach(function (btn) {
+    btn.disabled = !!moderationPending;
+  });
+}
+
+function renderRoomLockControl() {
+  const running = !!(currentStatus && currentStatus.running);
+  const isOwner = isLocalRoomOwner();
+  const locked = !!(currentStatus && currentStatus.room_locked);
+  const btn = $('roomLockToggleBtn');
+  const badge = $('roomLockBadge');
+
+  if (btn) {
+    const showBtn = running && isOwner;
+    btn.hidden = !showBtn;
+    if (showBtn) {
+      btn.textContent = locked ? '🔒 已锁定' : '🔓 开放加入';
+      btn.classList.toggle('locked', locked);
+      btn.disabled = !!roomLockPending;
+      btn.title = locked
+        ? '点击解锁房间，恢复允许新成员加入'
+        : '点击锁定房间，禁止新成员加入（断线重连成员仍可恢复）';
+    }
+  }
+  if (badge) {
+    badge.hidden = !(running && !isOwner && locked);
+  }
 }
 
 function renderTopologyControls() {
@@ -491,7 +520,73 @@ function renderTopologyControls() {
   if (tip) {
     tip.hidden = !(running && mode === 'mesh' && (currentMembers || []).length > 8);
   }
+  renderRoomLockControl();
   syncMemberRoleButtonsDisabled();
+}
+
+async function toggleRoomLock() {
+  if (!isLocalRoomOwner()) {
+    toast('只有当前房主才能锁定或解锁房间');
+    return;
+  }
+  if (roomLockPending) return;
+  const nextLocked = !(currentStatus && currentStatus.room_locked);
+  roomLockPending = true;
+  renderRoomLockControl();
+  try {
+    await backend().SetRoomLocked(nextLocked);
+  } catch (err) {
+    toast(errorText(err));
+  } finally {
+    setTimeout(function () {
+      roomLockPending = false;
+      renderRoomLockControl();
+    }, 300);
+  }
+}
+
+async function kickRoomMember(peerID, playerName) {
+  if (!isLocalRoomOwner()) {
+    toast('只有当前房主才能移出房间成员');
+    return;
+  }
+  if (moderationPending) return;
+  const ok = window.confirm('确定将「' + (playerName || '该成员') + '」移出房间吗？\n移出后将立即断开其虚拟局域网连接与房间语音。');
+  if (!ok) return;
+  moderationPending = true;
+  syncMemberRoleButtonsDisabled();
+  try {
+    await backend().KickRoomMember(String(peerID), '');
+    toast('已将 ' + (playerName || '该成员') + ' 移出房间', true);
+  } catch (err) {
+    toast(errorText(err));
+  } finally {
+    setTimeout(function () {
+      moderationPending = false;
+      syncMemberRoleButtonsDisabled();
+    }, 300);
+  }
+}
+
+async function toggleVoiceMemberMute(peerID, playerName, nextMuted) {
+  if (!isLocalRoomOwner()) {
+    toast('只有当前房主才能对房间语音成员禁麦/解禁');
+    return;
+  }
+  if (moderationPending) return;
+  moderationPending = true;
+  syncMemberRoleButtonsDisabled();
+  try {
+    await backend().SetVoiceMemberMuted(String(peerID), !!nextMuted);
+    toast((nextMuted ? '已对 ' : '已为 ') + (playerName || '该成员') + (nextMuted ? ' 强制禁麦' : ' 解除禁麦'), true);
+  } catch (err) {
+    toast(errorText(err));
+  } finally {
+    setTimeout(function () {
+      moderationPending = false;
+      syncMemberRoleButtonsDisabled();
+    }, 250);
+  }
 }
 
 async function switchRoomTopology(mode, hubPeerID) {
@@ -972,7 +1067,8 @@ function renderMembers(members) {
   }
 
   const topoMode = currentTopologyMode();
-  const canManage = isLocalRoomOwner() && serverSupportsDynamicTopology();
+  const isOwnerLocal = isLocalRoomOwner();
+  const canManage = isOwnerLocal && serverSupportsDynamicTopology();
   const roleBtnsBusy = !!(topologySwitchPending || ownerTransferPending);
 
   currentMembers.forEach(function (m) {
@@ -1008,7 +1104,7 @@ function renderMembers(members) {
       const ownerChip = document.createElement('span');
       ownerChip.className = 'role-chip owner';
       ownerChip.textContent = '👑 房主';
-      ownerChip.title = '房间管理员（可切换星形/网状拓扑、指定转发中心与转让房主）';
+      ownerChip.title = '房间管理员（可切换星形/网状拓扑、指定转发中心、转让房主与房主秩序控制）';
       idWrap.appendChild(ownerChip);
     } else if (memberIsHub) {
       const hubChip = document.createElement('span');
@@ -1021,6 +1117,14 @@ function renderMembers(members) {
       roleChip.className = 'role-chip' + (topoMode === 'mesh' ? ' mesh' : '');
       roleChip.textContent = topoMode === 'mesh' ? 'MESH' : 'SPK';
       idWrap.appendChild(roleChip);
+    }
+
+    if (m.voice_server_muted) {
+      const muteChip = document.createElement('span');
+      muteChip.className = 'role-chip server-muted';
+      muteChip.textContent = '已禁麦';
+      muteChip.title = '已被房主强制禁麦';
+      idWrap.appendChild(muteChip);
     }
 
     nameTd.appendChild(idWrap);
@@ -1080,7 +1184,7 @@ function renderMembers(members) {
     }
     row.appendChild(rttTd);
 
-    // Col 5: Compact Actions (Ping + Send File/Folder + Owner Topology/Transfer actions)
+    // Col 5: Compact Actions (Ping + Send File/Folder + Owner Topology/Moderation actions)
     const actionTd = document.createElement('td');
     const wrap = document.createElement('div');
     wrap.className = 'member-action-group';
@@ -1146,12 +1250,51 @@ function renderMembers(members) {
         });
         wrap.appendChild(ownerBtn);
       }
+      if (isOwnerLocal && !memberIsOwner && (m.in_voice || m.voice_server_muted)) {
+        const muteBtn = document.createElement('button');
+        muteBtn.type = 'button';
+        const nextMuted = !m.voice_server_muted;
+        muteBtn.className = 'copy-mini member-mod-btn ' + (nextMuted ? 'mute-btn' : 'unmute-btn');
+        muteBtn.disabled = !!moderationPending;
+        muteBtn.textContent = nextMuted ? '禁麦' : '解禁';
+        muteBtn.title = nextMuted
+          ? ('强制静音 ' + m.player_name + ' 的房间语音发言')
+          : ('解除 ' + m.player_name + ' 的房间语音禁麦');
+        muteBtn.addEventListener('click', function () {
+          toggleVoiceMemberMute(m.peer_id, m.player_name, nextMuted);
+        });
+        wrap.appendChild(muteBtn);
+      }
+      if (isOwnerLocal && !memberIsOwner) {
+        const kickBtn = document.createElement('button');
+        kickBtn.type = 'button';
+        kickBtn.className = 'copy-mini member-mod-btn kick-btn';
+        kickBtn.disabled = !!moderationPending;
+        kickBtn.textContent = '踢出';
+        kickBtn.title = '将 ' + m.player_name + ' 移出房间并断开连接';
+        kickBtn.addEventListener('click', function () {
+          kickRoomMember(m.peer_id, m.player_name);
+        });
+        wrap.appendChild(kickBtn);
+      }
     } else {
       const offSpan = document.createElement('span');
       offSpan.className = 'muted';
       offSpan.style.fontSize = '11px';
       offSpan.textContent = '离线';
       wrap.appendChild(offSpan);
+      if (isOwnerLocal && !memberIsOwner) {
+        const kickBtn = document.createElement('button');
+        kickBtn.type = 'button';
+        kickBtn.className = 'copy-mini member-mod-btn kick-btn';
+        kickBtn.disabled = !!moderationPending;
+        kickBtn.textContent = '踢出';
+        kickBtn.title = '将离线成员 ' + m.player_name + ' 移出房间';
+        kickBtn.addEventListener('click', function () {
+          kickRoomMember(m.peer_id, m.player_name);
+        });
+        wrap.appendChild(kickBtn);
+      }
     }
     actionTd.appendChild(wrap);
     row.appendChild(actionTd);
@@ -1733,13 +1876,16 @@ function renderRooms(customEmptyMessage) {
     cell(row, room.host_name);
     cell(row, String(room.player_count) + '/' + String(room.max_players), 'mono');
     cell(row, room.game_port ? String(room.game_port) : '-', 'mono muted');
-    cell(row, room.has_password ? '需密码' : '公开', room.has_password ? 'muted' : '');
+    const accessLabel = room.locked ? '🔒 已锁定' : (room.has_password ? '需密码' : '公开');
+    cell(row, accessLabel, (room.locked || room.has_password) ? 'muted' : '');
 
     const actTd = document.createElement('td');
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'btn btn-primary btn-sm';
-    btn.textContent = '进入房间';
+    btn.className = 'btn ' + (room.locked ? '' : 'btn-primary ') + 'btn-sm';
+    btn.textContent = room.locked ? '已锁定' : '进入房间';
+    btn.disabled = !!room.locked;
+    if (room.locked) btn.title = '该房间已被房主锁定，暂不接受新成员加入';
     btn.addEventListener('click', function (e) {
       e.stopPropagation();
       enterLobbyRoom(room);
@@ -1756,6 +1902,10 @@ function renderRooms(customEmptyMessage) {
 
 function enterLobbyRoom(room) {
   if (!room || !room.room_code) return;
+  if (room.locked) {
+    toast('房间 #' + room.room_code + ' 已被房主锁定，暂不允许新成员加入');
+    return;
+  }
   if (room.has_password) {
     showJoinPassModal(room);
     return;
@@ -3167,6 +3317,9 @@ function init() {
       switchRoomTopology('star', nextHub);
     });
   }
+  if ($('roomLockToggleBtn')) {
+    $('roomLockToggleBtn').addEventListener('click', toggleRoomLock);
+  }
 
   window.LPApp = {
     backend: backend,
@@ -3205,7 +3358,30 @@ function init() {
     toast(evt.message, false);
     topologySwitchPending = false;
     ownerTransferPending = false;
+    roomLockPending = false;
+    moderationPending = false;
     renderTopologyControls();
+  });
+  window.runtime.EventsOn('agent:kicked', function (evt) {
+    let msg = '你已被房主移出房间';
+    if (evt && evt.by_name) {
+      msg = '你已被房主 ' + evt.by_name + ' 移出房间';
+    }
+    if (evt && evt.reason) {
+      msg += '：' + evt.reason;
+    }
+    toast(msg, false);
+    addLog('err', msg);
+    switchView('lobby');
+  });
+  window.runtime.EventsOn('room:moderation', function (evt) {
+    if (!evt) return;
+    roomLockPending = false;
+    if (currentStatus) {
+      currentStatus.room_locked = !!evt.locked;
+    }
+    renderRoomLockControl();
+    toast(evt.locked ? '房主已锁定房间（禁止新成员加入）' : '房主已解锁房间（恢复开放加入）', true);
   });
   window.runtime.EventsOn('topology:update', function (evt) {
     if (!evt) return;

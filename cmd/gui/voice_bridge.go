@@ -1191,6 +1191,8 @@ func (a *App) handleRoomSignalingReconnected(client *signaling.Client) {
 
 // handleRoomVoiceJoined processes the server's voice_joined confirmation over the room signaling WS.
 func (a *App) handleRoomVoiceJoined(resp protocol.VoiceJoinedResponse) {
+	a.syncRoomVoiceMembers(resp.ChannelID, resp.Members)
+
 	a.voice.mu.Lock()
 	eng := a.voice.engine
 	match := eng != nil && a.voice.inGameRoom && (a.voice.channelID == resp.ChannelID || resp.ChannelID == "")
@@ -1388,7 +1390,30 @@ func (a *App) abortSurvivalCleanup(expectedGen uint64) {
 	}
 }
 
+func (a *App) syncRoomVoiceMembers(channelID string, members []protocol.VoiceMember) {
+	if channelID == "" {
+		return
+	}
+	a.mu.Lock()
+	matchesRoom := a.status.Running && a.status.RoomCode == channelID
+	if matchesRoom {
+		next := make(map[uint64]protocol.VoiceMember, len(members))
+		for _, m := range members {
+			if m.PeerID != 0 {
+				next[m.PeerID] = m
+			}
+		}
+		a.roomVoiceMembers = next
+	}
+	a.mu.Unlock()
+	if matchesRoom {
+		a.emit("agent:members", a.Members())
+	}
+}
+
 func (a *App) handleRoomVoiceRoster(evt protocol.VoiceRosterEvent) {
+	a.syncRoomVoiceMembers(evt.ChannelID, evt.Members)
+
 	a.voice.mu.Lock()
 	eng := a.voice.engine
 	match := eng != nil && a.voice.inGameRoom && a.voice.channelID == evt.ChannelID

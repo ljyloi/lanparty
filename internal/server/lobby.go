@@ -23,6 +23,7 @@ var (
 	ErrRoomExists          = errors.New("room already exists")
 	ErrRoomNotFound        = errors.New("room not found")
 	ErrRoomFull            = errors.New("room is full")
+	ErrRoomLocked          = errors.New("room is locked by owner")
 	ErrTooManyRooms        = errors.New("server room limit reached")
 	ErrInvalidRoomCode     = errors.New("room code is required")
 	ErrInvalidRole         = errors.New("invalid role")
@@ -50,6 +51,7 @@ const (
 	maxGameTitleLen  = 96
 	maxPasswordLen   = 64
 	maxPubKeyLen     = 128
+	maxKickReasonLen = 128
 	maxPortStrideAbs = 64
 )
 
@@ -94,6 +96,7 @@ type Room struct {
 	TopologyRev  uint64
 	OwnerPeerID  uint64
 	HubPeerID    uint64 // Active forwarding hub in TopologyStar; 0 in TopologyMesh
+	Locked       bool
 
 	Host          *Member                        // Always synced to Members[OwnerPeerID]
 	Members       map[uint64]*Member             // keyed by PeerID
@@ -113,6 +116,7 @@ type RoomTopologySnapshot struct {
 	OwnerPeerID        uint64
 	HubPeerID          uint64
 	HubIP              string
+	Locked             bool
 	VoiceHubPeerID     uint64
 	VoiceHubIP         string
 	VoiceHubOnline     bool
@@ -376,6 +380,7 @@ func (r *Room) topologySnapshotLocked(reason string) *RoomTopologySnapshot {
 		OwnerPeerID:    r.OwnerPeerID,
 		HubPeerID:      r.HubPeerID,
 		HubIP:          hubIP,
+		Locked:         r.Locked,
 		VoiceHubPeerID: voiceHubPeerID,
 		VoiceHubIP:     voiceHubIP,
 		VoiceHubOnline: voiceHubOnline,
@@ -550,6 +555,9 @@ func (l *Lobby) JoinOrResumeWithTopology(req protocol.JoinRoomRequest) (*Member,
 		room, exists := l.rooms[req.RoomCode]
 		if !exists {
 			return nil, nil, nil, nil, false, ErrRoomNotFound
+		}
+		if room.Locked {
+			return nil, nil, nil, nil, false, ErrRoomLocked
 		}
 		if room.Password != "" && !constantTimeSecretEqual(room.Password, req.RoomPass) {
 			return nil, nil, nil, nil, false, ErrInvalidPassword
@@ -1135,6 +1143,60 @@ func (l *Lobby) TransferRoomOwner(roomCode string, expectedRoomID, callerPeerID,
 	return snap, nil
 }
 
+// SetRoomLocked lets the current room owner lock or unlock new guest joins.
+// Existing disconnected members reclaiming via a valid ResumeToken can still reconnect.
+func (l *Lobby) SetRoomLocked(roomCode string, expectedRoomID, callerPeerID uint64, locked bool) (actorName string, changed bool, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	room, exists := l.rooms[roomCode]
+	if !exists || (expectedRoomID != 0 && room.ID != expectedRoomID) {
+		return "", false, ErrRoomNotFound
+	}
+	caller, ok := room.Members[callerPeerID]
+	if !ok {
+		return "", false, ErrNotInRoom
+	}
+	if room.OwnerPeerID != callerPeerID {
+		return "", false, ErrForbidden
+	}
+	if room.Locked == locked {
+		return caller.PlayerName, false, nil
+	}
+	room.Locked = locked
+	return caller.PlayerName, true, nil
+}
+
+// KickMember lets the current room owner immediately evict another member from the room,
+// invalidating their ResumeToken and triggering hub failover if the kicked peer was the Star Hub.
+func (l *Lobby) KickMember(roomCode string, expectedRoomID, callerPeerID, targetPeerID uint64) (actorName string, res LeaveResult, err error) {
+	if targetPeerID == 0 || targetPeerID == callerPeerID {
+		return "", LeaveResult{}, fmt.Errorf("%w: invalid target_peer_id", ErrInvalidInput)
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	room, exists := l.rooms[roomCode]
+	if !exists || (expectedRoomID != 0 && room.ID != expectedRoomID) {
+		return "", LeaveResult{}, ErrRoomNotFound
+	}
+	caller, ok := room.Members[callerPeerID]
+	if !ok {
+		return "", LeaveResult{}, ErrNotInRoom
+	}
+	if room.OwnerPeerID != callerPeerID {
+		return "", LeaveResult{}, ErrForbidden
+	}
+	target, ok := room.Members[targetPeerID]
+	if !ok {
+		return "", LeaveResult{}, ErrPeerNotFound
+	}
+	actorName = caller.PlayerName
+	res = l.removeMemberLocked(roomCode, room, target)
+	return actorName, res, nil
+}
+
 // RoomTopologySnapshot returns a point-in-time snapshot of roomCode's topology and members.
 func (l *Lobby) RoomTopologySnapshot(roomCode string) (*RoomTopologySnapshot, bool) {
 	l.mu.RLock()
@@ -1156,6 +1218,20 @@ func (l *Lobby) IsRoomOwner(roomCode string, peerID uint64) bool {
 	defer l.mu.RUnlock()
 	room, exists := l.rooms[roomCode]
 	return exists && room.OwnerPeerID == peerID
+}
+
+// RoomOwnerPeerID returns the current authoritative owner's PeerID for (roomCode, expectedRoomID).
+func (l *Lobby) RoomOwnerPeerID(roomCode string, expectedRoomID uint64) uint64 {
+	if roomCode == "" {
+		return 0
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	room, exists := l.rooms[roomCode]
+	if !exists || (expectedRoomID != 0 && room.ID != expectedRoomID) {
+		return 0
+	}
+	return room.OwnerPeerID
 }
 
 // IsRoomVoiceHub reports whether peerID is the current HostSFU voice hub for roomCode.
@@ -1271,6 +1347,7 @@ func (l *Lobby) ListRooms(groupSecret string) ([]protocol.RoomSummary, error) {
 			PlayerCount: len(r.Members),
 			MaxPlayers:  r.MaxPlayers,
 			HasPassword: r.Password != "",
+			Locked:      r.Locked,
 		})
 	}
 	return summaries, nil

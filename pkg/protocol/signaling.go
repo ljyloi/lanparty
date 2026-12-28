@@ -28,22 +28,26 @@ const (
 type MessageType string
 
 const (
-	MsgJoinRoom           MessageType = "join_room"
-	MsgLeaveRoom          MessageType = "leave_room"
-	MsgRoomJoined         MessageType = "room_joined"
-	MsgPeerSync           MessageType = "peer_sync"
-	MsgPeerLeft           MessageType = "peer_left"
-	MsgRoomRoster         MessageType = "room_roster"
-	MsgRoomSetTopology    MessageType = "room_set_topology"
-	MsgRoomTransferOwner  MessageType = "room_transfer_owner"
-	MsgRoomTopologyUpdate MessageType = "room_topology_update"
-	MsgPunchStart         MessageType = "punch_start"
-	MsgEndpointsUpdate    MessageType = "endpoints_update"
-	MsgListRooms          MessageType = "list_rooms"
-	MsgRoomList           MessageType = "room_list"
-	MsgError              MessageType = "error"
-	MsgPing               MessageType = "ping"
-	MsgPong               MessageType = "pong"
+	MsgJoinRoom             MessageType = "join_room"
+	MsgLeaveRoom            MessageType = "leave_room"
+	MsgRoomJoined           MessageType = "room_joined"
+	MsgPeerSync             MessageType = "peer_sync"
+	MsgPeerLeft             MessageType = "peer_left"
+	MsgRoomRoster           MessageType = "room_roster"
+	MsgRoomSetTopology      MessageType = "room_set_topology"
+	MsgRoomTransferOwner    MessageType = "room_transfer_owner"
+	MsgRoomTopologyUpdate   MessageType = "room_topology_update"
+	MsgRoomKickPeer         MessageType = "room_kick_peer"
+	MsgRoomKicked           MessageType = "room_kicked"
+	MsgRoomSetLock          MessageType = "room_set_lock"
+	MsgRoomModerationUpdate MessageType = "room_moderation_update"
+	MsgPunchStart           MessageType = "punch_start"
+	MsgEndpointsUpdate      MessageType = "endpoints_update"
+	MsgListRooms            MessageType = "list_rooms"
+	MsgRoomList             MessageType = "room_list"
+	MsgError                MessageType = "error"
+	MsgPing                 MessageType = "ping"
+	MsgPong                 MessageType = "pong"
 
 	// On-demand Guest<->Guest P2P shortcut signaling.
 	MsgShortcutRequest  MessageType = "shortcut_request"
@@ -78,6 +82,7 @@ const (
 	MsgVoiceRouteUpdate   MessageType = "voice_route_update"
 	MsgVoiceKeyDistribute MessageType = "voice_key_distribute"
 	MsgVoiceSetPolicy     MessageType = "voice_set_policy"
+	MsgVoiceMuteMember    MessageType = "voice_mute_member"
 	MsgVoiceHostStatus    MessageType = "voice_host_status"
 
 	// In-room game live streaming signaling (single broadcaster + 2-level P2P relay tree).
@@ -223,6 +228,7 @@ type RoomJoinedResponse struct {
 	OwnerPeerID uint64       `json:"owner_peer_id,omitempty"`
 	HubPeerID   uint64       `json:"hub_peer_id,omitempty"`
 	HubIP       string       `json:"hub_ip,omitempty"`
+	Locked      bool         `json:"locked,omitempty"`
 	Peers       []PeerInfo   `json:"peers,omitempty"`
 	Members     []RoomMember `json:"members,omitempty"`
 }
@@ -287,6 +293,35 @@ type RoomTopologyUpdateEvent struct {
 	Peers       []PeerInfo   `json:"peers"`
 }
 
+// RoomKickPeerRequest is sent by the current room owner to immediately remove another member
+// from the room (including their room voice session, shelf shares, and active stream).
+type RoomKickPeerRequest struct {
+	TargetPeerID uint64 `json:"target_peer_id"`
+	Reason       string `json:"reason,omitempty"`
+}
+
+// RoomKickedEvent notifies a client that they were removed from the room by the room owner.
+type RoomKickedEvent struct {
+	RoomCode string `json:"room_code"`
+	ByPeerID uint64 `json:"by_peer_id,omitempty"`
+	ByName   string `json:"by_name,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// RoomSetLockRequest is sent by the current room owner to lock or unlock new guest joins.
+// Existing disconnected members reclaiming via a valid ResumeToken can still reconnect.
+type RoomSetLockRequest struct {
+	Locked bool `json:"locked"`
+}
+
+// RoomModerationUpdate broadcasts authoritative room moderation state (such as room lock) to members.
+type RoomModerationUpdate struct {
+	RoomCode string `json:"room_code"`
+	Locked   bool   `json:"locked"`
+	ByPeerID uint64 `json:"by_peer_id,omitempty"`
+	ByName   string `json:"by_name,omitempty"`
+}
+
 // PunchStartEvent coordinates simultaneous UDP hole punching between two peers,
 // including negotiated symmetric-NAT traversal strategies when applicable.
 type PunchStartEvent struct {
@@ -327,6 +362,7 @@ type RoomSummary struct {
 	PlayerCount int          `json:"player_count"`
 	MaxPlayers  int          `json:"max_players"`
 	HasPassword bool         `json:"has_password"`
+	Locked      bool         `json:"locked,omitempty"`
 }
 
 // ErrorPayload carries structured signaling errors.
@@ -546,6 +582,7 @@ type VoiceMember struct {
 	VirtualIP   string `json:"virtual_ip,omitempty"`
 	Muted       bool   `json:"muted"`
 	Deafened    bool   `json:"deafened"`
+	ServerMuted bool   `json:"server_muted,omitempty"`
 	IsHost      bool   `json:"is_host,omitempty"`
 }
 
@@ -609,6 +646,14 @@ type VoiceKeyDistribute struct {
 type VoiceSetPolicyRequest struct {
 	ChannelID string `json:"channel_id,omitempty"`
 	ForceVPS  bool   `json:"force_vps"`
+}
+
+// VoiceMuteMemberRequest lets the room owner enforce or lift server-side voice mute on a member
+// of that room's voice channel.
+type VoiceMuteMemberRequest struct {
+	ChannelID    string `json:"channel_id,omitempty"`
+	TargetPeerID uint64 `json:"target_peer_id"`
+	ServerMuted  bool   `json:"server_muted"`
 }
 
 // VoiceHostStatusReport is sent by a room host to advertise its local Host SFU port and health,

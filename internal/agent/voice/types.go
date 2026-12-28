@@ -159,17 +159,18 @@ func (s Settings) Normalized() Settings {
 
 // PeerAudioState describes per-peer voice telemetry and local mixing controls.
 type PeerAudioState struct {
-	PeerID     uint64  `json:"peer_id,string"`
-	PlayerName string  `json:"player_name"`
-	Muted      bool    `json:"muted"`
-	Deafened   bool    `json:"deafened"`
-	LocalMuted bool    `json:"local_muted"`
-	Gain       float32 `json:"gain"` // 0.0..2.0, default 1.0
-	Speaking   bool    `json:"speaking"`
-	Level      float32 `json:"level"` // 0..1
-	LossPct    float64 `json:"loss_pct"`
-	JitterMs   float64 `json:"jitter_ms"`
-	IsHost     bool    `json:"is_host"`
+	PeerID      uint64  `json:"peer_id,string"`
+	PlayerName  string  `json:"player_name"`
+	Muted       bool    `json:"muted"`
+	Deafened    bool    `json:"deafened"`
+	ServerMuted bool    `json:"server_muted"`
+	LocalMuted  bool    `json:"local_muted"`
+	Gain        float32 `json:"gain"` // 0.0..2.0, default 1.0
+	Speaking    bool    `json:"speaking"`
+	Level       float32 `json:"level"` // 0..1
+	LossPct     float64 `json:"loss_pct"`
+	JitterMs    float64 `json:"jitter_ms"`
+	IsHost      bool    `json:"is_host"`
 }
 
 // TelemetrySnapshot is the complete real-time voice status snapshot exposed to the GUI/bridge.
@@ -180,6 +181,7 @@ type TelemetrySnapshot struct {
 	Connected        bool             `json:"connected"`
 	Muted            bool             `json:"muted"`
 	Deafened         bool             `json:"deafened"`
+	ServerMuted      bool             `json:"server_muted"`
 	LocalLevel       float32          `json:"local_level"`
 	LocalSpeaking    bool             `json:"local_speaking"`
 	LoopbackTest     bool             `json:"loopback_test"`

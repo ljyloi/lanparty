@@ -514,6 +514,10 @@ func (s *Server) handleSignalingWS(w http.ResponseWriter, r *http.Request) {
 			s.onSetRoomTopology(client, env)
 		case protocol.MsgRoomTransferOwner:
 			s.onTransferRoomOwner(client, env)
+		case protocol.MsgRoomSetLock:
+			s.onSetRoomLock(client, env)
+		case protocol.MsgRoomKickPeer:
+			s.onKickRoomPeer(client, env)
 		case protocol.MsgEndpointsUpdate:
 			s.onEndpointsUpdate(client, env)
 		case protocol.MsgListRooms:
@@ -534,6 +538,8 @@ func (s *Server) handleSignalingWS(w http.ResponseWriter, r *http.Request) {
 			s.onVoiceKeyDistribute(client, env)
 		case protocol.MsgVoiceSetPolicy:
 			s.onVoiceSetPolicy(client, env)
+		case protocol.MsgVoiceMuteMember:
+			s.onVoiceMuteMember(client, env)
 		case protocol.MsgVoiceHostStatus:
 			s.onVoiceHostStatus(client, env)
 
@@ -701,6 +707,7 @@ func (s *Server) onJoinRoom(client *wsClient, env protocol.Envelope) {
 		resp.OwnerPeerID = topoSnap.OwnerPeerID
 		resp.HubPeerID = topoSnap.HubPeerID
 		resp.HubIP = topoSnap.HubIP
+		resp.Locked = topoSnap.Locked
 	}
 	joinedFrame, marshalErr := protocol.MarshalEnvelope(protocol.MsgRoomJoined, resp)
 	if marshalErr != nil {
@@ -960,6 +967,196 @@ func (s *Server) onTransferRoomOwner(client *wsClient, env protocol.Envelope) {
 	s.applyTopologyTransitionLocked(nextSnap, false)
 	log.Printf("[signaling] owner transferred room=%s rev=%d old_owner=%d new_owner=%d hub=%d",
 		nextSnap.RoomCode, nextSnap.TopologyRev, peerID, nextSnap.OwnerPeerID, nextSnap.HubPeerID)
+}
+
+func (s *Server) onSetRoomLock(client *wsClient, env protocol.Envelope) {
+	req, err := protocol.UnmarshalPayload[protocol.RoomSetLockRequest](env)
+	if err != nil {
+		client.sendError("bad_payload", err.Error())
+		return
+	}
+	roomCode, roomID, peerID, _, _ := client.roomIdentityWithID()
+	if roomCode == "" || peerID == 0 {
+		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
+		return
+	}
+
+	actorName, changed, err := s.lobby.SetRoomLocked(roomCode, roomID, peerID, req.Locked)
+	if err != nil {
+		client.sendError(errorCodeFor(err), err.Error())
+		return
+	}
+	if !changed {
+		return
+	}
+
+	evt := protocol.RoomModerationUpdate{
+		RoomCode: roomCode,
+		Locked:   req.Locked,
+		ByPeerID: peerID,
+		ByName:   actorName,
+	}
+	for _, cl := range s.hub.membersOfRoom(roomCode, roomID, 0) {
+		_ = cl.send(protocol.MsgRoomModerationUpdate, evt)
+	}
+	log.Printf("[signaling] room lock updated room=%s locked=%v by=%d", roomCode, req.Locked, peerID)
+}
+
+func (s *Server) onKickRoomPeer(client *wsClient, env protocol.Envelope) {
+	req, err := protocol.UnmarshalPayload[protocol.RoomKickPeerRequest](env)
+	if err != nil {
+		client.sendError("bad_payload", err.Error())
+		return
+	}
+	req.Reason = strings.TrimSpace(req.Reason)
+	if len([]rune(req.Reason)) > maxKickReasonLen {
+		client.sendError("invalid_input", "kick reason too long")
+		return
+	}
+
+	roomCode, roomID, peerID, _, _ := client.roomIdentityWithID()
+	if roomCode == "" || peerID == 0 {
+		client.sendError(errorCodeFor(ErrNotInRoom), ErrNotInRoom.Error())
+		return
+	}
+
+	s.topoMu.Lock()
+	defer s.topoMu.Unlock()
+
+	actorName, res, err := s.lobby.KickMember(roomCode, roomID, peerID, req.TargetPeerID)
+	if err != nil {
+		client.sendError(errorCodeFor(err), err.Error())
+		return
+	}
+	target := res.Left
+	if target == nil {
+		return
+	}
+	if target.RoomID != 0 {
+		roomID = target.RoomID
+	}
+
+	targetClient := s.hub.memberInRoomID(roomCode, roomID, target.PeerID)
+
+	if res.RoomClosed {
+		s.relay.UnregisterPeers(res.EvictedPeerIDs)
+		if roomID != 0 {
+			s.topoRateMu.Lock()
+			delete(s.lastTopoSwitch, roomID)
+			s.topoRateMu.Unlock()
+		}
+	} else {
+		for _, pid := range res.EvictedPeerIDs {
+			s.relay.UnregisterSessionInRoom(pid, roomID)
+		}
+	}
+
+	_, others := s.hub.unregisterPeers(roomCode, roomID, target.PeerID, res.EvictedPeerIDs, res.RoomClosed)
+
+	// Immediately evict target from room voice channel (and revoke survival token / clear server mute)
+	// before delivering MsgRoomKicked so no stale voice frames or survival tokens linger.
+	s.evictPeerFromRoomVoice(roomCode, roomID, target.PeerID)
+
+	if targetClient != nil {
+		targetClient.mu.Lock()
+		if targetClient.roomCode == roomCode && (roomID == 0 || targetClient.roomID == roomID) {
+			targetClient.roomCode = ""
+			targetClient.roomID = 0
+			targetClient.connID = 0
+			targetClient.peerID = 0
+			targetClient.role = ""
+			targetClient.virtIP = ""
+			targetClient.wgPubKey = ""
+			targetClient.relayToken = 0
+		}
+		targetClient.mu.Unlock()
+		_ = targetClient.send(protocol.MsgRoomKicked, protocol.RoomKickedEvent{
+			RoomCode: roomCode,
+			ByPeerID: peerID,
+			ByName:   actorName,
+			Reason:   req.Reason,
+		})
+	}
+
+	leftEvt := protocol.PeerLeftEvent{
+		RoomCode:   roomCode,
+		PeerID:     target.PeerID,
+		VirtualIP:  target.VirtualIP,
+		WGPubKey:   target.WGPubKey,
+		RoomClosed: res.RoomClosed,
+	}
+
+	if res.RoomClosed {
+		for _, cl := range others {
+			cl.mu.Lock()
+			if cl.roomCode == roomCode && (roomID == 0 || cl.roomID == roomID) {
+				cl.roomCode = ""
+				cl.roomID = 0
+				cl.connID = 0
+				cl.peerID = 0
+				cl.role = ""
+				cl.virtIP = ""
+				cl.wgPubKey = ""
+				cl.relayToken = 0
+			}
+			cl.mu.Unlock()
+			_ = cl.send(protocol.MsgPeerLeft, leftEvt)
+		}
+		s.onRoomClosedVoice(roomCode, roomID)
+		return
+	}
+
+	if len(others) > 0 {
+		closedEvt := leftEvt
+		closedEvt.RoomClosed = true
+		for _, cl := range others {
+			cl.mu.Lock()
+			evictVoice := cl.voiceChannelID == roomCode
+			if cl.roomCode == roomCode && (roomID == 0 || cl.roomID == roomID) {
+				cl.roomCode = ""
+				cl.roomID = 0
+				cl.connID = 0
+				cl.peerID = 0
+				cl.role = ""
+				cl.virtIP = ""
+				cl.wgPubKey = ""
+				cl.relayToken = 0
+			}
+			cl.mu.Unlock()
+			if evictVoice {
+				s.leaveVoiceClientWithOptions(cl, true, true)
+			}
+			cl.sendError(errorCodeFor(ErrUpgradeRequired), "room migrated to dynamic topology; please upgrade client")
+			_ = cl.send(protocol.MsgPeerLeft, closedEvt)
+		}
+	}
+
+	for _, evictedID := range res.EvictedPeerIDs {
+		s.clearRoomVoiceModerationForPeer(roomCode, roomID, evictedID)
+		if shelfEvt, changed := s.lobby.RemoveShelfItemsByOwner(roomCode, evictedID); changed {
+			s.broadcastShelfSync(roomCode, roomID, shelfEvt)
+		}
+		if streamEvt, changed := s.lobby.HandleStreamPeerUnavailable(roomCode, evictedID, true); changed {
+			s.broadcastStreamSync(roomCode, roomID, streamEvt)
+		}
+	}
+
+	if res.PrevMode == protocol.TopologyMesh || res.PrevHubPeerID == target.PeerID {
+		for _, cl := range s.hub.membersOfRoom(roomCode, roomID, 0) {
+			_ = cl.send(protocol.MsgPeerLeft, leftEvt)
+		}
+	} else if res.PrevHubPeerID != 0 {
+		if hubCl := s.hub.memberInRoomID(roomCode, roomID, res.PrevHubPeerID); hubCl != nil {
+			_ = hubCl.send(protocol.MsgPeerLeft, leftEvt)
+		}
+	}
+
+	if res.NextTopo != nil {
+		s.applyTopologyTransitionLocked(res.NextTopo, res.NextTopo.Reason == "hub_left")
+	} else {
+		s.broadcastRoster(roomCode, roomID, 0)
+	}
+	log.Printf("[signaling] peer kicked room=%s target=%d by=%d reason=%q", roomCode, target.PeerID, peerID, req.Reason)
 }
 
 // applyTopologyTransitionLocked executes all control-plane side effects of a topology/ownership
@@ -1242,6 +1439,7 @@ func (s *Server) finalizeLeave(roomCode string, roomID, connID, peerID uint64, v
 	}
 
 	for _, evictedID := range res.EvictedPeerIDs {
+		s.clearRoomVoiceModerationForPeer(roomCode, roomID, evictedID)
 		if shelfEvt, changed := s.lobby.RemoveShelfItemsByOwner(roomCode, evictedID); changed {
 			s.broadcastShelfSync(roomCode, roomID, shelfEvt)
 		}
@@ -1487,6 +1685,8 @@ func errorCodeFor(err error) string {
 		return "room_not_found"
 	case errors.Is(err, ErrRoomFull):
 		return "room_full"
+	case errors.Is(err, ErrRoomLocked):
+		return "room_locked"
 	case errors.Is(err, ErrTooManyRooms):
 		return "too_many_rooms"
 	case errors.Is(err, ErrInvalidRoomCode):

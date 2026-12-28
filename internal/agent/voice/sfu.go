@@ -41,6 +41,7 @@ type HostSFU struct {
 	strictMembers bool
 	members       map[uint64]struct{}
 	memberIPs     map[uint64]net.IP
+	mutedPeers    map[uint64]bool
 	peerAddrs     map[uint64]*net.UDPAddr
 
 	closed    atomic.Bool
@@ -93,12 +94,13 @@ func NewHostSFUWithConn(conn PacketConn, channelID uint64) (*HostSFU, error) {
 	}
 
 	s := &HostSFU{
-		conn:      conn,
-		bindIP:    bindIP,
-		channelID: channelID,
-		members:   make(map[uint64]struct{}),
-		memberIPs: make(map[uint64]net.IP),
-		peerAddrs: make(map[uint64]*net.UDPAddr),
+		conn:       conn,
+		bindIP:     bindIP,
+		channelID:  channelID,
+		members:    make(map[uint64]struct{}),
+		memberIPs:  make(map[uint64]net.IP),
+		mutedPeers: make(map[uint64]bool),
+		peerAddrs:  make(map[uint64]*net.UDPAddr),
 	}
 	s.wg.Add(1)
 	go s.readLoop()
@@ -153,6 +155,11 @@ func (s *HostSFU) SetMembers(peerIDs []uint64) {
 			delete(s.memberIPs, id)
 		}
 	}
+	for id := range s.mutedPeers {
+		if _, ok := next[id]; !ok {
+			delete(s.mutedPeers, id)
+		}
+	}
 }
 
 // SetMemberIPs updates the authorized voice channel members together with their assigned
@@ -189,6 +196,25 @@ func (s *HostSFU) SetMemberIPs(members map[uint64]net.IP) {
 			}
 		}
 	}
+	for id := range s.mutedPeers {
+		if _, ok := nextMembers[id]; !ok {
+			delete(s.mutedPeers, id)
+		}
+	}
+}
+
+// SetMutedPeers updates the set of server-muted peers whose PacketVoiceData frames
+// must be dropped at the HostSFU without disrupting VoicePing health checks.
+func (s *HostSFU) SetMutedPeers(peerIDs []uint64) {
+	s.mu.Lock()
+	next := make(map[uint64]bool, len(peerIDs))
+	for _, id := range peerIDs {
+		if id != 0 {
+			next[id] = true
+		}
+	}
+	s.mutedPeers = next
+	s.mu.Unlock()
 }
 
 // Stats returns a snapshot of HostSFU forwarding counters.
@@ -278,8 +304,13 @@ func (s *HostSFU) handleData(src *net.UDPAddr, pkt []byte) {
 	// Always scrub bytes [2:10] (SessionToken) before forwarding so Host SFU never leaks relay tokens.
 	clear(pkt[2:10])
 
-	// Collect forwarding targets under read lock, then fan out zero-copy raw ciphertext frames.
+	// Collect forwarding targets under read lock, dropping voice data from server-muted peers
+	// while still allowing them to receive others' audio and keep VoicePing alive.
 	s.mu.RLock()
+	if s.mutedPeers[f.SenderPeerID] {
+		s.mu.RUnlock()
+		return
+	}
 	targets := make([]*net.UDPAddr, 0, len(s.peerAddrs))
 	for peerID, addr := range s.peerAddrs {
 		if peerID == f.SenderPeerID || addr == nil {
